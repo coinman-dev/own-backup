@@ -1419,8 +1419,8 @@ export interface CleanupItem {
   default_on: boolean;
   /** Cleaned in each chosen user's folders. */
   per_user: boolean;
-  /** Cleaned only after its list of files was looked through (junk by masks). */
-  review?: boolean;
+  /** Never part of the automatic cleanup (junk by masks). */
+  manual_only?: boolean;
   /** Windows' own components: removed from an administrator's window only. */
   admin_only?: boolean;
 }

@@ -2,6 +2,14 @@
 
 # Changelog
 
+## Next version
+
+### Changed
+
+- **Cleanup: files by masks can be removed at once,** with no analysis and no look through the
+  list required. The list can still be opened and files unticked. They are still not part of the
+  automatic cleanup or of the cleanup before a copy.
+
 ## 0.2.3-beta — 2026-11-24
 
 ### Changed

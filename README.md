@@ -85,7 +85,7 @@ The interface is in English and Russian, with light, dark and system themes.
   third-party driver is installed.
 - **Disk cleanup** (Windows and Linux): temporary files, the trash, caches,
   browsers (history with "keep N days"), traces of work, programs, files by
-  masks only after a look at the list, Windows components by Windows' own
+  masks, Windows components by Windows' own
   handlers, on Linux apt, logs and snap. An analysis shows what will go; the
   automatic cleanup on a schedule and the cleanup before a copy are done by
   the service with no window.

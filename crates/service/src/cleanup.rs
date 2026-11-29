@@ -179,9 +179,6 @@ pub enum Refusal {
     Unknown(String),
     /// `files` with no analysis of that item by this window's user.
     NotAnalyzed,
-    /// A cleanup of an item cleaned only from its list
-    /// ([`catalog::Item::reviewed`]) with no analysis to hold it to.
-    ReviewFirst,
     /// A cleanup with files unticked and no analysis to hold it to any more
     /// (the service restarted, another cleanup ran): walking anew would remove
     /// them too.
@@ -395,9 +392,6 @@ impl Cleaner {
                 );
                 if let Some(item) = items.iter().find(|i| i.admin_only() && !asker.admin) {
                     return Err(Refusal::AdminOnly(catalog::label(item.id)));
-                }
-                if held.is_none() && items.iter().any(|i| i.reviewed()) {
-                    return Err(Refusal::ReviewFirst);
                 }
                 if held.is_none() && !exclude.is_empty() {
                     return Err(Refusal::AnalysisGone);
@@ -680,7 +674,7 @@ mod tests {
     fn a_cleanup_with_files_unticked_and_no_analysis_is_refused() {
         let item = catalog::catalog()
             .iter()
-            .find(|i| !i.reviewed() && !i.admin_only() && i.per_user())
+            .find(|i| !i.manual_only() && !i.admin_only() && i.per_user())
             .unwrap();
         let go = |c: &Cleaner, exclude: &[String]| {
             c.go(
@@ -702,6 +696,29 @@ mod tests {
             go(&Cleaner::default(), &[]).is_ok(),
             "nothing unticked: it walks anew"
         );
+    }
+
+    /// Files by masks go without an analysis too (owner, 2026-11-29); one with
+    /// files unticked is still refused once its analysis is gone.
+    #[test]
+    fn junk_by_masks_needs_no_analysis() {
+        let item = catalog::catalog().iter().find(|i| i.manual_only()).unwrap();
+        let go = |exclude: &[String]| {
+            Cleaner::default().go(
+                &me(),
+                &[item],
+                &[],
+                Mode::Remove,
+                Options::default(),
+                exclude,
+                |_| {},
+            )
+        };
+        assert!(go(&[]).is_ok());
+        assert!(matches!(
+            go(&["/home/u/keep.tmp".to_string()]),
+            Err(Refusal::AnalysisGone)
+        ));
     }
 
     #[test]

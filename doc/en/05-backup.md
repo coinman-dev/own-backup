@@ -154,8 +154,8 @@ carries no junk.
   lists the profile's items and how many users.
 - A profile that was deleted shows as **A deleted profile**: nothing is cleaned
   before the copy then — choose another. An empty profile cleans nothing either.
-- **Files by masks** are never removed before a copy: they go only after their
-  list was looked through.
+- **Files by masks** are never removed before a copy: they go only from the
+  program's window.
 
 A cleanup before a copy goes into **Activity** as a line of its own, "Cleanup
 before the copy "…"". It does not count as a run of the job: the job's card and
