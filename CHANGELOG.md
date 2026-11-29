@@ -9,6 +9,9 @@
 - **Cleanup: files by masks can be removed at once,** with no analysis and no look through the
   list required. The list can still be opened and files unticked. They are still not part of the
   automatic cleanup or of the cleanup before a copy.
+- **Whole-disk copies on Linux carry the disk's number** (`Job_disk1_5-full_…`), as on Windows. A
+  job saved earlier gets its number by itself at its next run; chains go on, and existing files
+  are not renamed.
 
 ## 0.2.3-beta — 2026-11-24
 

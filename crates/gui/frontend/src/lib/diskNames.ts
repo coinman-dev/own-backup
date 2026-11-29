@@ -105,7 +105,7 @@ export function isSpecDisk(spec: DiskSourceSpec, d: DiskInfo, checkModel = false
 
 /** The disk's part of an image file name — `own_backup_core::DiskSourceSpec::file_tag`:
  *  `disk<N>` on Windows; on Linux `disk<N>` with the window's number the job
- *  keeps, plain `disk` in a job saved without one (its chain is found by the
+ *  keeps, plain `disk` when its disk could not be numbered (its chain is found by the
  *  device the images record, not by the name). */
 export function diskFileTag(spec: DiskSourceSpec): string {
   if (!spec.device) return `disk${spec.disk_number}`;

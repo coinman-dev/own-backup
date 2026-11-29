@@ -31,6 +31,7 @@ mod run_progress;
 pub fn run_outline_for_probe(job: &Job) -> String {
     format!("{:?}", run_progress::Outline::of(job, None))
 }
+mod disk_numbers;
 pub mod source_refresh;
 pub mod verification;
 
@@ -816,7 +817,8 @@ pub struct DiskSourceSpec {
     /// like Windows (2026-11-27). Only the file name uses it — the disk is
     /// still found by [`Self::device`], so a number that went stale after
     /// disks were swapped renames nothing and breaks no chain. `None` on
-    /// Windows and in Linux jobs saved before it existed (named plain `disk`).
+    /// Windows and in Linux jobs saved before it existed: such a job is
+    /// numbered at its next run (`refresh_job_sources`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_number: Option<u32>,
     pub disk_model: String,
@@ -837,7 +839,7 @@ pub struct DiskSourceSpec {
 impl DiskSourceSpec {
     /// The token the disk's images are named by: `disk<N>` on Windows; on
     /// Linux `disk<N>` with the window's number ([`Self::file_number`]), or
-    /// plain `disk` in a job saved without one. A token of the by-id device
+    /// plain `disk` when its disk could not be numbered. A token of the by-id device
     /// (`diskHC3711ED2`) told the owner nothing (2026-11-21). A Linux chain is
     /// found by the device the images record ([`Self::chain_identity`]), not
     /// by this name, so copies named `disk`, `disk2` or by the old token stay
@@ -2417,7 +2419,49 @@ async fn refresh_job_sources(store: &JobStore, job: Job) -> (Job, Localized, Opt
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+/// Linux: a whole-disk job saved before disks had numbers gets its disk's
+/// number now, and keeps it. Waiting for the owner to save the job again left
+/// its copies named plain `disk` (2026-11-29).
+#[cfg(target_os = "linux")]
+async fn refresh_job_sources(store: &JobStore, job: Job) -> (Job, Localized, Option<String>) {
+    use own_backup_inventory::DiskInventory;
+    let device = match &job.disk_source {
+        Some(ds) if ds.file_number.is_none() => ds.device.clone(),
+        _ => None,
+    };
+    let Some(device) = device else {
+        return (job, Localized::default(), None);
+    };
+    // Only a name is at stake: without a number the copy is made as before.
+    let number = match own_backup_inventory::LinuxInventory::new()
+        .enumerate_disks()
+        .await
+    {
+        Ok(disks) => disk_numbers::number_of(&disks, &device),
+        Err(e) => {
+            warn!(job = %job.name, error = %e, "the disks could not be listed — the copy is named without a number");
+            None
+        }
+    };
+    let Some(number) = number else {
+        return (job, Localized::default(), None);
+    };
+    info!(job = %job.name, device = %device, number, "the job's disk is numbered for its file names");
+    let mut numbered = job;
+    if let Some(ds) = numbered.disk_source.as_mut() {
+        ds.file_number = Some(number);
+    }
+    let job = match store.refresh_sources(&numbered) {
+        Ok(saved) => saved,
+        Err(e) => {
+            warn!(job = %numbered.name, error = %e, "the disk's number could not be saved");
+            numbered
+        }
+    };
+    (job, Localized::default(), None)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 async fn refresh_job_sources(_store: &JobStore, job: Job) -> (Job, Localized, Option<String>) {
     (job, Localized::default(), None)
 }
