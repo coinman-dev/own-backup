@@ -30,14 +30,38 @@ use crate::{EventSink, Job, JobProgress, JobRun, QueueSnapshot};
 /// Weights of a run's phases, in reads of the full copy.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Outline {
-    /// One (fold, check) per step left half-done by an earlier run, finished
-    /// before the copy.
-    pub pending: Vec<(f64, f64)>,
+    /// One per step left half-done by an earlier run, finished before the
+    /// copy.
+    pub pending: Vec<StepWeight>,
     pub copy: f64,
     pub verify: f64,
-    /// One (fold, check) per consolidation step the run will take.
-    pub steps: Vec<(f64, f64)>,
+    /// One per consolidation step the run will take.
+    pub steps: Vec<StepWeight>,
 }
+
+/// A consolidation step's phases, in reads of the base.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct StepWeight {
+    pub fold: f64,
+    pub check: f64,
+    /// Reading back what of a rebuilt base the check did not cover.
+    pub rest: f64,
+}
+
+impl StepWeight {
+    fn all(self) -> f64 {
+        self.fold + self.check + self.rest
+    }
+}
+
+fn weight_of(steps: &[StepWeight]) -> f64 {
+    steps.iter().map(|s| s.all()).sum()
+}
+
+/// A rebuilt base holds records its check does not read. On the owner's
+/// machine they took 509 s after a check of 926 s (27.11.2026) and 474 s
+/// after 864 s (30.11.2026).
+const READ_BACK: f64 = 0.55;
 
 /// A copy that changes little reads the source whole and writes little: on
 /// the owner's machine an increment's copy took 5 minutes where reading the
@@ -178,15 +202,14 @@ impl Outline {
     }
 }
 
-/// A consolidation step's (fold, check) in reads of the base: `increment`
-/// folded into `base`. `check`: `None` no read-back, `Some(true)` the whole
+/// A consolidation step's weight in reads of the base: `increment` folded into `base`. `check`: `None` no read-back, `Some(true)` the whole
 /// base after a rebuild, `Some(false)` only what the fold wrote.
 fn weigh_step(
     base: &Path,
     increment: &Path,
     keys: Option<&own_backup_backup::seal::context::ArchiveKeys>,
     check: Option<bool>,
-) -> (f64, f64) {
+) -> StepWeight {
     let size = |p: &Path| std::fs::metadata(p).map(|m| m.len() as f64).unwrap_or(0.0);
     let base_size = size(base);
     let share = if base_size > 0.0 {
@@ -214,24 +237,32 @@ fn weigh_step(
     // After a rebuild the whole base is read; after a fold in place only what
     // the fold wrote (`consolidate::execute_with`) — 21 seconds that same
     // morning.
+    // A rebuild reads back what its check left; without a check, all of it.
+    let rest = match check {
+        _ if !rebuilds => 0.0,
+        Some(_) => READ_BACK,
+        None => 1.0,
+    };
     let check = match check {
         None => 0.0,
         Some(true) if rebuilds => 1.0,
         Some(_) => share.clamp(0.02, 1.0),
     };
-    (fold, check)
+    StepWeight { fold, check, rest }
 }
 
 /// Where a consolidation event stands among `steps`: the weight behind it.
 /// `at` is the step under way and whether its check has begun. A step past
-/// the outline's end is added as an ordinary fold and check; `grew` says so.
+/// the outline's end is added as an ordinary fold and check, and a read-back
+/// the outline did not foresee as an ordinary one; `grew` says so.
 fn within_steps(
-    steps: &mut Vec<(f64, f64)>,
+    steps: &mut Vec<StepWeight>,
     at: &mut Option<(usize, bool)>,
     p: &JobProgress,
     frac: f64,
 ) -> (f64, bool) {
-    let checking = p.phase == "consolidate-verify";
+    let reading_back = p.phase == "consolidate-readback";
+    let checking = reading_back || p.phase == "consolidate-verify";
     let index = match *at {
         None => 0,
         // Folding again after this step's check: the next step.
@@ -242,12 +273,22 @@ fn within_steps(
     let mut grew = false;
     while steps.len() <= index {
         // Not foreseen: an ordinary fold and check.
-        steps.push((1.0, 1.0));
+        steps.push(StepWeight {
+            fold: 1.0,
+            check: 1.0,
+            rest: 0.0,
+        });
         grew = true;
     }
-    let (fold, check) = steps[index];
-    let before: f64 = steps[..index].iter().map(|(f, c)| f + c).sum();
-    let behind = if checking {
+    if reading_back && steps[index].rest == 0.0 {
+        steps[index].rest = READ_BACK;
+        grew = true;
+    }
+    let StepWeight { fold, check, rest } = steps[index];
+    let before = weight_of(&steps[..index]);
+    let behind = if reading_back {
+        before + fold + check + rest * frac
+    } else if checking {
         before + fold + check * frac
     } else {
         // A fold in place has no count: it stands at its start.
@@ -286,7 +327,7 @@ impl Overall {
     /// the outline.
     pub(crate) fn note(&mut self, p: &JobProgress) -> Option<u64> {
         let frac = (p.percent as f64 / 100.0).clamp(0.0, 1.0);
-        let pending: f64 = self.outline.pending.iter().map(|(f, c)| f + c).sum();
+        let pending = weight_of(&self.outline.pending);
         let at = match p.phase.as_str() {
             "prepare" => {
                 self.started = true;
@@ -307,7 +348,7 @@ impl Overall {
                 }
                 pending + self.outline.copy + self.outline.verify * frac
             }
-            "consolidate" | "consolidate-verify" => {
+            "consolidate" | "consolidate-verify" | "consolidate-readback" => {
                 let (steps, step) = if self.started {
                     (&mut self.outline.steps, &mut self.step)
                 } else {
@@ -325,10 +366,10 @@ impl Overall {
             }
             _ => return None,
         };
-        let total = self.outline.pending.iter().map(|(f, c)| f + c).sum::<f64>()
+        let total = weight_of(&self.outline.pending)
             + self.outline.copy
             + self.outline.verify
-            + self.outline.steps.iter().map(|(f, c)| f + c).sum::<f64>();
+            + weight_of(&self.outline.steps);
         let share = if total > 0.0 { at / total } else { 0.0 };
         self.shown = self.shown.max(share.clamp(0.0, 1.0));
         // 100 % is the run's end, which is not a progress message: after the
@@ -402,6 +443,44 @@ mod tests {
         }
     }
 
+    fn step(fold: f64, check: f64, rest: f64) -> StepWeight {
+        StepWeight { fold, check, rest }
+    }
+
+    /// The read-back after a rebuild's check is part of the run: on 30.11.2026
+    /// the indicator stood at 99 % through 8 minutes of it. It belongs to the
+    /// step whose check it follows, and the next fold is the next step.
+    #[test]
+    fn the_read_back_after_the_check_is_counted() {
+        let mut o = Overall::new(Outline {
+            pending: Vec::new(),
+            copy: 0.4,
+            verify: 1.0,
+            steps: vec![step(2.0, 1.0, 0.6)],
+        });
+        o.note(&at("backup", 100, 100));
+        o.note(&at("verify", 100, 100));
+        // 3.4, 4.4, 4.76 of 5.0.
+        assert_eq!(o.note(&at("consolidate", 100, 100)), Some(68));
+        assert_eq!(o.note(&at("consolidate-verify", 100, 100)), Some(88));
+        assert_eq!(o.note(&at("consolidate-readback", 0, 100)), Some(88));
+        assert_eq!(o.note(&at("consolidate-readback", 60, 100)), Some(95));
+        assert_eq!(o.note(&at("consolidate-readback", 100, 100)), Some(99));
+
+        // Not foreseen: counted when it starts, 4.4 of 4.95.
+        let mut o = Overall::new(Outline {
+            pending: Vec::new(),
+            copy: 0.4,
+            verify: 1.0,
+            steps: vec![step(2.0, 1.0, 0.0)],
+        });
+        o.note(&at("backup", 100, 100));
+        assert_eq!(o.note(&at("consolidate-verify", 100, 100)), Some(99));
+        assert_eq!(o.note(&at("consolidate-readback", 0, 100)), Some(88));
+        // A fold after it is the next step: 4.95 of 6.95.
+        assert_eq!(o.note(&at("consolidate", 0, 0)), Some(71));
+    }
+
     /// The run of 18.11.2026 as outlined: a small copy, the whole chain
     /// read back, a rebuild of the base and its check. The indicator moves
     /// through all of them and stands at 100 only at the end.
@@ -411,7 +490,7 @@ mod tests {
             pending: Vec::new(),
             copy: 0.4,
             verify: 1.0,
-            steps: vec![(2.4, 1.0)],
+            steps: vec![step(2.4, 1.0, 0.0)],
         });
         assert_eq!(o.note(&at("prepare", 0, 0)), Some(0));
         assert_eq!(o.note(&at("backup", 100, 100)), Some(8));
@@ -450,7 +529,7 @@ mod tests {
             pending: Vec::new(),
             copy: 0.4,
             verify: 1.0,
-            steps: vec![(1.0, 1.0)],
+            steps: vec![step(1.0, 1.0, 0.0)],
         });
         o.note(&at("backup", 100, 100));
         o.note(&at("verify", 100, 100));
@@ -468,10 +547,10 @@ mod tests {
         // Left over: a rebuild and a whole check; then this run's copy, its
         // check and one more step. Total 3 + 1.4 + 3 = 7.4.
         let mut o = Overall::new(Outline {
-            pending: vec![(2.0, 1.0)],
+            pending: vec![step(2.0, 1.0, 0.0)],
             copy: 0.4,
             verify: 1.0,
-            steps: vec![(2.0, 1.0)],
+            steps: vec![step(2.0, 1.0, 0.0)],
         });
         assert_eq!(o.note(&at("consolidate", 0, 0)), Some(0));
         assert_eq!(o.note(&at("consolidate", 100, 100)), Some(27));

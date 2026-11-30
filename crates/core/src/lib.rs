@@ -4045,7 +4045,9 @@ pub(crate) enum ConsolidationStop {
 
 /// What a consolidation step tells the window: `consolidate` while it folds
 /// (no count in place, the bar runs; clusters written when the base is
-/// rebuilt), `consolidate-verify` while it reads the base back.
+/// rebuilt), `consolidate-verify` while it reads the base back,
+/// `consolidate-readback` while it reads what of a rebuilt base that check
+/// did not cover.
 fn consolidation_reporter<'a>(
     tail: &'a RunTail<'a>,
     image: Option<&'a Path>,
@@ -4064,6 +4066,18 @@ fn consolidation_reporter<'a>(
     let mut last_emit = std::time::Instant::now();
     let mut rate: Option<VerifyRate> = None;
     let mut rebuild_started: Option<std::time::Instant> = None;
+    let mut reading_started: Option<std::time::Instant> = None;
+    // Clusters of an encrypted image, 64 KiB each.
+    let cluster_speed = |done: u64, started: std::time::Instant| {
+        let secs = started.elapsed().as_secs_f64();
+        let bytes =
+            done as f64 * (1u64 << own_backup_backup::seal::context::OBK_CLUSTER_BITS) as f64;
+        if secs > 1.0 {
+            bytes / secs / 1e6
+        } else {
+            0.0
+        }
+    };
     move |p| {
         if tail.cancel.load(Ordering::SeqCst) {
             return Err(own_backup_common::OwnBackupError::Cancelled);
@@ -4072,12 +4086,15 @@ fn consolidation_reporter<'a>(
             StepProgress::Folding => ("consolidate", 0, 0, 0.0),
             StepProgress::Rebuilding { done, total } => {
                 let started = *rebuild_started.get_or_insert_with(std::time::Instant::now);
-                let secs = started.elapsed().as_secs_f64();
-                // Clusters of an encrypted image, 64 KiB each.
-                let bytes = done as f64
-                    * (1u64 << own_backup_backup::seal::context::OBK_CLUSTER_BITS) as f64;
-                let mbps = if secs > 1.0 { bytes / secs / 1e6 } else { 0.0 };
-                ("consolidate", done, total, mbps)
+                ("consolidate", done, total, cluster_speed(done, started))
+            }
+            StepProgress::ReadingBack { done, total } => {
+                if done == 0 {
+                    reading_started = None; // another step's
+                }
+                let started = *reading_started.get_or_insert_with(std::time::Instant::now);
+                let mbps = cluster_speed(done, started);
+                ("consolidate-readback", done, total, mbps)
             }
             StepProgress::Checking { done, total } => {
                 let rate = rate
@@ -4087,7 +4104,8 @@ fn consolidation_reporter<'a>(
         };
         let permille = if total > 0 { done * 1000 / total } else { 0 };
         let phase_changed = matches!(p, StepProgress::Folding)
-            || matches!(p, StepProgress::Checking { done: 0, .. });
+            || matches!(p, StepProgress::Checking { done: 0, .. })
+            || matches!(p, StepProgress::ReadingBack { done: 0, .. });
         if phase_changed || permille != last_permille || last_emit.elapsed().as_millis() >= 400 {
             last_permille = permille;
             last_emit = std::time::Instant::now();

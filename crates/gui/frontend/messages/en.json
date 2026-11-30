@@ -291,6 +291,7 @@
   "dash_phase_consolidate": "Merging versions…",
   "dash_consolidate_note": "the oldest increment is being merged into the full backup…",
   "dash_phase_consolidate_verify": "Validating the full backup after the merge…",
+  "dash_phase_consolidate_readback": "Reading the new full backup back…",
   "dash_opening_note": "opening the finished backup for the removal…",
   "dash_src_encrypted_plain": "The source is an encrypted volume. The copy holds it decrypted, and the copy itself is not encrypted.",
   "dash_src_encrypted_sealed": "The source is an encrypted volume. The copy holds it decrypted, inside the encrypted archive.",

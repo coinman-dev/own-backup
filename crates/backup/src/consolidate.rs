@@ -135,6 +135,9 @@ pub enum StepProgress {
     Rebuilding { done: u64, total: u64 },
     /// The base is being read back: `done` of `total` blocks.
     Checking { done: u64, total: u64 },
+    /// The clusters of a rebuilt base that the check did not cover are being
+    /// read back before it replaces the old one: `done` of `total`.
+    ReadingBack { done: u64, total: u64 },
 }
 
 /// A step's key, check and progress.
@@ -716,17 +719,25 @@ fn check_sibling(
 
 /// The fold and compaction progress of a step: the phase, every 128 MiB of
 /// records — often enough for a cancel to be heard, rarely enough not to
-/// flood the window.
+/// flood the window. The read-back is reported like the copy: on 30.11.2026
+/// it read for 8 minutes after the check with nothing on the screen moving
+/// and no cancel heard.
 fn sibling_tick(
     progress: &mut dyn FnMut(StepProgress) -> Result<()>,
     phase: crate::seal::obk::SiblingPhase,
     done: u64,
     total: u64,
 ) -> Result<()> {
-    if phase == crate::seal::obk::SiblingPhase::Copy
-        && (done.is_multiple_of(2048) || done + 1 == total)
-    {
-        progress(StepProgress::Rebuilding { done, total })?;
+    use crate::seal::obk::SiblingPhase;
+
+    if total == 0 && phase == SiblingPhase::ReadBack {
+        return Ok(()); // the check read everything
+    }
+    if done.is_multiple_of(2048) || done + 1 >= total {
+        progress(match phase {
+            SiblingPhase::Copy => StepProgress::Rebuilding { done, total },
+            SiblingPhase::ReadBack => StepProgress::ReadingBack { done, total },
+        })?;
     }
     Ok(())
 }
@@ -1039,7 +1050,12 @@ fn execute_with(
             Some(_) => Some(&mut read),
             None => None,
         };
-        if let Some(compacted) = crate::seal::obk::compact_if_needed_checked(base, &key, check)? {
+        let mut tick = |phase: crate::seal::obk::SiblingPhase, done: u64, total: u64| {
+            sibling_tick(&mut **progress.borrow_mut(), phase, done, total)
+        };
+        if let Some(compacted) =
+            crate::seal::obk::compact_if_needed_checked(base, &key, &mut tick, check)?
+        {
             bytes_orphaned = 0;
             checked = marker.check.is_some();
             info!(base = %base.display(), before = compacted.before_bytes,
@@ -3021,6 +3037,60 @@ mod tests {
         assert_eq!(checks_started(&seen), 1);
         assert!(!inc1.exists());
         assert!(!marker_path(&base).exists());
+        assert_eq!(read_obk(&inc2, &keys), leaf_before);
+    }
+
+    /// What the check does not cover is read back before the new base
+    /// replaces the old one: that is reported to its end, and a cancel during
+    /// it is heard — the old base, the increment and the marker stay.
+    #[test]
+    fn the_read_back_of_a_rebuilt_base_is_reported_and_can_be_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = obk_keys();
+        let (base, inc1, inc2) = obk_checkable_chain(dir.path(), &keys, None);
+        let leaf_before = read_obk(&inc2, &keys);
+        let before = std::fs::read(&base).unwrap();
+        // No check asked for: the whole rebuilt base is left to the read-back.
+        let step = |progress: &mut dyn FnMut(StepProgress) -> Result<()>| {
+            execute_with(
+                &base,
+                &inc1,
+                Some(&inc2),
+                &mut StepOptions {
+                    keys: Some(&keys),
+                    check: None,
+                    progress,
+                },
+            )
+        };
+
+        let result = step(&mut |p| match p {
+            StepProgress::ReadingBack { .. } => Err(OwnBackupError::Cancelled),
+            _ => Ok(()),
+        });
+        assert!(matches!(result, Err(OwnBackupError::Cancelled)));
+        assert_eq!(std::fs::read(&base).unwrap(), before);
+        assert!(inc1.exists());
+        assert!(marker_path(&base).exists());
+        no_stage_left(dir.path());
+
+        let mut seen = Vec::new();
+        step(&mut |p| {
+            seen.push(p);
+            Ok(())
+        })
+        .unwrap();
+        let reading: Vec<(u64, u64)> = seen
+            .iter()
+            .filter_map(|p| match p {
+                StepProgress::ReadingBack { done, total } => Some((*done, *total)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reading.first().map(|r| r.0), Some(0), "{seen:?}");
+        let last = reading.last().unwrap();
+        assert!(last.1 > 0 && last.0 == last.1, "{seen:?}");
+        assert!(!inc1.exists());
         assert_eq!(read_obk(&inc2, &keys), leaf_before);
     }
 

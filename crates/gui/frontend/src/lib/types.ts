@@ -861,6 +861,8 @@ export interface JobProgress {
    *                (no granular progress)
    * 'consolidate-verify' = that full copy read back before the increment is
    *                deleted (blocks_done of blocks_total)
+   * 'consolidate-readback' = what of a rebuilt full copy that check did not
+   *                cover, read before it replaces the old one
    */
   phase: 'prepare' | 'backup' | 'finalize' | 'exclusions' | 'verify' | string;
   percent: number;

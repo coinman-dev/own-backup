@@ -13,6 +13,13 @@
   job saved earlier gets its number by itself at its next run; chains go on, and existing files
   are not renamed.
 
+### Fixed
+
+- **The end of a merge no longer looks hung.** After the new full backup is validated, the
+  program reads the rest of it before replacing the old one — minutes that used to show a
+  check standing at 100 %. They now have their own line, bar and estimate, count in the
+  round indicator, and can be cancelled.
+
 ## 0.2.3-beta — 2026-11-24
 
 ### Changed

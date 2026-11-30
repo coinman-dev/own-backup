@@ -48,6 +48,10 @@
   // at 100 % (16.11.2026: 3.5 min on a 64 GB base).
   const consolidating = $derived(progress?.phase === 'consolidate');
   const consolidateChecking = $derived(progress?.phase === 'consolidate-verify');
+  // What of a rebuilt full copy that check did not cover, read before the new
+  // copy replaces the old one. Minutes too, and once unreported: the check
+  // stood at 100 % and the window looked hung (30.11.2026).
+  const consolidateReading = $derived(progress?.phase === 'consolidate-readback');
   /* Бегущая полоса — только когда считать нечего. У удаления исключённых
      файлов итог есть (сколько путей велено удалить), поэтому там обычная
      шкала и честное «Осталось»; «сброс кэша» итога не имеет никогда. */
@@ -55,7 +59,7 @@
     finalizing ||
       releasing ||
       opening ||
-      ((excluding || consolidating || consolidateChecking) && (progress?.blocks_total ?? 0) === 0),
+      ((excluding || consolidating || consolidateChecking || consolidateReading) && (progress?.blocks_total ?? 0) === 0),
   );
   /** The job copies an encrypted container (BitLocker/LUKS) that it opens with
    *  a password: the copy then holds the volume DECRYPTED. Without archive
@@ -138,7 +142,7 @@
     if (p?.overall_percent != null) return p.overall_percent;
     if (!p || p.phase === 'prepare') return 0;
     if (p.phase === 'scheduled-verify') return p.percent;
-    if (p.phase === 'consolidate' || p.phase === 'consolidate-verify') return p.percent;
+    if (['consolidate', 'consolidate-verify', 'consolidate-readback'].includes(p.phase)) return p.percent;
     if (['finalize', 'release', 'exclusions-open', 'exclusions'].includes(p.phase))
       return job.advanced.validate_after ? 50 : 100;
     if (job.advanced.validate_after) {
@@ -392,6 +396,7 @@
           {:else if finalizing}{m.dash_phase_finalize()}
           {:else if consolidating}{m.dash_phase_consolidate()}
           {:else if consolidateChecking}{m.dash_phase_consolidate_verify()}
+          {:else if consolidateReading}{m.dash_phase_consolidate_readback()}
           {:else if verifying}{verifyLabel}
           {:else}{m.dash_phase_backup()}{/if}
         </span>
@@ -425,7 +430,7 @@
           </span>
         {/if}
       </div>
-      <div class="bar"><div class="bar-fill" class:verify={verifying || consolidateChecking} class:indet={indetBar} style="width:{indetBar ? 100 : (progress?.percent ?? 0)}%"></div></div>
+      <div class="bar"><div class="bar-fill" class:verify={verifying || consolidateChecking || consolidateReading} class:indet={indetBar} style="width:{indetBar ? 100 : (progress?.percent ?? 0)}%"></div></div>
       <div class="progress-meta">
         <span class="route" title="{sourceSummary(job)} → {destPath}">
           {sourceSummary(job)} → {destPath}
