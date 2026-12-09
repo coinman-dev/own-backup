@@ -2,6 +2,27 @@
 
 # Changelog
 
+## 0.2.4-beta — 2026-12-09
+
+### Changed
+
+- **Cleanup: files by masks can be removed at once,** with no analysis and no look through the
+  list required. The list can still be opened and files unticked. They are still not part of the
+  automatic cleanup or of the cleanup before a copy.
+- **Whole-disk copies on Linux carry the disk's number** (`Job_disk1_5-full_…`), as on Windows. A
+  job saved earlier gets its number by itself at its next run; chains go on, and existing files
+  are not renamed.
+
+### Fixed
+
+- **The end of a merge no longer looks hung.** After the new full backup is validated, the
+  program reads the rest of it before replacing the old one — minutes that used to show a
+  check standing at 100 %. They now have their own line, bar and estimate, count in the
+  round indicator, and can be cancelled.
+- **The round indicator no longer starts again from 0** when a run first finishes a merge that
+  an earlier run left half-done (for example after a shutdown): that merge is counted as the
+  run's first part.
+
 ## 0.2.3-beta — 2026-11-24
 
 ### Changed

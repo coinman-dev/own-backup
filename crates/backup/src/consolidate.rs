@@ -135,6 +135,9 @@ pub enum StepProgress {
     Rebuilding { done: u64, total: u64 },
     /// The base is being read back: `done` of `total` blocks.
     Checking { done: u64, total: u64 },
+    /// The clusters of a rebuilt base that the check did not cover are being
+    /// read back before it replaces the old one: `done` of `total`.
+    ReadingBack { done: u64, total: u64 },
 }
 
 /// A step's key, check and progress.
@@ -716,17 +719,25 @@ fn check_sibling(
 
 /// The fold and compaction progress of a step: the phase, every 128 MiB of
 /// records — often enough for a cancel to be heard, rarely enough not to
-/// flood the window.
+/// flood the window. The read-back is reported like the copy: on 30.11.2026
+/// it read for 8 minutes after the check with nothing on the screen moving
+/// and no cancel heard.
 fn sibling_tick(
     progress: &mut dyn FnMut(StepProgress) -> Result<()>,
     phase: crate::seal::obk::SiblingPhase,
     done: u64,
     total: u64,
 ) -> Result<()> {
-    if phase == crate::seal::obk::SiblingPhase::Copy
-        && (done.is_multiple_of(2048) || done + 1 == total)
-    {
-        progress(StepProgress::Rebuilding { done, total })?;
+    use crate::seal::obk::SiblingPhase;
+
+    if total == 0 && phase == SiblingPhase::ReadBack {
+        return Ok(()); // the check read everything
+    }
+    if done.is_multiple_of(2048) || done + 1 >= total {
+        progress(match phase {
+            SiblingPhase::Copy => StepProgress::Rebuilding { done, total },
+            SiblingPhase::ReadBack => StepProgress::ReadingBack { done, total },
+        })?;
     }
     Ok(())
 }
@@ -1039,7 +1050,12 @@ fn execute_with(
             Some(_) => Some(&mut read),
             None => None,
         };
-        if let Some(compacted) = crate::seal::obk::compact_if_needed_checked(base, &key, check)? {
+        let mut tick = |phase: crate::seal::obk::SiblingPhase, done: u64, total: u64| {
+            sibling_tick(&mut **progress.borrow_mut(), phase, done, total)
+        };
+        if let Some(compacted) =
+            crate::seal::obk::compact_if_needed_checked(base, &key, &mut tick, check)?
+        {
             bytes_orphaned = 0;
             checked = marker.check.is_some();
             info!(base = %base.display(), before = compacted.before_bytes,
@@ -1280,6 +1296,47 @@ pub fn resume_pending_with(
     Ok(report)
 }
 
+/// A step a crash or a shutdown left half-done, as its marker names it: what
+/// the next run of the folder's job finishes first, before its copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingStep {
+    pub base: PathBuf,
+    /// The increment being folded in; still on disk.
+    pub victim: PathBuf,
+    /// The read-back the step owes.
+    pub check: Option<FoldCheck>,
+}
+
+/// The steps [`resume_pending_with`] would take up in `folder`, without
+/// taking them: for the round indicator to count them in the run. A marker
+/// whose increment is gone (only the marker left to clear) and one that
+/// cannot be read are not work and are left out.
+pub fn pending_steps(folder: &Path) -> Vec<PendingStep> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut steps: Vec<PendingStep> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(MARKER_SUFFIX))
+        })
+        .filter_map(|p| {
+            let m = read_marker(&p)?;
+            let base = name_inside(folder, &m.base).ok()?;
+            let victim = name_inside(folder, &m.victim).ok()?;
+            victim.exists().then_some(PendingStep {
+                base,
+                victim,
+                check: m.check,
+            })
+        })
+        .collect();
+    steps.sort_by(|a, b| a.base.cmp(&b.base));
+    steps
+}
+
 /// What a recovery pass over a folder found and what it managed to finish.
 ///
 /// It used to return a bare count of markers cleared, which made "three
@@ -1318,6 +1375,45 @@ impl ResumeReport {
 mod tests {
     use super::*;
     use crate::vhdx_format::VhdxWriter;
+
+    /// The steps a run will finish first, as the round indicator counts
+    /// them: one whose increment is still there; not one with only its
+    /// marker left, nor an unreadable marker.
+    #[test]
+    fn pending_steps_are_the_markers_with_work_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let marker = |base: &str, victim: &str| {
+            serde_json::json!({
+                "version": MARKER_VERSION, "started_at": "2026-11-25T13:29:45Z",
+                "base": base, "victim": victim, "next": null, "check": "whole",
+            })
+            .to_string()
+        };
+        std::fs::write(d.join("a-full.obk"), b"").unwrap();
+        std::fs::write(d.join("a-inc.obk"), b"").unwrap();
+        std::fs::write(
+            marker_path(&d.join("a-full.obk")),
+            marker("a-full.obk", "a-inc.obk"),
+        )
+        .unwrap();
+        std::fs::write(
+            marker_path(&d.join("b-full.obk")),
+            marker("b-full.obk", "b-gone.obk"),
+        )
+        .unwrap();
+        std::fs::write(marker_path(&d.join("c-full.obk")), b"{not json").unwrap();
+
+        assert_eq!(
+            pending_steps(d),
+            vec![PendingStep {
+                base: d.join("a-full.obk"),
+                victim: d.join("a-inc.obk"),
+                check: Some(FoldCheck::Whole),
+            }]
+        );
+        assert!(pending_steps(&d.join("missing")).is_empty());
+    }
 
     /// The crash-path question "did the fold already happen?" must be answered
     /// from the DATA. The old answer — "the child's parent linkage went stale"
@@ -2941,6 +3037,60 @@ mod tests {
         assert_eq!(checks_started(&seen), 1);
         assert!(!inc1.exists());
         assert!(!marker_path(&base).exists());
+        assert_eq!(read_obk(&inc2, &keys), leaf_before);
+    }
+
+    /// What the check does not cover is read back before the new base
+    /// replaces the old one: that is reported to its end, and a cancel during
+    /// it is heard — the old base, the increment and the marker stay.
+    #[test]
+    fn the_read_back_of_a_rebuilt_base_is_reported_and_can_be_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = obk_keys();
+        let (base, inc1, inc2) = obk_checkable_chain(dir.path(), &keys, None);
+        let leaf_before = read_obk(&inc2, &keys);
+        let before = std::fs::read(&base).unwrap();
+        // No check asked for: the whole rebuilt base is left to the read-back.
+        let step = |progress: &mut dyn FnMut(StepProgress) -> Result<()>| {
+            execute_with(
+                &base,
+                &inc1,
+                Some(&inc2),
+                &mut StepOptions {
+                    keys: Some(&keys),
+                    check: None,
+                    progress,
+                },
+            )
+        };
+
+        let result = step(&mut |p| match p {
+            StepProgress::ReadingBack { .. } => Err(OwnBackupError::Cancelled),
+            _ => Ok(()),
+        });
+        assert!(matches!(result, Err(OwnBackupError::Cancelled)));
+        assert_eq!(std::fs::read(&base).unwrap(), before);
+        assert!(inc1.exists());
+        assert!(marker_path(&base).exists());
+        no_stage_left(dir.path());
+
+        let mut seen = Vec::new();
+        step(&mut |p| {
+            seen.push(p);
+            Ok(())
+        })
+        .unwrap();
+        let reading: Vec<(u64, u64)> = seen
+            .iter()
+            .filter_map(|p| match p {
+                StepProgress::ReadingBack { done, total } => Some((*done, *total)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reading.first().map(|r| r.0), Some(0), "{seen:?}");
+        let last = reading.last().unwrap();
+        assert!(last.1 > 0 && last.0 == last.1, "{seen:?}");
+        assert!(!inc1.exists());
         assert_eq!(read_obk(&inc2, &keys), leaf_before);
     }
 

@@ -321,6 +321,7 @@ pub(super) fn build_sibling(
             .filter(|cluster| !covered.contains(cluster))
             .collect();
         let rest_total = rest.len() as u64;
+        let reading = std::time::Instant::now();
         for (done, &cluster) in rest.iter().enumerate() {
             progress(SiblingPhase::ReadBack, done as u64, rest_total)?;
             if output.read_cluster(cluster)?.is_none() {
@@ -333,6 +334,11 @@ pub(super) fn build_sibling(
         drop(source);
         drop(source_file); // close handles before Windows publication
         progress(SiblingPhase::ReadBack, rest_total, rest_total)?;
+        tracing::info!(
+            clusters = rest_total,
+            secs = reading.elapsed().as_secs(),
+            "Rebuilt image: the clusters the check did not cover read back correctly"
+        );
         Ok(CompactionStats {
             before_bytes: before,
             after_bytes: after,
@@ -415,14 +421,15 @@ fn worth_rebuilding(savings: u128, file_len: u128) -> bool {
 /// A conservative live-size bound: maintain only if at least 64 MiB and a
 /// quarter of the file can be reclaimed. Does not sum old per-pass counters.
 pub fn compact_if_needed(path: &Path, chain: &ChainKey) -> Result<Option<CompactionStats>> {
-    compact_if_needed_checked(path, chain, None)
+    compact_if_needed_checked(path, chain, &mut |_, _, _| Ok(()), None)
 }
 
-/// The same, with `check` reading the compacted sibling before it replaces
-/// the image (see [`SiblingCheck`]).
+/// The same, with a progress report and `check` reading the compacted sibling
+/// before it replaces the image (see [`SiblingCheck`]).
 pub fn compact_if_needed_checked(
     path: &Path,
     chain: &ChainKey,
+    progress: &mut dyn FnMut(SiblingPhase, u64, u64) -> Result<()>,
     check: Option<SiblingCheck<'_>>,
 ) -> Result<Option<CompactionStats>> {
     let mut image = ObkImage::open_path(path, chain)?;
@@ -435,7 +442,7 @@ pub fn compact_if_needed_checked(
     if !worth_rebuilding(savings, file_len as u128) {
         return Ok(None);
     }
-    build_sibling(path, chain, None, &mut |_, _, _| Ok(()), check).map(Some)
+    build_sibling(path, chain, None, progress, check).map(Some)
 }
 
 /// Would folding `child` into `base` in place leave the base worth

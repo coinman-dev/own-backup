@@ -142,10 +142,10 @@
   }
 
   /** The ticked items the automatic cleanup can take, and those it cannot
-   *  (cleaned only after a look at their list). */
+   *  (cleaned by hand only). */
   function autoItems() {
     const all = (catalog?.groups ?? []).flatMap((g) => g.items).filter((i) => items.has(i.id) && allowed(i));
-    return { take: all.filter((i) => !i.review), left: all.filter((i) => i.review).map((i) => i.label) };
+    return { take: all.filter((i) => !i.manual_only), left: all.filter((i) => i.manual_only).map((i) => i.label) };
   }
 
   async function saveAuto(schedule: CleanupProfile['schedule']) {
@@ -275,19 +275,6 @@
   function openList(id: string, label: string) {
     viewing = { id, label };
     cleanupState.reviewed = new Set([...cleanupState.reviewed, id]);
-  }
-
-  /** Ticked items cleaned only from a list nobody has opened yet. One the
-   *  analysis found nothing for has nothing to look through. */
-  function unreviewed(): CleanupItem[] {
-    return (catalog?.groups ?? [])
-      .flatMap((g) => g.items)
-      .filter(
-        (i) =>
-          i.review &&
-          items.has(i.id) &&
-          (cleanupState.shown !== 'analyze' || (!cleanupState.reviewed.has(i.id) && (cleanupState.tallies[i.id]?.files ?? 0) > 0)),
-      );
   }
 
   /** Where the junk item is on its way to a cleanup, for its steps. */
@@ -452,7 +439,6 @@
   async function go(mode: 'analyze' | 'run') {
     const list = mode === 'analyze' ? every() : chosen();
     if (list.length === 0) return;
-    if (mode === 'run' && unreviewed().length > 0) return;
     const exclude = mode === 'run' ? list.flatMap((id) => [...(cleanupState.excluded[id]?.keys() ?? [])]) : [];
     if (mode === 'analyze') {
       cleanupState.excluded = {};
@@ -566,10 +552,6 @@
     if (cleanupState.busy === 'run') return `${m.cl_hint_cleaning()} ${formatBytes(total)}`;
     if (askElevate) return isWindows() ? m.cl_elevate_ask() : m.cl_admin_hint_linux();
     if (chosen().length === 0) return m.cl_hint_nothing();
-    const waiting = unreviewed();
-    if (waiting.length > 0 && cleanupState.shown !== 'run') {
-      return m.cl_review_first({ names: waiting.map((i) => i.label).join(', ') });
-    }
     if (cleanupState.report && cleanupState.shown === 'run') {
       const size = formatBytes(cleanupState.report.total.bytes);
       if (cleanupState.report.cancelled) return m.cl_hint_cancelled({ size });
@@ -739,7 +721,7 @@
                   </select>
                 </label>
               {/if}
-              {#if focusedItem.review && junk}
+              {#if focusedItem.manual_only && junk}
                 {@const at = step(focusedItem.id)}
                 {@const found = cleanupState.tallies[focusedItem.id]?.files ?? 0}
                 <ol class="steps">
@@ -938,7 +920,7 @@
       >
       <button
         class="btn green"
-        disabled={!catalog || chosen().length === 0 || unreviewed().length > 0}
+        disabled={!catalog || chosen().length === 0}
         onclick={() => (confirming = true)}
         >{m.cl_clean()}</button
       >

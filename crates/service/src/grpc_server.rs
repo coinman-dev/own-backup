@@ -4756,9 +4756,6 @@ impl BackupService for BackupServiceImpl {
             Refusal::NotAnalyzed => {
                 Status::failed_precondition(tr!("grpc_server.cleanup_not_analyzed").into_owned())
             }
-            Refusal::ReviewFirst => {
-                Status::failed_precondition(tr!("grpc_server.cleanup_review_first").into_owned())
-            }
             Refusal::AnalysisGone => {
                 Status::failed_precondition(tr!("grpc_server.cleanup_analysis_gone").into_owned())
             }

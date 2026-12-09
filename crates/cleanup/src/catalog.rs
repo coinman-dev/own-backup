@@ -224,9 +224,9 @@ impl Item {
         })
     }
 
-    /// Cleaned only as an analysis listed it and the window showed it: the
-    /// junk masks find files no folder of ours vouches for.
-    pub fn reviewed(&self) -> bool {
+    /// Cleaned only when asked for in the window, never on a schedule or
+    /// before a copy: the junk masks find files no folder of ours vouches for.
+    pub fn manual_only(&self) -> bool {
         self.targets.iter().any(|t| t.base == Base::Junk)
     }
 }
@@ -1541,8 +1541,8 @@ pub struct ItemDto {
     pub about: String,
     pub default_on: bool,
     pub per_user: bool,
-    /// Cleaned only after its list was looked through ([`Item::reviewed`]).
-    pub review: bool,
+    /// Never part of the automatic cleanup ([`Item::manual_only`]).
+    pub manual_only: bool,
     /// Removed from an administrator's window only ([`Item::admin_only`]).
     pub admin_only: bool,
 }
@@ -1562,7 +1562,7 @@ pub fn groups() -> Vec<GroupDto> {
                     about: about(i.id),
                     default_on: i.default_on,
                     per_user: i.per_user(),
-                    review: i.reviewed(),
+                    manual_only: i.manual_only(),
                     admin_only: i.admin_only(),
                 })
                 .collect(),
@@ -1683,7 +1683,7 @@ mod tests {
                 .targets
                 .iter()
                 .all(|t| matches!(t.base, Base::VolumeCache | Base::ComponentStore)));
-            assert!(!i.reviewed() && !i.per_user());
+            assert!(!i.manual_only() && !i.per_user());
         }
     }
 

@@ -721,6 +721,9 @@ export interface DiskSourceSpec {
   /** Linux: the disk's `/dev/disk/by-id/…` device (a number names no disk
    *  there). Absent on Windows. */
   device?: string | null;
+  /** Linux: the window's number of the disk when the job was saved
+   *  (`linuxDiskNumber`), for the file names only. Absent on Windows. */
+  file_number?: number | null;
   disk_model: string;
   parts: DiskPartSpec[];
   /** "Загрузочная копия диска" is on for this disk. Decides whether the
@@ -858,6 +861,8 @@ export interface JobProgress {
    *                (no granular progress)
    * 'consolidate-verify' = that full copy read back before the increment is
    *                deleted (blocks_done of blocks_total)
+   * 'consolidate-readback' = what of a rebuilt full copy that check did not
+   *                cover, read before it replaces the old one
    */
   phase: 'prepare' | 'backup' | 'finalize' | 'exclusions' | 'verify' | string;
   percent: number;
@@ -1416,8 +1421,8 @@ export interface CleanupItem {
   default_on: boolean;
   /** Cleaned in each chosen user's folders. */
   per_user: boolean;
-  /** Cleaned only after its list of files was looked through (junk by masks). */
-  review?: boolean;
+  /** Never part of the automatic cleanup (junk by masks). */
+  manual_only?: boolean;
   /** Windows' own components: removed from an administrator's window only. */
   admin_only?: boolean;
 }

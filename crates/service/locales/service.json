@@ -244,10 +244,6 @@
     "ru": "Ничего не удалено: результат анализа устарел, и файлы со снятыми галочками удалились бы вместе с остальными. Нажмите «Анализ» и снимите галочки снова.",
     "en": "Nothing was removed: the analysis is out of date, and the files you unticked would have gone with the rest. Press “Analyse” and untick them again."
   },
-  "grpc_server.cleanup_review_first": {
-    "ru": "Файлы по маскам удаляются только по просмотренному списку — нажмите «Анализ» и откройте «Файлы».",
-    "en": "Files by masks are removed only from a list you have looked through — press “Analyse” and open “Files”."
-  },
   "grpc_server.cleanup_bad_mask": {
     "ru": "Маска «%{mask}» не подходит: нужно только имя файла, и она не должна захватывать обычные файлы — документы, фото, программы (как *.*, *.d* или K*).",
     "en": "The mask \"%{mask}\" will not do: a file name only, and one that does not take ordinary files — documents, photos, programs (as *.*, *.d* or K* would)."
@@ -257,8 +253,8 @@
     "en": "\"%{item}\" is removed only by a computer's administrator."
   },
   "grpc_server.cleanup_not_scheduled": {
-    "ru": "«%{item}» не чистится автоматически: эти файлы удаляются только после просмотра списка.",
-    "en": "\"%{item}\" is not cleaned automatically: those files go only after their list was looked through."
+    "ru": "«%{item}» не чистится автоматически: эти файлы удаляются только из окна программы.",
+    "en": "\"%{item}\" is not cleaned automatically: those files go only from the program's window."
   },
   "grpc_server.cleanup_bad_name": {
     "ru": "Назовите профиль: от 1 до 80 знаков.",

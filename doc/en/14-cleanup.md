@@ -59,7 +59,7 @@ and before the copy of jobs whose Cleanup tab (in the backup settings) ticks **"
 before the copy"** — by the profile chosen there or by the automatic cleanup
 set. What is ticked on the page when Save is pressed is
 cleaned, for the ticked users, with the same ages. **Files by masks are
-not part of it** — they go only after their list was looked through. The
+not part of it** — they go from the window only. The
 set is saved with the rights of whoever saved it and checked again at each
 run. The result goes into Activity as "Scheduled automatic cleanup" or
 "Cleanup before the copy "…"". If the cleanup before a copy cannot run
@@ -150,10 +150,9 @@ name masks — like Ace Utilities' junk cleaning, but more carefully:
   refused.
 - **Age.** Files older than a day, a week (the default), a month or three
   months go.
-- **Only after a look.** The item is cleaned only once its **Files** list
-  was opened after the analysis; the service does not remove it without
-  an analysis. Each file of the list has a tick — untick it and the file
-  stays. Folders are not removed.
+- **Looking first is optional.** The item can be cleaned at once; to keep
+  something, press **Analyse** and open its **Files** list. Each file of the
+  list has a tick — untick it and the file stays. Folders are not removed.
 
 ## Linux
 

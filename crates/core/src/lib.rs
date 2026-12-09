@@ -31,6 +31,7 @@ mod run_progress;
 pub fn run_outline_for_probe(job: &Job) -> String {
     format!("{:?}", run_progress::Outline::of(job, None))
 }
+mod disk_numbers;
 pub mod source_refresh;
 pub mod verification;
 
@@ -810,6 +811,16 @@ pub struct DiskSourceSpec {
     /// in every job saved before Linux copied whole disks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+    /// The number the window gave a Linux disk when the job was saved: its
+    /// place among the machine's disks then (1, 2, 3…), shown as «Диск 1».
+    /// Linux has no disk numbers of its own; the owner wanted them anyway,
+    /// like Windows (2026-11-27). Only the file name uses it — the disk is
+    /// still found by [`Self::device`], so a number that went stale after
+    /// disks were swapped renames nothing and breaks no chain. `None` on
+    /// Windows and in Linux jobs saved before it existed: such a job is
+    /// numbered at its next run (`refresh_job_sources`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_number: Option<u32>,
     pub disk_model: String,
     pub parts: Vec<DiskPartSpec>,
     /// The user ticked "Загрузочная копия диска" for this disk.
@@ -826,16 +837,18 @@ pub struct DiskSourceSpec {
 }
 
 impl DiskSourceSpec {
-    /// The token the disk's images are named by: `disk<N>` on Windows, plain
-    /// `disk` on Linux. A Linux disk has no number, and a token of its by-id
-    /// device (`diskHC3711ED2`) told the owner nothing (2026-11-21); a job
-    /// copies one disk, and its chains are found by the device the images
-    /// record ([`Self::chain_identity`]), not by this name. Copies named by
-    /// the old token stay in their chain for the same reason.
+    /// The token the disk's images are named by: `disk<N>` on Windows; on
+    /// Linux `disk<N>` with the window's number ([`Self::file_number`]), or
+    /// plain `disk` when its disk could not be numbered. A token of the by-id device
+    /// (`diskHC3711ED2`) told the owner nothing (2026-11-21). A Linux chain is
+    /// found by the device the images record ([`Self::chain_identity`]), not
+    /// by this name, so copies named `disk`, `disk2` or by the old token stay
+    /// in one chain.
     pub fn file_tag(&self) -> String {
-        match self.device {
-            Some(_) => "disk".to_string(),
-            None => format!("disk{}", self.disk_number),
+        match (&self.device, self.file_number) {
+            (Some(_), Some(n)) => format!("disk{n}"),
+            (Some(_), None) => "disk".to_string(),
+            (None, _) => format!("disk{}", self.disk_number),
         }
     }
 
@@ -2406,7 +2419,49 @@ async fn refresh_job_sources(store: &JobStore, job: Job) -> (Job, Localized, Opt
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+/// Linux: a whole-disk job saved before disks had numbers gets its disk's
+/// number now, and keeps it. Waiting for the owner to save the job again left
+/// its copies named plain `disk` (2026-11-29).
+#[cfg(target_os = "linux")]
+async fn refresh_job_sources(store: &JobStore, job: Job) -> (Job, Localized, Option<String>) {
+    use own_backup_inventory::DiskInventory;
+    let device = match &job.disk_source {
+        Some(ds) if ds.file_number.is_none() => ds.device.clone(),
+        _ => None,
+    };
+    let Some(device) = device else {
+        return (job, Localized::default(), None);
+    };
+    // Only a name is at stake: without a number the copy is made as before.
+    let number = match own_backup_inventory::LinuxInventory::new()
+        .enumerate_disks()
+        .await
+    {
+        Ok(disks) => disk_numbers::number_of(&disks, &device),
+        Err(e) => {
+            warn!(job = %job.name, error = %e, "the disks could not be listed — the copy is named without a number");
+            None
+        }
+    };
+    let Some(number) = number else {
+        return (job, Localized::default(), None);
+    };
+    info!(job = %job.name, device = %device, number, "the job's disk is numbered for its file names");
+    let mut numbered = job;
+    if let Some(ds) = numbered.disk_source.as_mut() {
+        ds.file_number = Some(number);
+    }
+    let job = match store.refresh_sources(&numbered) {
+        Ok(saved) => saved,
+        Err(e) => {
+            warn!(job = %numbered.name, error = %e, "the disk's number could not be saved");
+            numbered
+        }
+    };
+    (job, Localized::default(), None)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 async fn refresh_job_sources(_store: &JobStore, job: Job) -> (Job, Localized, Option<String>) {
     (job, Localized::default(), None)
 }
@@ -3990,7 +4045,9 @@ pub(crate) enum ConsolidationStop {
 
 /// What a consolidation step tells the window: `consolidate` while it folds
 /// (no count in place, the bar runs; clusters written when the base is
-/// rebuilt), `consolidate-verify` while it reads the base back.
+/// rebuilt), `consolidate-verify` while it reads the base back,
+/// `consolidate-readback` while it reads what of a rebuilt base that check
+/// did not cover.
 fn consolidation_reporter<'a>(
     tail: &'a RunTail<'a>,
     image: Option<&'a Path>,
@@ -4009,6 +4066,18 @@ fn consolidation_reporter<'a>(
     let mut last_emit = std::time::Instant::now();
     let mut rate: Option<VerifyRate> = None;
     let mut rebuild_started: Option<std::time::Instant> = None;
+    let mut reading_started: Option<std::time::Instant> = None;
+    // Clusters of an encrypted image, 64 KiB each.
+    let cluster_speed = |done: u64, started: std::time::Instant| {
+        let secs = started.elapsed().as_secs_f64();
+        let bytes =
+            done as f64 * (1u64 << own_backup_backup::seal::context::OBK_CLUSTER_BITS) as f64;
+        if secs > 1.0 {
+            bytes / secs / 1e6
+        } else {
+            0.0
+        }
+    };
     move |p| {
         if tail.cancel.load(Ordering::SeqCst) {
             return Err(own_backup_common::OwnBackupError::Cancelled);
@@ -4017,12 +4086,15 @@ fn consolidation_reporter<'a>(
             StepProgress::Folding => ("consolidate", 0, 0, 0.0),
             StepProgress::Rebuilding { done, total } => {
                 let started = *rebuild_started.get_or_insert_with(std::time::Instant::now);
-                let secs = started.elapsed().as_secs_f64();
-                // Clusters of an encrypted image, 64 KiB each.
-                let bytes = done as f64
-                    * (1u64 << own_backup_backup::seal::context::OBK_CLUSTER_BITS) as f64;
-                let mbps = if secs > 1.0 { bytes / secs / 1e6 } else { 0.0 };
-                ("consolidate", done, total, mbps)
+                ("consolidate", done, total, cluster_speed(done, started))
+            }
+            StepProgress::ReadingBack { done, total } => {
+                if done == 0 {
+                    reading_started = None; // another step's
+                }
+                let started = *reading_started.get_or_insert_with(std::time::Instant::now);
+                let mbps = cluster_speed(done, started);
+                ("consolidate-readback", done, total, mbps)
             }
             StepProgress::Checking { done, total } => {
                 let rate = rate
@@ -4032,7 +4104,8 @@ fn consolidation_reporter<'a>(
         };
         let permille = if total > 0 { done * 1000 / total } else { 0 };
         let phase_changed = matches!(p, StepProgress::Folding)
-            || matches!(p, StepProgress::Checking { done: 0, .. });
+            || matches!(p, StepProgress::Checking { done: 0, .. })
+            || matches!(p, StepProgress::ReadingBack { done: 0, .. });
         if phase_changed || permille != last_permille || last_emit.elapsed().as_millis() >= 400 {
             last_permille = permille;
             last_emit = std::time::Instant::now();
@@ -5309,13 +5382,15 @@ async fn perform_backup(
 #[cfg(test)]
 mod tests {
     /// The window previews the file name with its own copy of this rule
-    /// (`diskFileTag` in `diskNames.ts`): plain `disk` for a disk named by its
-    /// by-id device, `disk<N>` for a Windows disk number.
+    /// (`diskFileTag` in `diskNames.ts`): `disk<N>` for a Windows disk number
+    /// and for a Linux disk the window numbered, plain `disk` for a Linux job
+    /// saved without a number.
     #[test]
-    fn a_disk_named_by_its_device_is_tagged_disk() {
+    fn a_disk_is_tagged_by_its_number_or_plain_disk() {
         let mut ds = super::DiskSourceSpec {
             disk_number: 0,
             device: Some("/dev/disk/by-id/ata-TEST".into()),
+            file_number: None,
             disk_model: String::new(),
             parts: Vec::new(),
             bootable: false,
@@ -5325,7 +5400,10 @@ mod tests {
             ds.chain_identity().as_deref(),
             Some("/dev/disk/by-id/ata-TEST")
         );
+        ds.file_number = Some(2);
+        assert_eq!(ds.file_tag(), "disk2");
         ds.device = None;
+        ds.file_number = None;
         ds.disk_number = 3;
         assert_eq!(ds.file_tag(), "disk3");
     }
@@ -7198,6 +7276,21 @@ mod tests {
             5,
             "the next full of this disk follows its own chain 4, not the other disk's 9"
         );
+        // The job saved again with a number (`disk1`): still the same chain.
+        let numbered = DiskSourceSpec {
+            file_number: Some(1),
+            ..ds.clone()
+        };
+        assert_eq!(numbered.file_tag(), "disk1");
+        let tag = numbered.file_tag();
+        let id = numbered.chain_identity();
+        let plan = plan_run_for_disk_tag(&job, d, &tag, &id);
+        assert_eq!(plan.kind, "incremental");
+        assert_eq!(
+            plan.parent_image.as_deref(),
+            Some(d.join(old_inc).as_path())
+        );
+        assert_eq!(next_chain_number_for_disk(&job, d, &tag, &id), 5);
 
         // The versions list keeps the old chain and the new full of one disk
         // in one group, whatever their names.
@@ -8469,6 +8562,7 @@ mod linux_run_tests {
         let ds = DiskSourceSpec {
             disk_number: 0,
             device: Some(disk.to_str().unwrap().into()),
+            file_number: None,
             disk_model: "file disk".into(),
             parts: [(1, &p1), (2, &p2)]
                 .iter()

@@ -7,8 +7,8 @@
 //! written whole by the window through `Cleanup` (`save_profile`). Whoever
 //! saved it is remembered with what they may clean; each run checks the set
 //! against that again, as a request from them would be. Junk by masks is not
-//! part of it: those files go only from a list someone looked through
-//! ([`own_backup_cleanup::catalog::Item::reviewed`]).
+//! part of it: those files go only when someone asks in the window
+//! ([`own_backup_cleanup::catalog::Item::manual_only`]).
 //!
 //! Profiles (`cleanup-profiles.json`): sets saved under a name from the page
 //! («Сохранить профиль как…»). A job chooses one for its cleanup before the
@@ -260,7 +260,7 @@ impl AutoCleanup {
         let ids: Vec<String> = p
             .items
             .iter()
-            .filter(|id| catalog::item(id).is_some_and(|i| !i.reviewed()))
+            .filter(|id| catalog::item(id).is_some_and(|i| !i.manual_only()))
             .cloned()
             .collect();
         if ids.is_empty() || p.users.is_empty() && ids.iter().all(|id| per_user(id)) {
@@ -388,7 +388,7 @@ impl AutoCleanup {
 fn check_set(asker: &Asker, items: &[String], users: &[String]) -> Result<(), Refusal> {
     if let Some(id) = items
         .iter()
-        .find(|id| catalog::item(id).is_some_and(|i| i.reviewed()))
+        .find(|id| catalog::item(id).is_some_and(|i| i.manual_only()))
     {
         return Err(Refusal::NotScheduled(catalog::label(id)));
     }

@@ -19,6 +19,6 @@ export const cleanupState = $state({
   stale: false,
   /** Per item: the files of the analysis' list unticked in its window. */
   excluded: {} as Record<string, Map<string, number>>,
-  /** Items whose list was opened since the analysis. */
+  /** Items whose list was opened since the analysis (for the steps shown). */
   reviewed: new Set<string>(),
 });

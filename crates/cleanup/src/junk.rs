@@ -1,5 +1,6 @@
-//! Junk by file masks — Ace Utilities' "Clean Junk", made safe (owner,
-//! 2026-10-28: «только после просмотра списка»).
+//! Junk by file masks — Ace Utilities' "Clean Junk", made safe. Looking through
+//! the list first was required until 2026-11-29 (owner: «удалять можно без
+//! просмотра файлов»); it is offered now.
 //!
 //! Another cleaner's masks over whole disks took, on the owner's machine, the
 //! Acronis agent's keys (`*.prv`), a document's backup (`*.bak`) and DaVinci
@@ -15,8 +16,10 @@
 //! - a mask too broad to mean junk (`*.*`, `*.d*`) is refused;
 //! - this program's own files (`.own-backup-*`, backup images) never match;
 //! - a file is junk only when unchanged for the days given (a week);
-//! - the cleanup removes only what the analysis listed and the window showed
-//!   ([`crate::catalog::Item::reviewed`]), never a folder.
+//! - after an analysis the cleanup removes only what it listed, less the files
+//!   unticked; a folder is never removed;
+//! - it is not part of the automatic cleanup
+//!   ([`crate::catalog::Item::manual_only`]).
 
 use std::fs;
 use std::path::{Path, PathBuf};

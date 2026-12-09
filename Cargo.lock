@@ -2943,7 +2943,7 @@ dependencies = [
 
 [[package]]
 name = "own-backup-backup"
-version = "0.2.3-beta"
+version = "0.2.4-beta"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2987,7 +2987,7 @@ dependencies = [
 
 [[package]]
 name = "own-backup-cleanup"
-version = "0.2.3-beta"
+version = "0.2.4-beta"
 dependencies = [
  "libc",
  "own-backup-common",
@@ -3002,7 +3002,7 @@ dependencies = [
 
 [[package]]
 name = "own-backup-cli"
-version = "0.2.3-beta"
+version = "0.2.4-beta"
 dependencies = [
  "chrono",
  "clap",
@@ -3031,7 +3031,7 @@ dependencies = [
 
 [[package]]
 name = "own-backup-client"
-version = "0.2.3-beta"
+version = "0.2.4-beta"
 dependencies = [
  "hyper-util",
  "own-backup-backup",
@@ -3053,7 +3053,7 @@ dependencies = [
 
 [[package]]
 name = "own-backup-common"
-version = "0.2.3-beta"
+version = "0.2.4-beta"
 dependencies = [
  "chrono",
  "libc",
@@ -3069,7 +3069,7 @@ dependencies = [
 
 [[package]]
 name = "own-backup-core"
-version = "0.2.3-beta"
+version = "0.2.4-beta"
 dependencies = [
  "chrono",
  "own-backup-backup",
@@ -3090,7 +3090,7 @@ dependencies = [
 
 [[package]]
 name = "own-backup-gui"
-version = "0.2.3-beta"
+version = "0.2.4-beta"
 dependencies = [
  "chrono",
  "glib",
@@ -3132,7 +3132,7 @@ dependencies = [
 
 [[package]]
 name = "own-backup-inventory"
-version = "0.2.3-beta"
+version = "0.2.4-beta"
 dependencies = [
  "async-trait",
  "own-backup-common",
@@ -3146,7 +3146,7 @@ dependencies = [
 
 [[package]]
 name = "own-backup-metadata"
-version = "0.2.3-beta"
+version = "0.2.4-beta"
 dependencies = [
  "chrono",
  "own-backup-common",
@@ -3161,7 +3161,7 @@ dependencies = [
 
 [[package]]
 name = "own-backup-restore"
-version = "0.2.3-beta"
+version = "0.2.4-beta"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3181,7 +3181,7 @@ dependencies = [
 
 [[package]]
 name = "own-backup-scheduler"
-version = "0.2.3-beta"
+version = "0.2.4-beta"
 dependencies = [
  "chrono",
  "cron",
@@ -3197,7 +3197,7 @@ dependencies = [
 
 [[package]]
 name = "own-backup-service"
-version = "0.2.3-beta"
+version = "0.2.4-beta"
 dependencies = [
  "async-stream",
  "chrono",
@@ -3235,7 +3235,7 @@ dependencies = [
 
 [[package]]
 name = "own-backup-shell"
-version = "0.2.3-beta"
+version = "0.2.4-beta"
 dependencies = [
  "gtk",
  "libc",
@@ -3249,7 +3249,7 @@ dependencies = [
 
 [[package]]
 name = "own-backup-snapshot"
-version = "0.2.3-beta"
+version = "0.2.4-beta"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3266,7 +3266,7 @@ dependencies = [
 
 [[package]]
 name = "own-backup-tc-plugin"
-version = "0.2.3-beta"
+version = "0.2.4-beta"
 dependencies = [
  "hyper-util",
  "own-backup-common",
@@ -3474,9 +3474,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -4161,9 +4161,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
