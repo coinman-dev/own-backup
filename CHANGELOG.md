@@ -2,7 +2,7 @@
 
 # Changelog
 
-## Next version
+## 0.2.4-beta — 2026-12-09
 
 ### Changed
 
@@ -19,6 +19,9 @@
   program reads the rest of it before replacing the old one — minutes that used to show a
   check standing at 100 %. They now have their own line, bar and estimate, count in the
   round indicator, and can be cancelled.
+- **The round indicator no longer starts again from 0** when a run first finishes a merge that
+  an earlier run left half-done (for example after a shutdown): that merge is counted as the
+  run's first part.
 
 ## 0.2.3-beta — 2026-11-24
 
