@@ -4,9 +4,8 @@
   // plain and cannot be undone, so it is asked for twice: the button, then
   // the question in the same bar.
   import { onMount } from 'svelte';
-  import { listen } from '@tauri-apps/api/event';
   import { api } from '../lib/api';
-  import { formatBytes } from '../lib/format';
+  import { formatBytes, formatClock } from '../lib/format';
   import { m } from '../lib/paraglide/messages';
   import CleanupFilesModal from '../components/CleanupFilesModal.svelte';
   import Modal from '../components/Modal.svelte';
@@ -14,7 +13,7 @@
   import CleanupAutoModal from '../components/CleanupAutoModal.svelte';
   import CleanupProfileModal from '../components/CleanupProfileModal.svelte';
   import { pickPath } from '../lib/pickPath.svelte';
-  import { cleanupState } from '../lib/cleanupStore.svelte';
+  import { cleanupState, closeCleanupStep, lastDismMs, listenCleanup } from '../lib/cleanupStore.svelte';
   import { maskProblem } from '../lib/junkMasks';
   import { isWindows } from '../lib/platformStore.svelte';
   import type {
@@ -24,7 +23,6 @@
     CleanupNamedProfile,
     CleanupOptions,
     CleanupProfile,
-    CleanupProgress,
     CleanupReport,
     CleanupTally,
   } from '../lib/types';
@@ -326,22 +324,7 @@
         junk = { ...kept, folders: c.admin ? kept.folders : [] };
       })
       .catch((e) => (loadError = String(e)));
-    const un = listen<CleanupProgress>('cleanup-progress', (e) => {
-      const p = e.payload;
-      if (cleanupState.busy && p.mode === cleanupState.busy) {
-        // A report of what the item is busy with counts nothing: kept apart,
-        // so an item being measured does not read as «nothing found».
-        if (p.stage) {
-          cleanupState.current = { item: p.item, stage: p.stage === 'started' ? null : p.stage };
-        } else {
-          if (cleanupState.current?.item !== p.item) cleanupState.current = { item: p.item, stage: null };
-          cleanupState.tallies = { ...cleanupState.tallies, [p.item]: p };
-        }
-      }
-    });
-    return () => {
-      un.then((f) => f());
-    };
+    void listenCleanup();
   });
 
   function toggleItem(id: string) {
@@ -448,6 +431,7 @@
     error = null;
     cleanupState.report = null;
     cleanupState.busy = mode;
+    cleanupState.cancelling = false;
     cleanupState.current = null;
     cleanupState.shown = mode;
     cleanupState.stale = false;
@@ -457,6 +441,8 @@
         mode === 'analyze'
           ? await api.cleanupAnalyze(list, [...users], options())
           : await api.cleanupRun(list, [...users], options(), exclude);
+      // Only a step that ran to the end tells how long the next one takes.
+      if (!r.cancelled) closeCleanupStep();
       cleanupState.report = r;
       cleanupState.tallies = Object.fromEntries(r.items.map((i) => [i.id, i]));
     } catch (e) {
@@ -482,7 +468,31 @@
     return stage ? m.cl_now_stage({ item: label, stage }) : m.cl_now({ item: label });
   });
 
+  // DISM's steps run for minutes with nothing to count: how long this one
+  // has run, and about how long it has left by the last time it ran.
+  let clockMs = $state(Date.now());
+  const dismStep = $derived(
+    cleanupState.busy && cleanupState.current?.stage ? cleanupState.current : null,
+  );
+  $effect(() => {
+    if (!dismStep) return;
+    clockMs = Date.now();
+    const id = setInterval(() => (clockMs = Date.now()), 1000);
+    return () => clearInterval(id);
+  });
+  const timeText = $derived.by(() => {
+    if (!dismStep) return '';
+    const elapsed = Math.max(0, clockMs - dismStep.since);
+    const last = lastDismMs(dismStep.stage);
+    const shown = formatClock(elapsed);
+    if (last == null) return m.cl_dism_elapsed({ elapsed: shown });
+    if (elapsed < last)
+      return m.cl_dism_left({ elapsed: shown, left: formatClock(last - elapsed) });
+    return m.cl_dism_over({ elapsed: shown, last: formatClock(last) });
+  });
+
   function cancel() {
+    cleanupState.cancelling = true;
     api.cleanupCancel().catch(() => {});
   }
 
@@ -906,6 +916,7 @@
       {hint()}
       {#if cleanupState.busy}
         {#if nowText}<div class="now">{nowText}</div>{/if}
+        {#if timeText}<div class="now">{timeText}</div>{/if}
         <div class="run-bar" role="progressbar" aria-busy="true"><div></div></div>
       {/if}
     </div>
