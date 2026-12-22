@@ -2,6 +2,22 @@
 
 # Changelog
 
+## 0.2.5-beta — 2026-12-22
+
+### Changed
+
+- **Cleanup: the Windows update steps (DISM) show how long they have run and roughly how much
+  is left.** The estimate comes from how long the same step took last time on this computer;
+  the first run shows only the time spent.
+
+### Fixed
+
+- **A job's settings no longer drop "Bootable disk copy".** Opening the settings of a
+  whole-disk job made with this box ticked showed it unticked and greyed out, and saving them
+  turned it off, so the next copies stopped carrying the boot entries. Open such a job's
+  settings once and save them: the box is ticked again and the next copy carries them; no new
+  full backup is needed.
+
 ## 0.2.4-beta — 2026-12-09
 
 ### Changed
