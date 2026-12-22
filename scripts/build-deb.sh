@@ -119,7 +119,7 @@ chmod -R go-w "$stage/usr/share/own-backup"
 # --- system integration -------------------------------------------------------
 install -D -m644 "$pkg/own-backup.service" "$stage/usr/lib/systemd/system/own-backup.service"
 install -D -m644 "$pkg/own-backup.sysusers" "$stage/usr/lib/sysusers.d/own-backup.conf"
-install -D -m644 "$pkg/own-backup.tmpfiles" "$stage/usr/lib/tmpfiles.d/own-backup.conf"
+install -D -m644 "$pkg/own-backup.files" "$stage/usr/lib/tmpfiles.d/own-backup.conf"
 install -D -m644 "$pkg/com.ownbackup.policy" "$stage/usr/share/polkit-1/actions/com.ownbackup.policy"
 install -D -m644 "$pkg/own-backup.desktop" "$stage/usr/share/applications/own-backup.desktop"
 install -D -m644 "$pkg/own-backup-tray.desktop" "$stage/etc/xdg/autostart/own-backup-tray.desktop"

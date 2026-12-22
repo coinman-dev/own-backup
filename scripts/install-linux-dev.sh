@@ -35,7 +35,7 @@ for name in own-backup-cli own-backup-gui; do
 done
 install -D -m644 "$pkg/own-backup.service" /usr/lib/systemd/system/own-backup.service
 install -D -m644 "$pkg/own-backup.sysusers" /usr/lib/sysusers.d/own-backup.conf
-install -D -m644 "$pkg/own-backup.tmpfiles" /usr/lib/tmpfiles.d/own-backup.conf
+install -D -m644 "$pkg/own-backup.files" /usr/lib/tmpfiles.d/own-backup.conf
 install -D -m644 "$pkg/com.ownbackup.policy" /usr/share/polkit-1/actions/com.ownbackup.policy
 
 systemd-sysusers /usr/lib/sysusers.d/own-backup.conf
