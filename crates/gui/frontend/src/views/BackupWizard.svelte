@@ -482,14 +482,18 @@
    *  the user's hand as volumes unlock. */
   let bootCopyOn = $state<string[]>([]);
   function isBootableCopy(d: DiskInfo): boolean {
-    // A saved job cannot be edited, so there is no switch to read — say what
-    // the copy actually holds.
+    // A saved job's source cannot be edited, so there is no switch to read.
+    // What the job was saved with comes first: the save below writes this
+    // answer back, and a wrong "no" here once turned a bootable copy into a
+    // plain one on the first save of its schedule (22.12.2026).
     if (sourceReadonly) {
-      const need = bootParts(d);
-      return need.length > 0 && need.every((p) => {
-        const dev = partDevice(p);
-        return !!dev && job.sources.includes(dev);
-      });
+      if (job.disk_source?.bootable && isSpecDisk(job.disk_source, d)) return true;
+      // A job saved before the flag existed: say what the copy actually
+      // holds. The MSR has no volume to list among the sources — the layout
+      // keeps it (`msrKept`) — so it cannot be asked for, and asking for it
+      // made every such copy read as not bootable.
+      const need = bootParts(d).filter((p) => partDevice(p) != null);
+      return need.length > 0 && need.every((p) => job.sources.includes(partDevice(p)!));
     }
     return bootCopyOn.includes(d.device_id);
   }
