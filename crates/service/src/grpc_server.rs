@@ -1747,7 +1747,7 @@ impl BackupService for BackupServiceImpl {
             ));
         }
         info!(job = %p.job_id, on = p.on, "gRPC: SetShutdownAfterRun");
-        let snapshot = self.state.queue.snapshot();
+        let snapshot = self.state.queue.snapshot_beside(&self.state.busy);
         // Every window shows the same tick.
         let _ = self.state.events.send(Event {
             kind: "queue".into(),
@@ -1758,7 +1758,7 @@ impl BackupService for BackupServiceImpl {
 
     async fn get_queue(&self, req: Request<Empty>) -> Result<Response<JsonReply>, Status> {
         check_auth(&req, &self.service_token)?;
-        json_reply(&self.state.queue.snapshot())
+        json_reply(&self.state.queue.snapshot_beside(&self.state.busy))
     }
 
     async fn list_activity(&self, req: Request<Empty>) -> Result<Response<JsonReply>, Status> {
@@ -4901,14 +4901,11 @@ impl BackupService for BackupServiceImpl {
         let op: Op = serde_json::from_str(&req.into_inner().json)
             .map_err(|e| Status::invalid_argument(format!("ssd_refresh: {e}")))?;
         // The check reads everyone's files and its report lists their paths.
-        // Another window learns only that it is not an administrator's.
-        if !admin {
-            if matches!(op, Op::State) {
-                return json_reply(&crate::ssd_refresh::StateReply {
-                    admin: false,
-                    running: None,
-                });
-            }
+        // Another window — the same person's, opened again without elevation
+        // — sees the check that runs (it names no file, and its events go to
+        // every window anyway) and may stop it: that harms nothing, and the
+        // general stop button reaches it too.
+        if !admin && !matches!(op, Op::State | Op::Cancel) {
             return Err(Status::permission_denied(
                 tr!("grpc_server.ssd_refresh_admin_only").into_owned(),
             ));
@@ -4923,7 +4920,7 @@ impl BackupService for BackupServiceImpl {
         };
         let blocking = |e: tokio::task::JoinError| Status::internal(e.to_string());
         let volume = match op {
-            Op::State => return json_reply(&ssd.state()),
+            Op::State => return json_reply(&ssd.state(admin)),
             Op::Cancel => {
                 ssd.cancel();
                 return json_reply(&serde_json::json!({}));

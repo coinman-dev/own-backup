@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use own_backup_common::config::AppConfig;
 
+use crate::jobs::QueueSnapshot;
 use crate::service_link::ServiceLink;
 
 /// One frame after another at this pace: a turn of the arrow in about 2.4 s.
@@ -101,7 +102,7 @@ fn shrink(rgba: &[u8], from: u32, to: u32) -> Vec<u8> {
     out
 }
 
-/// What the service last said about its jobs.
+/// What the service last said about its work.
 #[derive(Default)]
 pub struct JobWatch {
     busy: AtomicBool,
@@ -109,7 +110,9 @@ pub struct JobWatch {
 }
 
 impl JobWatch {
-    /// A job is running.
+    /// A job is running, or an operation that has the whole machine: a check
+    /// of an SSD goes on with the window closed, and the icon is then all
+    /// that says so.
     pub fn busy(&self) -> bool {
         self.busy.load(Ordering::Relaxed)
     }
@@ -147,11 +150,10 @@ pub fn watch_jobs() -> Arc<JobWatch> {
             runtime.block_on(async {
                 let mut seen = None;
                 loop {
-                    let answer = current_job(&link).await;
-                    shared
-                        .busy
-                        .store(matches!(answer, Some(Some(_))), Ordering::Relaxed);
-                    if let Some(id) = answer.and_then(|now| newly_started(&mut seen, now)) {
+                    let answer = queue(&link).await;
+                    let working = answer.as_ref().is_some_and(is_working);
+                    shared.busy.store(working, Ordering::Relaxed);
+                    if let Some(id) = answer.and_then(|q| newly_started(&mut seen, q.current)) {
                         let name = job_name(&link, &id).await;
                         *shared
                             .started
@@ -169,13 +171,17 @@ pub fn watch_jobs() -> Arc<JobWatch> {
     watch
 }
 
-/// The job the service is running; `None` if it did not answer. Asked without
-/// starting the service, which `client()` would try to do: this is a decoration,
-/// not a reason to touch it.
-async fn current_job(link: &ServiceLink) -> Option<Option<String>> {
+fn is_working(queue: &QueueSnapshot) -> bool {
+    queue.current.is_some() || queue.machine.is_some()
+}
+
+/// The service's run queue; `None` if it did not answer. Asked without starting
+/// the service, which `client()` would try to do: this is a decoration, not a
+/// reason to touch it.
+async fn queue(link: &ServiceLink) -> Option<QueueSnapshot> {
     let mut client = link.connected().await?;
     match client.get_queue().await {
-        Ok(queue) => Some(queue.current),
+        Ok(queue) => Some(queue),
         Err(_) => {
             link.invalidate().await;
             None
@@ -249,6 +255,19 @@ mod tests {
 
     fn job(id: &str) -> Option<String> {
         Some(id.to_string())
+    }
+
+    #[test]
+    fn the_icon_moves_for_a_job_and_for_what_has_the_machine() {
+        let queue = |current: Option<String>, machine: Option<String>| QueueSnapshot {
+            current,
+            pending: vec!["due".into()],
+            shutdown_after: None,
+            machine,
+        };
+        assert!(is_working(&queue(job("a"), None)));
+        assert!(is_working(&queue(None, Some("SSD check (E:)".into()))));
+        assert!(!is_working(&queue(None, None)), "waiting is not working");
     }
 
     #[test]

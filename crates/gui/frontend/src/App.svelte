@@ -23,6 +23,7 @@
   import { onLocale } from './lib/i18n.svelte';
   import { ensurePlatform, isWindows } from './lib/platformStore.svelte';
   import { waiting, initWaiting } from './lib/waitingStore.svelte';
+  import { ssd, followSsd } from './lib/ssdStore.svelte';
 
   async function stopWaiting() {
     // The stop button of what the person started — it reaches an operation
@@ -38,7 +39,12 @@
   let serviceWarn: (() => string) | null = $state(null);
   let checking = $state(false);
 
+  /** The person, or the section asked for at the start, has chosen what to
+   *  show: the window no longer opens one on its own. */
+  let chosen = false;
+
   function handleNavigate(view: ViewName) {
+    chosen = true;
     currentView = view;
   }
 
@@ -46,14 +52,14 @@
   api
     .platformInfo()
     .then((p) => {
-      if (p.start_view === 'cleanup' || p.start_view === 'ssd') currentView = p.start_view;
+      if (p.start_view === 'cleanup' || p.start_view === 'ssd') handleNavigate(p.start_view);
     })
     .catch(() => {});
 
   // A section asked for from inside another one (a job's «Подключить как диск»).
   $effect(() => {
     if (nav.request) {
-      currentView = nav.request;
+      handleNavigate(nav.request);
       nav.request = null;
     }
   });
@@ -133,6 +139,11 @@
     initEngine();
     initJobs();
     initWaiting();
+    // An SSD check goes on in the service with the window closed. It takes
+    // the whole machine, so a window opened meanwhile shows just that.
+    void followSsd().then(() => {
+      if (ssd.running && !chosen) currentView = 'ssd';
+    });
     api.checkForUpdates().then(showAvailableUpdate, () => {});
   });
 </script>

@@ -108,7 +108,7 @@
   }
 
   function hint(): string {
-    if (!ssd.admin) return '';
+    if (!ssd.admin && !ssd.running) return '';
     if (ssd.running && ssd.running.volume !== ssd.selected) return m.ssd_other_running({ volume: ssd.running.volume });
     if (ssd.waiting && !ssd.running) return m.ssd_stage_waiting();
     if (ssd.running) return stageText(ssd.running.progress);
@@ -159,6 +159,12 @@
         <span>{m.ssd_elevate_hint()}</span>
         <button class="files-btn" onclick={elevate}>{m.cl_elevate()}</button>
       </div>
+      {#if ssd.ended}
+        <div class="card">
+          <div class="cap">{m.ssd_result_title({ volume: ssd.ended.volume })}</div>
+          <div class="when">{lastText(ssd.ended.last)}</div>
+        </div>
+      {/if}
     {/if}
 
     {#if ssd.admin}
@@ -229,44 +235,47 @@
           </ul>
         </div>
       {/if}
+    {/if}
 
-      {#if ssd.running && ssd.running.volume === ssd.selected}
-        {@const p = ssd.running.progress}
-        <div class="card progress">
-          <div class="stage">{stageText(p)}</div>
-          <div class="bar"><div style:width={percent == null ? '0%' : `${percent}%`}></div></div>
-          {#if countsText(p)}<div class="counts">{countsText(p)}</div>{/if}
-          {#if findingsText(p)}<div class="counts">{findingsText(p)}</div>{/if}
-          {#if p && p.compressed_files > 0}
-            <p class="muted small note">{m.ssd_compressed_skip({ count: p.compressed_files, size: formatBytes(p.compressed_bytes) })}</p>
+    {#if ssd.running && ssd.running.volume === ssd.selected}
+      {@const p = ssd.running.progress}
+      <div class="card progress">
+        <div class="stage">{stageText(p)}</div>
+        <div class="bar"><div style:width={percent == null ? '0%' : `${percent}%`}></div></div>
+        {#if countsText(p)}<div class="counts">{countsText(p)}</div>{/if}
+        {#if findingsText(p)}<div class="counts">{findingsText(p)}</div>{/if}
+        {#if p && p.compressed_files > 0}
+          <p class="muted small note">{m.ssd_compressed_skip({ count: p.compressed_files, size: formatBytes(p.compressed_bytes) })}</p>
+        {/if}
+        <p class="muted small note">{m.ssd_goes_on()}</p>
+      </div>
+    {/if}
+
+    {#if showMap}
+      <div class="card map-card">
+        <div class="map-head">
+          <span class="cap">{m.ssd_map_title({ volume: mapVolume })}</span>
+          <span class="grow"></span>
+          <span class="muted small">{m.ssd_map_cell({ size: formatBytes(squareBytes) })}</span>
+        </div>
+        <SsdVolumeMap bind:squareBytes tick={ssd.mapTick} live={!!ssd.running && ssd.running.volume === mapVolume} />
+        <div class="legend">
+          {#each LEGEND.filter((l) => l.key !== 'skipped' || totals?.skipped) as l (l.state)}
+            <span class="item">
+              <i style:background={`var(${l.token})`}></i>
+              {l.label()}
+              {#if l.key && totals}<span class="muted">{formatBytes(totals[l.key])}</span>{/if}
+            </span>
+          {/each}
+          {#if ssd.running}
+            <span class="item"><i class="cur"></i>{m.ssd_legend_current()}</span>
           {/if}
         </div>
-      {/if}
+        <p class="muted small note">{m.ssd_map_note()}</p>
+      </div>
+    {/if}
 
-      {#if showMap}
-        <div class="card map-card">
-          <div class="map-head">
-            <span class="cap">{m.ssd_map_title({ volume: mapVolume })}</span>
-            <span class="grow"></span>
-            <span class="muted small">{m.ssd_map_cell({ size: formatBytes(squareBytes) })}</span>
-          </div>
-          <SsdVolumeMap bind:squareBytes tick={ssd.mapTick} live={!!ssd.running && ssd.running.volume === mapVolume} />
-          <div class="legend">
-            {#each LEGEND.filter((l) => l.key !== 'skipped' || totals?.skipped) as l (l.state)}
-              <span class="item">
-                <i style:background={`var(${l.token})`}></i>
-                {l.label()}
-                {#if l.key && totals}<span class="muted">{formatBytes(totals[l.key])}</span>{/if}
-              </span>
-            {/each}
-            {#if ssd.running}
-              <span class="item"><i class="cur"></i>{m.ssd_legend_current()}</span>
-            {/if}
-          </div>
-          <p class="muted small note">{m.ssd_map_note()}</p>
-        </div>
-      {/if}
-
+    {#if ssd.admin}
       {#if ssd.last && ssd.last.volume === ssd.selected && !ssd.running}
         {@const l = ssd.last}
         {@const s = l.summary}
@@ -299,6 +308,7 @@
           {#if s.compressed_files > 0}
             <p class="muted small note">{m.ssd_compressed_skip({ count: s.compressed_files, size: formatBytes(s.compressed_bytes) })}</p>
           {/if}
+          <p class="muted small note">{m.ssd_sample_note()}</p>
           {#if s.slowest.length > 0}
             <div class="cap top">{m.ssd_slowest()}</div>
             <table class="slow">
@@ -355,14 +365,13 @@
 <style>
   .page { height: 100%; display: flex; flex-direction: column; }
   .scroll { flex: 1; overflow: auto; padding: 30px 44px; display: flex; flex-direction: column; gap: 16px; }
-  .scroll > * { max-width: 1100px; }
   .title-row { display: flex; align-items: center; gap: 16px; }
   .title-row h1 { margin: 0; }
   .grow { flex: 1; }
   h1 { font-size: 24px; font-weight: 300; color: var(--head); }
-  .lead { font-size: 13px; color: var(--text-secondary); margin: 0; max-width: 900px; line-height: 1.5; }
+  .lead { font-size: 13px; color: var(--text-secondary); margin: 0; line-height: 1.5; }
   .lead.later { margin-top: -8px; color: var(--text-muted); }
-  .elevate { display: flex; align-items: center; gap: 12px; padding: 8px 14px; font-size: 13px; color: var(--text); background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; max-width: 900px; }
+  .elevate { display: flex; align-items: center; gap: 12px; padding: 8px 14px; font-size: 13px; color: var(--text); background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; }
   .elevate span { flex: 1; }
   .files-btn { background: transparent; border: 1px solid var(--border-strong); border-radius: 5px; padding: 2px 9px; font-size: 12px; color: var(--accent-text); cursor: pointer; font-family: var(--font); }
   .files-btn:hover { background: var(--accent-soft); }

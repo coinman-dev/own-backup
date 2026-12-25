@@ -916,6 +916,9 @@ async fn bridge_service_events(app: tauri::AppHandle, link: Arc<ServiceLink>) {
                     tracing::info!("event bridge: subscribed again");
                 }
                 refused_wait = REFUSED_FIRST;
+                // What was said before this moment was not heard: the window
+                // asks again for what it shows as running.
+                let _ = app.emit("service-events", ());
                 let mut stream = Box::pin(stream);
                 while let Some(ev) = stream.next().await {
                     match ev {

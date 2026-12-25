@@ -87,6 +87,7 @@ pub enum DiskEvent<'a> {
     Read {
         stage: Stage,
         extents: &'a [ExtentTiming],
+        layout: &'a Layout,
     },
     /// Refresh moved data of one file, fully or in part: its places before and after the move.
     Moved {
@@ -353,7 +354,7 @@ mod tests {
         ctl.set_disk_observer(Arc::new(move |e| {
             let what = match e {
                 DiskEvent::ReadStarted { stage, .. } => format!("start {}", stage.as_str()),
-                DiskEvent::Read { stage, extents } => {
+                DiskEvent::Read { stage, extents, .. } => {
                     format!("read {} {}", stage.as_str(), extents.len())
                 }
                 DiskEvent::Moved { .. } => "moved".to_string(),
@@ -377,6 +378,7 @@ mod tests {
         ctl.disk_event(&DiskEvent::Read {
             stage: ctl.stage(),
             extents: &[ExtentTiming::default()],
+            layout: &layout,
         });
         ctl.disk_event(&DiskEvent::Moved {
             before: &layout,

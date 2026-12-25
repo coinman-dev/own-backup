@@ -67,7 +67,7 @@ index 75dc9c9cfdd4183224bfbf4e51a5d39ab6392ef6..5f2955af76677eba0a24633224675fbd
  pub enum SmartStatus {
      Healthy,
 diff --git a/src/control.rs b/src/control.rs
-index e001e99c4e5923e079d0b267e2e35c4bdc592571..d891e23f9743b164983825f6fde0d8861e8a2281 100644
+index e001e99c4e5923e079d0b267e2e35c4bdc592571..5c5e242d0598b23294fc9b46639c393b670eccc6 100644
 --- a/src/control.rs
 +++ b/src/control.rs
 @@ -5,9 +5,11 @@
@@ -83,7 +83,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..d891e23f9743b164983825f6fde0d886
  use std::sync::{Arc, Mutex};
  use std::time::{Duration, Instant};
  
-@@ -74,6 +76,93 @@ pub struct ProgressUpdate {
+@@ -74,6 +76,94 @@ pub struct ProgressUpdate {
  
  pub type ProgressReporter = Arc<dyn Fn(ProgressUpdate) + Send + Sync>;
  
@@ -98,6 +98,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..d891e23f9743b164983825f6fde0d886
 +    Read {
 +        stage: Stage,
 +        extents: &'a [ExtentTiming],
++        layout: &'a Layout,
 +    },
 +    /// Refresh moved data of one file, fully or in part: its places before and after the move.
 +    Moved {
@@ -177,7 +178,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..d891e23f9743b164983825f6fde0d886
  pub struct Control {
      key_paused: AtomicBool,
      stop: AtomicBool,
-@@ -85,6 +174,9 @@ pub struct Control {
+@@ -85,6 +175,9 @@ pub struct Control {
      reporter: Mutex<Option<ProgressReporter>>,
      confirmer: Mutex<Option<Confirmer>>,
      cli: AtomicBool,
@@ -187,7 +188,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..d891e23f9743b164983825f6fde0d886
  }
  
  impl Control {
-@@ -100,9 +192,50 @@ impl Control {
+@@ -100,9 +193,50 @@ impl Control {
              reporter: Mutex::new(None),
              confirmer: Mutex::new(None),
              cli: AtomicBool::new(false),
@@ -238,7 +239,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..d891e23f9743b164983825f6fde0d886
      /// The command line calls this. Then `cli_note` shows its text.
      pub fn set_cli(&self) {
          self.cli.store(true, Ordering::Relaxed);
-@@ -204,6 +337,54 @@ mod tests {
+@@ -204,6 +338,55 @@ mod tests {
          lines
      }
  
@@ -258,7 +259,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..d891e23f9743b164983825f6fde0d886
 +        ctl.set_disk_observer(Arc::new(move |e| {
 +            let what = match e {
 +                DiskEvent::ReadStarted { stage, .. } => format!("start {}", stage.as_str()),
-+                DiskEvent::Read { stage, extents } => {
++                DiskEvent::Read { stage, extents, .. } => {
 +                    format!("read {} {}", stage.as_str(), extents.len())
 +                }
 +                DiskEvent::Moved { .. } => "moved".to_string(),
@@ -282,6 +283,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..d891e23f9743b164983825f6fde0d886
 +        ctl.disk_event(&DiskEvent::Read {
 +            stage: ctl.stage(),
 +            extents: &[ExtentTiming::default()],
++            layout: &layout,
 +        });
 +        ctl.disk_event(&DiskEvent::Moved {
 +            before: &layout,
@@ -403,7 +405,7 @@ index 1d171683e64ee8df3d9f49f4afd533ec226ff272..53ac16035a4d00cc8a27bf2e20b780a9
      fn eta_uses_bytes_when_total_is_known() {
          // 25% of the bytes in 10 s: 30 s are left.
 diff --git a/src/reader.rs b/src/reader.rs
-index 4609b4d01d742bfa4f688beacd09b7decd488e83..e2ecbbda727338cbd08e910e87fecdd235e7d712 100644
+index 4609b4d01d742bfa4f688beacd09b7decd488e83..5742c362ed4f81a6ca2953f1a31cba833ef910d5 100644
 --- a/src/reader.rs
 +++ b/src/reader.rs
 @@ -2,7 +2,7 @@
@@ -415,10 +417,98 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..e2ecbbda727338cbd08e910e87fecdd2
  use crate::sys::IoQueue;
  use crate::sys::ReadHandle;
  use sha2::{Digest, Sha256};
-@@ -310,6 +310,14 @@ pub fn read_file(
+@@ -25,6 +25,48 @@ pub struct ReadOptions {
+     /// Priority of re-checks and of the before/after reads of refresh. VeryLow is throttled by the
+     /// system and gives misleading timings.
+     pub measure_priority: Priority,
++    /// Own Backup: judge a file by pieces spread over its whole length. `None` = read all of it
++    /// and time each extent as one piece, as upstream.
++    pub sample: Option<Sample>,
++}
++
++/// Own Backup: which pieces of a file are read. Each continuous part of the file on the disk
++/// gets a piece at its start, one at each `every` bytes and one at its end.
++///
++/// Why: data that was written together is slow together, over far more than `every` bytes, so
++/// the pieces find it in a fraction of the time. They also find more: an extent timed as one
++/// piece hides 200 slow MB among 10 fast GB.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Sample {
++    /// Bytes of one piece, a multiple of 4096 and GROUP_BYTES or more, so that each piece is
++    /// judged alone.
++    pub piece: u64,
++    /// The distance between the starts of two pieces, a multiple of 4096.
++    pub every: u64,
++}
++
++impl Sample {
++    /// The bytes read of a file of `size` bytes in one part. A file in more parts needs more.
++    pub fn bytes(&self, size: u64) -> u64 {
++        self.pieces(size).map(|(start, end)| end - start).sum()
++    }
++
++    /// The pieces of a part of `len` bytes: start and end of each, from the start of the part.
++    /// Each has `piece` bytes or more, but less than two times that; a smaller part is one piece.
++    fn pieces(&self, len: u64) -> impl Iterator<Item = (u64, u64)> {
++        let (piece, every) = (self.piece, self.every.max(self.piece));
++        // The piece at the end of the part starts on a sector. If it meets the one before it,
++        // both are one piece.
++        let last = len.saturating_sub(piece) / ALIGN * ALIGN;
++        let before = last / every;
++        let apart = last >= before * every + piece;
++        let count = if len == 0 { 0 } else { before + 1 + u64::from(apart) };
++        (0..count).map(move |i| match i + 1 == count {
++            true if apart => (last, len),
++            true => (i * every, len),
++            false => (i * every, i * every + piece),
++        })
++    }
+ }
+ 
+ impl Default for ReadOptions {
+@@ -36,6 +78,7 @@ impl Default for ReadOptions {
+             allowance_ms: 2.0,
+             io_priority: Priority::VeryLow,
+             measure_priority: Priority::Normal,
++            sample: None,
+         }
+     }
+ }
+@@ -71,6 +114,7 @@ pub struct ReadResult {
+     pub source: Option<ReadSource>,
+     pub disk_bytes: u64,
+     /// File bytes read, including holes but excluding alignment padding.
++    /// Own Backup: with `ReadOptions::sample`, also those that it left out.
+     pub file_bytes: u64,
+     pub disk_secs: f64,
+     pub short_read: bool,
+@@ -97,6 +141,11 @@ impl ReadResult {
+         self.extents.iter().any(|e| e.slow)
+     }
+     pub fn slow_bytes(&self) -> u64 {
++        // Own Backup: of a sampled file, all that its slow pieces stand for.
++        if let Some(source) = self.source.as_ref().filter(|s| s.layout.known) {
++            let spans = places(&source.layout, &self.extents);
++            return spans.iter().filter(|p| p.slow).map(|p| p.bytes).sum();
++        }
+         self.extents
+             .iter()
+             .filter(|e| e.slow)
+@@ -309,7 +358,24 @@ pub fn read_file(
+         ..Default::default()
      };
      let end = align_up(size);
-     let segs = build_segments(layout, end, measure, &mut res);
+-    let segs = build_segments(layout, end, measure, &mut res);
++    // Own Backup: a hash needs all of the file, and an unmeasured read is for its data.
++    let sample = opt.sample.filter(|_| measure && !hash && layout.known);
++    let segs = match sample {
++        Some(sample) => sample_segments(layout, end, sample, &mut res),
++        None => build_segments(layout, end, measure, &mut res),
++    };
++    if sample.is_some() {
++        let inside = |s: &Seg| (s.offset + s.len).min(size) - s.offset.min(size);
++        res.file_bytes = size - segs.iter().map(inside).sum::<u64>();
++    }
 +    // Own Backup: the disk map shows where a measured read goes.
 +    let observed = measure && ctl.wants_disk_events();
 +    if observed {
@@ -430,7 +520,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..e2ecbbda727338cbd08e910e87fecdd2
  
      let chunk = opt.chunk as u64;
      let mut chunks = Vec::new();
-@@ -402,6 +410,11 @@ pub fn read_file(
+@@ -402,6 +468,11 @@ pub fn read_file(
              if let Some(e) = c.extent {
                  last_done[e] = Some(last_done[e].map_or(ts, |t| t.max(ts)));
                  res.disk_bytes += (n as u64).min(c.len);
@@ -442,7 +532,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..e2ecbbda727338cbd08e910e87fecdd2
              }
              if c.offset < size {
                  let want = c.len.min(size - c.offset);
-@@ -435,6 +448,13 @@ pub fn read_file(
+@@ -435,6 +506,14 @@ pub fn read_file(
      }
      if measure {
          mark_slow(&mut res.extents, opt);
@@ -451,12 +541,277 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..e2ecbbda727338cbd08e910e87fecdd2
 +            ctl.disk_event(&DiskEvent::Read {
 +                stage: ctl.stage(),
 +                extents: &res.extents,
++                layout,
 +            });
 +        }
      }
      res.sha256 = hasher.map(|h| h.finalize().into());
      Ok(res)
-@@ -563,6 +583,100 @@ mod tests {
+@@ -512,10 +591,263 @@ fn build_segments(layout: &Layout, end: u64, measure: bool, res: &mut ReadResult
+     segs
+ }
+ 
++/// Own Backup: a place on the disk and the verdict on it.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Place {
++    pub physical: u64,
++    pub bytes: u64,
++    pub slow: bool,
++}
++
++/// Own Backup: what the timed `pieces` of a file stand for on the disk: themselves, and of the
++/// data between two pieces that was not read, the nearer half each.
++pub fn places(layout: &Layout, pieces: &[ExtentTiming]) -> Vec<Place> {
++    let end = |p: &ExtentTiming| p.offset + p.bytes;
++    let mut places = Vec::new();
++    let mut from = pieces.first().map_or(0, |p| p.offset);
++    let mut at = 0;
++    for (i, piece) in pieces.iter().enumerate() {
++        let to = pieces.get(i + 1).map_or(end(piece), |next| {
++            let gap = next.offset.saturating_sub(end(piece));
++            end(piece) + gap / 2 / ALIGN * ALIGN
++        });
++        while let Some(x) = layout.extents.get(at) {
++            let (a, b) = (from.max(x.logical), to.min(x.logical + x.len));
++            if let (Some(physical), true) = (x.physical, a < b) {
++                places.push(Place {
++                    physical: physical + (a - x.logical),
++                    bytes: b - a,
++                    slow: piece.slow,
++                });
++            }
++            if x.logical + x.len > to {
++                break; // the next piece stands for the rest of this extent
++            }
++            at += 1;
++        }
++        from = to;
++    }
++    places
++}
++
++/// Own Backup: the pieces that `sample` reads. Extents smaller than a piece that follow each
++/// other in the file count as one part. Holes are not read.
++fn sample_segments(layout: &Layout, end: u64, sample: Sample, res: &mut ReadResult) -> Vec<Seg> {
++    // Each part: its extents as (offset in the file, length, place on the disk).
++    let mut parts: Vec<Vec<(u64, u64, u64)>> = Vec::new();
++    let mut open = false;
++    let mut pos = 0;
++    for x in &layout.extents {
++        let (a, b) = (x.logical, (x.logical + x.len).min(end));
++        if b <= a || a < pos {
++            continue;
++        }
++        pos = b;
++        let Some(physical) = x.physical else { continue };
++        let small = b - a < sample.piece;
++        if small && open {
++            parts.last_mut().unwrap().push((a, b - a, physical));
++        } else {
++            parts.push(vec![(a, b - a, physical)]);
++        }
++        open = small;
++    }
++    let mut segs = Vec::new();
++    for part in parts {
++        let len = part.iter().map(|x| x.1).sum();
++        // Both lists rise: each piece goes on where the one before it ended.
++        let (mut at, mut from) = (0, 0u64);
++        for (start, stop) in sample.pieces(len) {
++            while at < part.len() && from < stop {
++                let (offset, len, physical) = part[at];
++                let (a, b) = (start.max(from), stop.min(from + len));
++                if a < b {
++                    segs.push(Seg {
++                        offset: offset + (a - from),
++                        len: b - a,
++                        extent: Some(res.extents.len()),
++                    });
++                    res.extents.push(ExtentTiming {
++                        offset: offset + (a - from),
++                        bytes: b - a,
++                        physical: Some(physical + (a - from)),
++                        ..Default::default()
++                    });
++                }
++                if from + len > stop {
++                    break; // the next piece may begin in this extent
++                }
++                from += len;
++                at += 1;
++            }
++        }
++    }
++    segs
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    const MIB: u64 = 1 << 20;
++    const SAMPLE: Sample = Sample {
++        piece: 4 * MIB,
++        every: 32 * MIB,
++    };
++
++    /// A layout of extents of these lengths, each 1 GiB further on the disk; `false` = a hole.
++    fn extents(lengths: &[(u64, bool)]) -> Layout {
++        let mut logical = 0;
++        Layout {
++            known: true,
++            extents: lengths
++                .iter()
++                .enumerate()
++                .map(|(i, &(len, data))| {
++                    let x = crate::common::Extent {
++                        logical,
++                        len,
++                        physical: data.then_some((i as u64 + 1) << 30),
++                    };
++                    logical += len;
++                    x
++                })
++                .collect(),
++            ..Default::default()
++        }
++    }
++
++    #[test]
++    fn a_sample_has_the_start_the_end_and_a_piece_at_each_distance() {
++        let mib = |len: u64| -> Vec<(u64, u64)> {
++            let pieces = SAMPLE.pieces(len * MIB);
++            pieces.map(|(a, b)| (a / MIB, b / MIB)).collect()
++        };
++        assert_eq!(mib(4), [(0, 4)]);
++        assert_eq!(mib(6), [(0, 6)]);
++        assert_eq!(mib(8), [(0, 4), (4, 8)]);
++        assert_eq!(mib(20), [(0, 4), (16, 20)]);
++        assert_eq!(mib(35), [(0, 4), (31, 35)]);
++        assert_eq!(mib(36), [(0, 4), (32, 36)]);
++        assert_eq!(mib(39), [(0, 4), (32, 39)]);
++        assert_eq!(mib(100), [(0, 4), (32, 36), (64, 68), (96, 100)]);
++        assert_eq!(mib(110), [(0, 4), (32, 36), (64, 68), (96, 100), (106, 110)]);
++        assert_eq!(SAMPLE.pieces(100).collect::<Vec<_>>(), [(0, 100)]);
++        assert_eq!(SAMPLE.pieces(0).count(), 0);
++        assert_eq!(SAMPLE.bytes(1 << 30), 33 * 4 * MIB);
++        assert_eq!(SAMPLE.bytes(5000), 5000);
++        // An end that is not on a sector boundary: the last piece starts on one.
++        let last = SAMPLE.pieces(20 * MIB + 100).last().unwrap();
++        assert_eq!(last, (16 * MIB, 20 * MIB + 100));
++    }
++
++    #[test]
++    fn sampled_pieces_are_whole_places_on_the_disk() {
++        let mut res = ReadResult::default();
++        // A large extent, a hole, three small ones in a row, a large one.
++        let layout = extents(&[
++            (40 * MIB, true),
++            (10 * MIB, false),
++            (3 * MIB, true),
++            (2 * MIB, true),
++            (3 * MIB, true),
++            (5 * MIB, true),
++        ]);
++        let segs = sample_segments(&layout, 63 * MIB, SAMPLE, &mut res);
++        let got: Vec<(u64, u64, u64)> = res
++            .extents
++            .iter()
++            .map(|e| {
++                let place = e.physical.unwrap();
++                (e.offset / MIB, e.bytes / MIB, (place >> 30) * 1000 + (place % (1 << 30)) / MIB)
++            })
++            .collect();
++        assert_eq!(
++            got,
++            [
++                (0, 4, 1000),
++                (32, 4, 1032),
++                (36, 4, 1036),
++                // The row of small ones: its first and its last 4 MiB.
++                (50, 3, 3000),
++                (53, 1, 4000),
++                (54, 1, 4001),
++                (55, 3, 5000),
++                (58, 5, 6000),
++            ]
++        );
++        assert_eq!(segs.len(), res.extents.len());
++        assert!(segs.windows(2).all(|w| w[0].offset + w[0].len <= w[1].offset));
++
++        // The pieces stand for all of the file on the disk, each for what is near it.
++        res.extents[1].slow = true;
++        let got: Vec<(u64, u64, bool)> = places(&layout, &res.extents)
++            .iter()
++            .map(|p| {
++                let at = (p.physical >> 30) * 1000 + (p.physical % (1 << 30)) / MIB;
++                (at, p.bytes / MIB, p.slow)
++            })
++            .collect();
++        assert_eq!(
++            got,
++            [
++                (1000, 18, false),
++                (1018, 18, true),
++                (1036, 4, false),
++                (3000, 3, false),
++                (4000, 1, false),
++                (4001, 1, false),
++                (5000, 3, false),
++                (6000, 5, false),
++            ]
++        );
++        res.source = Some(ReadSource {
++            id: (0, 0),
++            size: 63 * MIB,
++            layout,
++        });
++        assert_eq!(res.slow_bytes(), 18 * MIB);
++    }
++
++    #[test]
++    fn a_sampled_read_is_complete_and_a_hash_reads_all() {
++        use std::io::Write;
++        let path =
++            std::env::temp_dir().join(format!("ssd-reader-sample-{}.dat", std::process::id()));
++        let size = 300_000u64;
++        std::fs::File::create(&path)
++            .unwrap()
++            .write_all(&vec![7; size as usize])
++            .unwrap();
++        let opt = ReadOptions {
++            chunk: 4096,
++            qd: 2,
++            sample: Some(Sample {
++                piece: 8192,
++                every: 65536,
++            }),
++            ..Default::default()
++        };
++        let mut file = crate::sys::open_direct(&path).unwrap();
++        file.cached = false;
++        let mut queue = IoQueue::new(opt.qd, opt.chunk);
++        let layout = extents(&[(align_up(size), true)]);
++        let ctl = Control::new(None);
++        let mut read = |hash: bool, size: u64| {
++            read_file(&mut queue, &file, size, &layout, true, hash, &opt, &ctl).unwrap()
++        };
++        let res = read(false, size);
++        // 0, 64, 128, 192, 256 KiB and the end, which the file fills in part.
++        assert_eq!(res.extents.len(), 6);
++        assert_eq!(res.disk_bytes, 5 * 8192 + size - 294_912);
++        res.complete_read(size).unwrap();
++        // The file changed its size under the scan: not complete.
++        assert!(read(false, size + 5000).complete_read(size + 5000).is_err());
++        let whole = read(true, size);
++        assert_eq!((whole.extents.len(), whole.disk_bytes), (1, size));
++        std::fs::remove_file(path).unwrap();
++    }
++
+     #[test]
+     fn cached_reads_hash_data_without_disk_measurements() {
+         use std::io::Write;
+@@ -563,6 +895,100 @@ mod tests {
          std::fs::remove_file(path).unwrap();
      }
  
@@ -507,7 +862,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..e2ecbbda727338cbd08e910e87fecdd2
 +                        format!("start {}", stage.as_str()),
 +                        layout.extents.iter().map(|x| (x.physical, x.len)).collect(),
 +                    ),
-+                    DiskEvent::Read { stage, extents } => (
++                    DiskEvent::Read { stage, extents, .. } => (
 +                        format!("read {}", stage.as_str()),
 +                        extents.iter().map(|x| (x.physical, x.bytes)).collect(),
 +                    ),
@@ -650,7 +1005,7 @@ index 7de621401a2b347f5e283cbe4247f218fe552674..2fcc441e86f3fca2bdd971f4e5c9f64a
 +    }
 +}
 diff --git a/src/scan.rs b/src/scan.rs
-index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..2e50dbffa51515a4b9836c6ada1a4adbea60f4c3 100644
+index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..8653f95664d836af98092ae556dc4f989bd819e3 100644
 --- a/src/scan.rs
 +++ b/src/scan.rs
 @@ -10,8 +10,8 @@
@@ -674,8 +1029,8 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..2e50dbffa51515a4b9836c6ada1a4adb
 +    pub large_lead: Duration,
 +    /// Own Backup: step 2 reads the files in a mixed order, not folder after folder. An SSD
 +    /// does not mind, and the files read so far are then a fair sample of all of them: the time
-+    /// per file can differ a hundred times between folders (an antivirus program checks some
-+    /// files when they are opened). False = the order of step 1, as upstream.
++    /// per file can differ a hundred times between folders. False = the order of step 1, as
++    /// upstream.
 +    pub mixed_order: bool,
  }
  
@@ -760,7 +1115,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..2e50dbffa51515a4b9836c6ada1a4adb
 +    };
 +    for (_, size, unmeasured) in &files {
 +        match unmeasured {
-+            None => plan.read(*size, *size >= LARGE_FILE),
++            None => plan.read(to_read(*size, o), *size >= LARGE_FILE),
 +            Some(why) => {
 +                plan.unmeasured_files += 1;
 +                if *why == Unmeasured::Compressed {
@@ -804,7 +1159,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..2e50dbffa51515a4b9836c6ada1a4adb
 -                    let (row, first) = scan_one(&files[i].0, vol, o, first_pass, &mut q, seen, ctl);
 +                    let (path, size, unmeasured) = &files[i];
 +                    ctl.disk_event(&DiskEvent::FileStarted {
-+                        bytes: unmeasured.is_none().then_some(*size),
++                        bytes: unmeasured.is_none().then(|| to_read(*size, o)),
 +                        large: *size >= LARGE_FILE,
 +                    });
 +                    let (row, first) = scan_one(path, vol, o, first_pass, &mut q, seen, ctl);
@@ -818,7 +1173,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..2e50dbffa51515a4b9836c6ada1a4adb
                  fmt_bytes(bytes)
              ));
              round_start = Instant::now();
-+            plan_recheck(todo.iter().map(|&i| to_check[i].0.size), &ctl);
++            plan_recheck(todo.iter().map(|&i| to_check[i].0.size), o, &ctl);
              let prog = Progress::new(Phase::Recheck(round), todo.len() as u64, bytes, ctl.clone());
              let mut q = sys::IoQueue::new(o.read.qd, o.read.chunk);
              for &i in &todo {
@@ -826,13 +1181,13 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..2e50dbffa51515a4b9836c6ada1a4adb
                  }
                  ctl.wait_while_paused();
                  let (row, res) = &mut to_check[i];
-+                file_started(row.size, &ctl);
++                file_started(row.size, o, &ctl);
                  recheck(row, res, &vol, o, &mut q, &ctl);
 +                ctl.disk_event(&DiskEvent::FileDone { again: false });
                  prog.add_file(row.size);
                  if row.slow {
                      prog.add_slow();
-@@ -481,6 +545,38 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -481,6 +545,43 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
      Ok(outcome)
  }
  
@@ -848,22 +1203,27 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..2e50dbffa51515a4b9836c6ada1a4adb
 +    }
 +}
 +
++/// Own Backup: the bytes to read of a file of `size` bytes, if it lies in one part.
++fn to_read(size: u64, o: &ScanOptions) -> u64 {
++    o.read.sample.map_or(size, |s| s.bytes(size))
++}
++
 +/// Own Backup: tells the observer the work of one round of step 3: one file at a time.
-+fn plan_recheck(sizes: impl Iterator<Item = u64>, ctl: &Control) {
++fn plan_recheck(sizes: impl Iterator<Item = u64>, o: &ScanOptions, ctl: &Control) {
 +    let mut plan = ReadPlan {
 +        lanes: 1,
 +        ..Default::default()
 +    };
-+    sizes.for_each(|size| plan.read(size, size >= LARGE_FILE));
++    sizes.for_each(|size| plan.read(to_read(size, o), size >= LARGE_FILE));
 +    ctl.disk_event(&DiskEvent::Planned {
 +        stage: Stage::Recheck,
 +        plan,
 +    });
 +}
 +
-+fn file_started(size: u64, ctl: &Control) {
++fn file_started(size: u64, o: &ScanOptions, ctl: &Control) {
 +    ctl.disk_event(&DiskEvent::FileStarted {
-+        bytes: Some(size),
++        bytes: Some(to_read(size, o)),
 +        large: size >= LARGE_FILE,
 +    });
 +}
@@ -871,27 +1231,27 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..2e50dbffa51515a4b9836c6ada1a4adb
  fn fmt_duration(d: Duration) -> String {
      let s = d.as_secs();
      if s >= 3600 {
-@@ -613,6 +709,7 @@ fn after_wait_round(
+@@ -613,6 +714,7 @@ fn after_wait_round(
          fmt_bytes(bytes)
      ));
      let start = Instant::now();
-+    plan_recheck(todo.iter().map(|&i| to_check[i].0.size), ctl);
++    plan_recheck(todo.iter().map(|&i| to_check[i].0.size), o, ctl);
      let prog = Progress::new(Phase::Recheck(3), todo.len() as u64, bytes, ctl.clone());
      let mut q = sys::IoQueue::new(o.read.qd, o.read.chunk);
      let (mut fast, mut still) = (0u64, 0u64);
-@@ -624,7 +721,10 @@ fn after_wait_round(
+@@ -624,7 +726,10 @@ fn after_wait_round(
          }
          ctl.wait_while_paused();
          let row = &mut to_check[i].0;
 -        match read_after_wait(row, vol, o, &mut q, ctl) {
-+        file_started(row.size, ctl);
++        file_started(row.size, o, ctl);
 +        let read = read_after_wait(row, vol, o, &mut q, ctl);
 +        ctl.disk_event(&DiskEvent::FileDone { again: false });
 +        match read {
              Ok(res) => {
                  if res.cached {
                      let _ = fill_result(row, &res);
-@@ -786,6 +886,7 @@ fn scan_one(
+@@ -786,6 +891,7 @@ fn scan_one(
          row.kind = kind.name().into();
          row.extents = l.on_disk().count();
          if !kind.measurable() {
@@ -899,7 +1259,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..2e50dbffa51515a4b9836c6ada1a4adb
              row.status = "SKIP".into();
              return Ok(());
          }
-@@ -1072,4 +1173,16 @@ mod tests {
+@@ -1072,4 +1178,16 @@ mod tests {
          assert_eq!(none[14], "");
          assert_eq!(none[15], "");
      }

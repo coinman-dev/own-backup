@@ -3,6 +3,7 @@
   import { api } from '../lib/api';
   import { media } from '../lib/mediaStore.svelte';
   import { isWindows } from '../lib/platformStore.svelte';
+  import { ssd } from '../lib/ssdStore.svelte';
   import { appVersion, ensureAppVersion } from '../lib/appVersion.svelte';
   import { effectiveTheme, setTheme } from '../lib/themeStore.svelte';
   import { m } from '../lib/paraglide/messages';
@@ -59,6 +60,8 @@
     /** Not on the boot medium: «Очистка» — there is nothing of the
      *  person's to clean there. */
     installedOnly?: boolean;
+    /** What goes on there now, short: shown beside the label. */
+    mark?: () => string;
     /** Windows only for now: «Обновление SSD» (Linux is stage 5 of §6в). */
     windowsOnly?: boolean;
   }
@@ -114,6 +117,8 @@
       label: m.nav_ssd,
       // Плата SSD с двумя микросхемами памяти и контактами разъёма.
       icon: rect(3, 6, 18, 12, 2) + rect(6, 9, 4.5, 5, 0.8) + rect(13.5, 9, 4.5, 5, 0.8) + 'M7 18v2M10 18v2M14 18v2M17 18v2',
+      // The check goes on whatever section is open.
+      mark: () => (ssd.running ? (ssd.running.progress?.percent != null ? `${Math.floor(ssd.running.progress.percent)} %` : '…') : ''),
       installedOnly: true,
       windowsOnly: true,
     },
@@ -166,6 +171,7 @@
             <path d={item.icon} />
           </svg>
           <span class="nav-label">{item.label()}</span>
+          {#if item.mark?.()}<span class="nav-mark">{item.mark()}</span>{/if}
         </button>
       </li>
     {/each}
@@ -316,6 +322,22 @@
     white-space: normal;
     overflow-wrap: anywhere;
     line-height: 1.3;
+  }
+
+  .nav-mark {
+    margin-left: auto;
+    flex-shrink: 0;
+    padding: 1px 7px;
+    border-radius: 9px;
+    background: var(--primary);
+    color: #ffffff;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0;
+  }
+
+  .nav-item.active .nav-mark {
+    background: rgba(255, 255, 255, 0.22);
   }
 
   .brand {

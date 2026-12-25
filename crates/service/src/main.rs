@@ -1027,7 +1027,7 @@ pub async fn run_main_loop(
     let _ = cleanup_hook.set(state.auto.clone());
     #[cfg(any(windows, target_os = "linux"))]
     if !own_backup_common::media_mode::is_media_mode() {
-        auto_cleanup::spawn(state.auto.clone(), shutdown.clone());
+        auto_cleanup::spawn(state.auto.clone(), state.busy.clone(), shutdown.clone());
     }
 
     // Production transport (no listening TCP port, so no local process can reach

@@ -14,8 +14,13 @@
 //! multiplied by its price, with the lanes working side by side as in the
 //! library. A price holds for the files ahead only because the library reads
 //! them in a mixed order: folder after folder, files that took 60 ms each to
-//! open came in one row (System32; most likely an antivirus program checks
-//! them), and foretold ten minutes for the one that was left.
+//! open came in one row, and foretold ten minutes for the one that was left.
+//!
+//! Most of that unevenness was our own doing: the reads had the lowest
+//! priority, and Windows makes such reads wait whenever anything else uses
+//! the disk. At normal priority (`scan::options`) the same C: took 29 seconds
+//! instead of three minutes. The estimate still has to stand it: any busy
+//! disk looks the same.
 //!
 //! Step 3 is counted in before it starts, from the files already on
 //! its list. The number shown then follows the estimate smoothly.
@@ -27,12 +32,13 @@ use std::time::Duration;
 use ssd_refresh::control::{DiskEvent, ProgressUpdate, ReadPlan, Stage};
 
 /// How far back measured prices reach, in seconds; in a long check, half of
-/// it. The pace comes in waves (on C: 1500 files a second for ten seconds,
-/// then 400 for thirty, whatever the files), and a short memory took each
-/// wave for the rest of the check.
+/// it. On a disk that others use the pace comes in waves (on C: 1500 files a
+/// second for ten seconds, then 400 for thirty, whatever the files), and a
+/// short memory took each wave for the rest of the check.
 const MEMORY: f64 = 120.0;
-/// Until step 2 has run this long, nothing is said.
-const WARM_UP: f64 = 8.0;
+/// Until step 2 has run this long, nothing is said. Short: at normal priority
+/// a whole check of a fast disk takes half a minute.
+const WARM_UP: f64 = 4.0;
 /// Step 3 reads its list one file at a time: a millisecond a file and 1 GB/s
 /// (measured: 0.45 ms a file on E:, 0.7 to 2.6 ms on C:, all included).
 const RECHECK_FILE: f64 = 0.001;
@@ -604,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn folders_an_antivirus_holds_do_not_scare() {
+    fn folders_that_open_slowly_do_not_scare() {
         // Measured on C:, a quarter of it: 60 ms to open a file in System32,
         // 2 ms in WinSxS, compressed files between. Folder after folder the
         // first tenth of the files promised ten times too much.

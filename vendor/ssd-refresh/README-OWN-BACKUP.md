@@ -58,9 +58,17 @@ Changes (2026-12-25):
   the small ones, so that the speed of the disk without other reads is known.
   `ScanOptions::mixed_order` reads the files of step 2 in a mixed order instead
   of folder after folder: the time per file differs a hundred times between
-  folders (measured on a system volume; most likely an antivirus program checks
-  files when they are opened), and only a fair sample tells the time left. Zero
-  and false are the upstream behaviour. What is read, and the verdicts, are not changed.
+  folders (measured on a system volume), and only a fair sample tells the time
+  left. Zero and false are the upstream behaviour; what is read, and the
+  verdicts, are the same with both.
+- `src/reader.rs`, `src/scan.rs`: `ReadOptions::sample` — a measured read can
+  take pieces of a file instead of all of it: one at the start of each
+  continuous part, one at each `every` bytes, one at its end. Each piece is
+  timed and judged alone, where upstream times a continuous part as one piece
+  (200 slow MB in a part of 10 GB vanish in the average). `reader::places`
+  gives the place on the disk that each piece stands for; `slow_bytes` of a
+  sampled file counts all of that. A read with a hash, and every read without
+  `sample`, is as upstream.
 - `src/sys/windows/relocation.rs`: `volume_usage` and `VolumeBitmap` — the
   volume bitmap that `Relocator` already reads, made public for the disk map
   (which clusters are in use before the scan reads anything).

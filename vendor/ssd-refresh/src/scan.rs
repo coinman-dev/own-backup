@@ -40,8 +40,8 @@ pub struct ScanOptions {
     pub large_lead: Duration,
     /// Own Backup: step 2 reads the files in a mixed order, not folder after folder. An SSD
     /// does not mind, and the files read so far are then a fair sample of all of them: the time
-    /// per file can differ a hundred times between folders (an antivirus program checks some
-    /// files when they are opened). False = the order of step 1, as upstream.
+    /// per file can differ a hundred times between folders. False = the order of step 1, as
+    /// upstream.
     pub mixed_order: bool,
 }
 
@@ -311,7 +311,7 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
     };
     for (_, size, unmeasured) in &files {
         match unmeasured {
-            None => plan.read(*size, *size >= LARGE_FILE),
+            None => plan.read(to_read(*size, o), *size >= LARGE_FILE),
             Some(why) => {
                 plan.unmeasured_files += 1;
                 if *why == Unmeasured::Compressed {
@@ -361,7 +361,7 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                     let Some(&i) = pick else { break };
                     let (path, size, unmeasured) = &files[i];
                     ctl.disk_event(&DiskEvent::FileStarted {
-                        bytes: unmeasured.is_none().then_some(*size),
+                        bytes: unmeasured.is_none().then(|| to_read(*size, o)),
                         large: *size >= LARGE_FILE,
                     });
                     let (row, first) = scan_one(path, vol, o, first_pass, &mut q, seen, ctl);
@@ -472,7 +472,7 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                 fmt_bytes(bytes)
             ));
             round_start = Instant::now();
-            plan_recheck(todo.iter().map(|&i| to_check[i].0.size), &ctl);
+            plan_recheck(todo.iter().map(|&i| to_check[i].0.size), o, &ctl);
             let prog = Progress::new(Phase::Recheck(round), todo.len() as u64, bytes, ctl.clone());
             let mut q = sys::IoQueue::new(o.read.qd, o.read.chunk);
             for &i in &todo {
@@ -482,7 +482,7 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                 }
                 ctl.wait_while_paused();
                 let (row, res) = &mut to_check[i];
-                file_started(row.size, &ctl);
+                file_started(row.size, o, &ctl);
                 recheck(row, res, &vol, o, &mut q, &ctl);
                 ctl.disk_event(&DiskEvent::FileDone { again: false });
                 prog.add_file(row.size);
@@ -557,22 +557,27 @@ fn mix(list: &mut [usize]) {
     }
 }
 
+/// Own Backup: the bytes to read of a file of `size` bytes, if it lies in one part.
+fn to_read(size: u64, o: &ScanOptions) -> u64 {
+    o.read.sample.map_or(size, |s| s.bytes(size))
+}
+
 /// Own Backup: tells the observer the work of one round of step 3: one file at a time.
-fn plan_recheck(sizes: impl Iterator<Item = u64>, ctl: &Control) {
+fn plan_recheck(sizes: impl Iterator<Item = u64>, o: &ScanOptions, ctl: &Control) {
     let mut plan = ReadPlan {
         lanes: 1,
         ..Default::default()
     };
-    sizes.for_each(|size| plan.read(size, size >= LARGE_FILE));
+    sizes.for_each(|size| plan.read(to_read(size, o), size >= LARGE_FILE));
     ctl.disk_event(&DiskEvent::Planned {
         stage: Stage::Recheck,
         plan,
     });
 }
 
-fn file_started(size: u64, ctl: &Control) {
+fn file_started(size: u64, o: &ScanOptions, ctl: &Control) {
     ctl.disk_event(&DiskEvent::FileStarted {
-        bytes: Some(size),
+        bytes: Some(to_read(size, o)),
         large: size >= LARGE_FILE,
     });
 }
@@ -709,7 +714,7 @@ fn after_wait_round(
         fmt_bytes(bytes)
     ));
     let start = Instant::now();
-    plan_recheck(todo.iter().map(|&i| to_check[i].0.size), ctl);
+    plan_recheck(todo.iter().map(|&i| to_check[i].0.size), o, ctl);
     let prog = Progress::new(Phase::Recheck(3), todo.len() as u64, bytes, ctl.clone());
     let mut q = sys::IoQueue::new(o.read.qd, o.read.chunk);
     let (mut fast, mut still) = (0u64, 0u64);
@@ -721,7 +726,7 @@ fn after_wait_round(
         }
         ctl.wait_while_paused();
         let row = &mut to_check[i].0;
-        file_started(row.size, ctl);
+        file_started(row.size, o, ctl);
         let read = read_after_wait(row, vol, o, &mut q, ctl);
         ctl.disk_event(&DiskEvent::FileDone { again: false });
         match read {

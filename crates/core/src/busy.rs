@@ -250,7 +250,7 @@ impl Busy {
     }
 
     /// What holds the whole machine, if anything does.
-    fn machine_holder(&self) -> Option<Doing> {
+    pub fn machine_holder(&self) -> Option<Doing> {
         self.held
             .lock()
             .unwrap()

@@ -1,7 +1,9 @@
 //! The speed check: `ssd_refresh::scan::run` over a volume, read-only.
 //!
 //! The settings are those of ssd-refresh's own window (8 files read at a
-//! time, 100 MB/s, the default extra time, round 3 after 60 s, no hashes).
+//! time, 100 MB/s, the default extra time, round 3 after 60 s, no hashes),
+//! but for two: the reads have normal priority, and large files are read in
+//! pieces ([`SAMPLE`]).
 //! The library's messages are English prose and go to the service log; the
 //! window is built from the numbers ([`Progress`], [`ScanSummary`]) and says
 //! them in its own words.
@@ -14,8 +16,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use ssd_refresh::control::{Control, DiskEvent, ProgressUpdate, Stage};
+use ssd_refresh::common::Priority;
 use ssd_refresh::outcome::{RunStatus, ScanOutcome};
-use ssd_refresh::reader::ReadOptions;
+use ssd_refresh::reader::{ReadOptions, Sample};
 use ssd_refresh::scan::ScanOptions;
 use ssd_refresh::SmartStatus;
 
@@ -26,6 +29,17 @@ use crate::map::DiskMap;
 /// of the disk alone, at which most of them will be read, is known from the
 /// start ([`crate::estimate`]).
 const LARGE_LEAD: Duration = Duration::from_millis(1500);
+
+/// Of a large file, 4 MiB of each 32 MiB of a continuous part are read, and
+/// its end. Data gets slow with age, and what was written together is of one
+/// age, over far more than 32 MiB; so the pieces find it, in an eighth of the
+/// time. They even find more than reading everything does: the library times
+/// each continuous part as one, and 200 slow MB in 10 GB vanish in the
+/// average. 4 MiB is the least it judges alone.
+const SAMPLE: Sample = Sample {
+    piece: 4 << 20,
+    every: 32 << 20,
+};
 
 /// How the check reads.
 #[derive(Clone, Debug)]
@@ -161,7 +175,7 @@ pub struct ScanSummary {
     /// Of the slow files, read once more after the wait: fast again, slow.
     pub fast_after_wait: usize,
     pub still_slow_after_wait: usize,
-    /// Bytes read from the disk in step 2.
+    /// Bytes read from the disk in step 2; of large files, only the pieces.
     pub read_bytes: u64,
     /// Of the skipped files, those compressed by NTFS, and their size. Not in
     /// the records of the first test build.
@@ -255,6 +269,11 @@ fn options(root: &Path, report: &Path, settings: &Settings) -> ScanOptions {
         parallel: settings.parallel.max(1),
         read: ReadOptions {
             threshold_mbps: settings.threshold_mbps,
+            // At the lowest priority, the library's choice for step 2, Windows
+            // holds each read back while anything else uses the disk: on a
+            // system volume the check took six times as long.
+            io_priority: Priority::Normal,
+            sample: Some(SAMPLE),
             ..ReadOptions::default()
         },
         after_wait: settings.after_wait,
@@ -514,7 +533,18 @@ mod tests {
             }
             .unwrap();
         }));
-        ssd_refresh::scan::run(&options(Path::new(&dir), &report, &Settings::default()), ctl).unwrap();
+        let mut options = options(Path::new(&dir), &report, &Settings::default());
+        match std::env::var("OB_SSD_ETA_PRIORITY").as_deref() {
+            Ok("very-low") => options.read.io_priority = Priority::VeryLow,
+            Ok("low") => options.read.io_priority = Priority::Low,
+            Ok("normal") => options.read.io_priority = Priority::Normal,
+            _ => {}
+        }
+        if std::env::var_os("OB_SSD_ETA_WHOLE").is_some() {
+            options.read.sample = None;
+        }
+        let outcome = ssd_refresh::scan::run(&options, ctl).unwrap();
+        println!("slow {} fast after the wait {}", outcome.slow_total, outcome.fast_after_wait);
         println!("END {:.1} s", start.elapsed().as_secs_f64());
         std::fs::write(&out, &trace.lock().unwrap().0).unwrap();
         let _ = std::fs::remove_file(report);

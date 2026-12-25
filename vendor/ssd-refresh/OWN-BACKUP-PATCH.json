@@ -9,7 +9,7 @@
       "before": "b0361c39e20938f277395442ac9e1630dccefb230bf5e01148028c8276076f3e"
     },
     "src/control.rs": {
-      "after": "1324124659a128391a65ee9cbece72dc0c1aea49b4e6c5779587e41bb6b3207e",
+      "after": "336beffee70122f856f2bf58002bf6bd1e98d5f1f9053be058e0a7133bfb63ce",
       "before": "bb746979f7f4e155622983b01be3a50f90953e8ba26aabba08288041bea262ea"
     },
     "src/csv.rs": {
@@ -25,7 +25,7 @@
       "before": "68518b3d3278efe68c161ccc186772b7708ab562e81fcf4141ca0e27128b3f5b"
     },
     "src/reader.rs": {
-      "after": "e538a9f5575aadb8716cb27ea9af95098fc671c32e1ea52c8dce7b2ee77edc7a",
+      "after": "de62144360609763e7c482b475207a6a02473bb0ddf0d23b25b98196a42309fa",
       "before": "bec54ec4c5bfa3ea62a18e5e802e22ec2ed4651d27d36103ef693b92a225b043"
     },
     "src/refresh/file.rs": {
@@ -37,7 +37,7 @@
       "before": "632f8702b1e444da0fd2ab2ffb1f66fb018a69f8b044ab7cae8765f2616f67dd"
     },
     "src/scan.rs": {
-      "after": "ce1efaf378d8138c71fd068da5c2fee871582da4b9417a49f9087938b8667999",
+      "after": "1106ab5323a9b79478c46c9f397ca9069bb33a97b7720e48e79181eca2db8f93",
       "before": "83b6ac04c1d59fbf6c665c51364afd876862711ae28a85d73a53e267ba227459"
     },
     "src/sys/unix.rs": {

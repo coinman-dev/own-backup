@@ -846,6 +846,9 @@ export interface QueueSnapshot {
   pending: string[];
   /** The job whose run ends with the computer switched off (this run only). */
   shutdown_after?: string | null;
+  /** What has the whole machine now (a restore, a check of an SSD), in words:
+   *  the jobs in `pending` wait for its end. */
+  machine?: string | null;
 }
 
 export interface JobProgress {
@@ -1680,7 +1683,7 @@ export interface SsdRunning {
 }
 
 export interface SsdState {
-  /** An administrator's window: only one may check. */
+  /** An administrator's window: only one may start a check and see its result. */
   admin: boolean;
   running: SsdRunning | null;
 }

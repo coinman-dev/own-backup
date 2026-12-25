@@ -103,6 +103,10 @@ export async function initJobs(): Promise<void> {
     void reloadJobs();
     void reloadActivity();
   });
+  // Connected to the service (again): what it said meanwhile was not heard.
+  await listen('service-events', () => {
+    void api.getRunQueue().then((q) => (jobs.queue = q), () => {});
+  });
 
   await reloadJobs();
   await reloadActivity();

@@ -6,7 +6,8 @@
 //! Each cell counts bytes per state, and shows the most important state it
 //! has any bytes in ([`Cell`], in rising order). What is in use comes from
 //! the volume bitmap before anything is read; the rest from the places the
-//! library reports for every timed piece of a file ([`DiskEvent`]).
+//! library reports for every timed piece of a file ([`DiskEvent`]). Of a
+//! large file only pieces are read; each colours all it stands for.
 //!
 //! A file can be read more than once: step 2 reads every file, step 3 reads
 //! the files on the check list again, round by round, and a slow read is
@@ -25,6 +26,7 @@ use std::thread::ThreadId;
 use serde::Serialize;
 use ssd_refresh::common::Layout;
 use ssd_refresh::control::{DiskEvent, Stage};
+use ssd_refresh::reader::places;
 
 /// Cells of the grid for a large volume. 16 384 cells of a 1 TB volume are
 /// about 61 MiB each.
@@ -201,12 +203,11 @@ impl DiskMap {
                 let cells = self.cells_of(layout);
                 self.current.insert(thread, cells);
             }
-            DiskEvent::Read { stage, extents } => {
+            DiskEvent::Read { stage, extents, layout } => {
                 self.current.remove(&thread);
-                let pieces: Vec<(u64, u64, bool)> = extents
+                let pieces: Vec<(u64, u64, bool)> = places(layout, extents)
                     .iter()
-                    .filter_map(|e| e.physical.map(|p| (p, e.bytes, e.slow)))
-                    .filter(|&(_, len, _)| len > 0)
+                    .map(|p| (p.physical, p.bytes, p.slow))
                     .collect();
                 let Some(&(key, _, _)) = pieces.first() else {
                     return;
@@ -470,7 +471,32 @@ mod tests {
     }
 
     fn read(map: &mut DiskMap, stage: Stage, round: u8, extents: &[ExtentTiming]) {
-        map.event(std::thread::current().id(), round, &DiskEvent::Read { stage, extents });
+        let mut layout = Layout {
+            known: true,
+            ..Default::default()
+        };
+        let mut logical = 0;
+        let extents: Vec<ExtentTiming> = extents
+            .iter()
+            .map(|e| {
+                layout.extents.push(Extent {
+                    logical,
+                    len: e.bytes,
+                    physical: e.physical,
+                });
+                logical += e.bytes;
+                ExtentTiming {
+                    offset: logical - e.bytes,
+                    ..e.clone()
+                }
+            })
+            .collect();
+        let event = DiskEvent::Read {
+            stage,
+            extents: &extents,
+            layout: &layout,
+        };
+        map.event(std::thread::current().id(), round, &event);
     }
 
     #[test]
@@ -562,6 +588,24 @@ mod tests {
         assert_eq!(&snap.cells[..6], "003050");
         assert_eq!(snap.totals.slow, MIB);
         assert_eq!(snap.totals.ok, MIB);
+    }
+
+    #[test]
+    fn a_piece_of_a_large_file_colours_all_it_stands_for() {
+        let mut map = DiskMap::with_cells(64 * MIB, 64);
+        let l = layout(&[(8 * MIB, 40 * MIB)]);
+        let mut extents = [timing(8 * MIB, 4 * MIB, false), timing(44 * MIB, 4 * MIB, true)];
+        extents[1].offset = 36 * MIB;
+        let event = DiskEvent::Read {
+            stage: Stage::Read,
+            extents: &extents,
+            layout: &l,
+        };
+        map.event(std::thread::current().id(), 0, &event);
+        let t = map.snapshot().totals;
+        assert_eq!((t.ok, t.check), (20 * MIB, 20 * MIB));
+        assert_eq!(&map.snapshot().cells[7..10], "033");
+        assert_eq!(&map.snapshot().cells[27..29], "34");
     }
 
     #[test]

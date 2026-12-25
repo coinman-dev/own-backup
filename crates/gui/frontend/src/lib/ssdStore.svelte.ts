@@ -1,10 +1,12 @@
 // «Обновление SSD»: the volumes, the check under way with its map, the last
 // result — kept while the window is open, so going to another section and
-// back loses nothing. A check outlives the window: one that opens in the
-// middle of it asks the service for the whole map (`state`).
+// back loses nothing. A check outlives the window: the service goes on with
+// it, and a window that opens in the middle asks for the whole map (`state`),
+// an administrator's or not.
 import { listen } from '@tauri-apps/api/event';
 import { api } from './api';
-import type { SsdEvent, SsdLastScan, SsdMapSnapshot, SsdMapTotals, SsdProgress, SsdVolumeRow } from './types';
+import { ensurePlatform, isWindows } from './platformStore.svelte';
+import type { SsdEvent, SsdLastBrief, SsdLastScan, SsdMapSnapshot, SsdMapTotals, SsdProgress, SsdVolumeRow } from './types';
 
 export const ssd = $state({
   /** The window is an administrator's; `null` until the service said. */
@@ -22,6 +24,9 @@ export const ssd = $state({
   cancelling: false,
   /** The last check of `selected`, with its slowest files. */
   last: null as SsdLastScan | null,
+  /** The check that ended while this window was open, in short: all that a
+   *  window without an administrator's rights is told of its result. */
+  ended: null as { volume: string; last: SsdLastBrief } | null,
   error: '',
   /** Bumped when `ssdMap` changed: the map is not reactive cell by cell. */
   mapTick: 0,
@@ -80,8 +85,9 @@ export async function loadLast(volume: string): Promise<void> {
 
 let asking: Promise<void> | null = null;
 
-/** The check under way, with its whole map. */
-export function loadState(): Promise<void> {
+/** The check under way, with its whole map. `quiet`: a failure is not the
+ *  page's error — nobody asked for anything yet. */
+export function loadState(quiet = false): Promise<void> {
   asking ??= api
     .ssdState()
     .then((s) => {
@@ -92,10 +98,11 @@ export function loadState(): Promise<void> {
         setMap(s.running.volume, s.running.map);
       } else {
         ssd.running = null;
+        ssd.cancelling = false;
       }
     })
     .catch((e) => {
-      ssd.error = String(e);
+      if (!quiet) ssd.error = String(e);
     })
     .finally(() => {
       asking = null;
@@ -138,9 +145,6 @@ export async function listenSsd(): Promise<void> {
   listening = true;
   await listen<SsdEvent>('ssd-refresh-progress', (e) => {
     const ev = e.payload;
-    // Not an administrator's window: the page shows none of it, and asking
-    // for the state on every report would ask four times a second.
-    if (ssd.admin === false) return;
     // The first answer is still on its way and may describe a moment before
     // this event: ask again once it is in.
     if (ssd.admin === null) {
@@ -158,6 +162,7 @@ export async function listenSsd(): Promise<void> {
       ssd.running = { volume: ev.volume, started_at: ev.started_at, progress: null };
       ssd.selected = ev.volume;
       ssd.last = null;
+      ssd.ended = null;
       setMap(ev.volume, ev.map);
     } else if (ev.phase === 'progress') {
       if (!ssd.running || ssd.running.volume !== ev.volume || ssdMap.volume !== ev.volume) {
@@ -181,8 +186,26 @@ export async function listenSsd(): Promise<void> {
       ssdMap.current = [];
       ssd.mapTick++;
       if (ev.error) ssd.error = ev.error;
+      ssd.ended = ev.last ? { volume: ev.volume, last: ev.last } : null;
+      if (!ssd.admin) return;
       void loadVolumes();
       if (ssd.selected === ev.volume) void loadLast(ev.volume);
     }
   });
+}
+
+let followed: Promise<void> | null = null;
+
+/** From the window's start, whatever section it opens with: the check that
+ *  goes on in the service, and every one after it. Asked again whenever the
+ *  service is reached again — a restarted one has no check any more. */
+export function followSsd(): Promise<void> {
+  followed ??= (async () => {
+    await ensurePlatform();
+    if (!isWindows()) return;
+    await listenSsd();
+    await listen('service-events', () => void loadState(true));
+    await loadState(true);
+  })();
+  return followed;
 }

@@ -2,8 +2,9 @@
 //! offer, the speed check with its volume map, its stop, the last result of
 //! each volume.
 //!
-//! An administrator's operation only: it reads every file of the volume,
-//! everyone's, and its report lists their paths. The reports are kept in a
+//! Started, and its results read, by an administrator only: it reads every
+//! file of the volume, everyone's, and its report lists their paths. The check
+//! that runs is shown to every window. The reports are kept in a
 //! folder of the service's data folder that only SYSTEM and the
 //! Administrators may open, not in the data folder itself, which every user
 //! may read. One check at a time, and nothing else meanwhile: the check
@@ -274,10 +275,11 @@ impl Refresher {
             .collect()
     }
 
-    pub fn state(&self) -> StateReply {
+    /// The check that runs. `admin`: the window asking is an administrator's.
+    pub fn state(&self, admin: bool) -> StateReply {
         let running = self.running.lock().unwrap().clone();
         StateReply {
-            admin: true,
+            admin,
             running: running.map(|r| RunningDto {
                 volume: r.volume,
                 started_at: r.started_at,

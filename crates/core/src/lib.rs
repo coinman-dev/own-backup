@@ -1785,6 +1785,16 @@ impl RunQueue {
             current: q.current.clone(),
             pending: q.pending.iter().cloned().collect(),
             shutdown_after: q.shutdown_after.clone(),
+            machine: None,
+        }
+    }
+
+    /// [`Self::snapshot`], and what has the whole machine now, if anything:
+    /// the jobs that wait then wait for its end.
+    pub fn snapshot_beside(&self, busy: &crate::busy::Busy) -> QueueSnapshot {
+        QueueSnapshot {
+            machine: busy.machine_holder().map(|d| d.named()),
+            ..self.snapshot()
         }
     }
 
@@ -1874,6 +1884,11 @@ pub struct QueueSnapshot {
     /// its page for this run only ([`RunQueue::set_shutdown_after`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shutdown_after: Option<String>,
+    /// What has the whole machine now — a restore, a check of an SSD — in the
+    /// service's language. No copy starts until it ends; those that are due
+    /// wait in `pending`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 /// Progress payload for a running backup.
@@ -2490,6 +2505,39 @@ async fn refresh_job_sources(_store: &JobStore, job: Job) -> (Job, Localized, Op
     (job, Localized::default(), None)
 }
 
+/// Leave `job_id` in the queue while one operation has the whole machine (a
+/// restore, a check of an SSD): the window shows it as waiting and for what,
+/// and it can still be taken out of the queue. Started first and waiting
+/// after, a copy looked like one that stands at 0 % for as long as that took.
+/// Ends early when the job was taken out, or the service stops.
+async fn wait_for_the_machine(
+    job_id: &str,
+    sink: &dyn EventSink,
+    queue: &RunQueue,
+    busy: &crate::busy::Busy,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+) {
+    let mut told: Option<Vec<String>> = None;
+    loop {
+        let now = queue.snapshot_beside(busy);
+        if now.machine.is_none() || !now.pending.iter().any(|j| j == job_id) || *stop.borrow() {
+            break;
+        }
+        if told.is_none() {
+            info!(job = job_id, behind = ?now.machine, "a copy is due and waits");
+        }
+        // Again when another job joins the queue meanwhile.
+        if told.as_ref() != Some(&now.pending) {
+            told = Some(now.pending.clone());
+            sink.queue_changed(now);
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+            gone = stop.changed() => if gone.is_err() { break },
+        }
+    }
+}
+
 /// Background worker: pulls job ids off the channel and runs them one at a
 /// time. Spawned once at startup.
 ///
@@ -2518,6 +2566,7 @@ pub async fn run_queue_worker(
                 continue;
             }
         };
+        wait_for_the_machine(&job_id, sink.as_ref(), &queue, &busy, &mut stop).await;
         if *stop.borrow() {
             break;
         }
@@ -5878,7 +5927,7 @@ mod tests {
         let queue = RunQueue::new();
         let busy = crate::busy::Busy::new();
         let held = busy
-            .reserve(crate::busy::Doing::new("other", "probe"))
+            .reserve(crate::busy::Doing::new("other", "probe").shared(["archive-keys"]))
             .unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -5913,6 +5962,81 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(store.activity()[0].status, "cancelled");
+        worker.abort();
+    }
+
+    /// Everything that happens to a copy that comes due while an SSD is
+    /// checked: it stays in the queue with the reason, may be taken out, and
+    /// runs once the check ends.
+    #[tokio::test]
+    async fn a_copy_due_while_the_machine_is_taken_waits_in_the_queue() {
+        #[derive(Default)]
+        struct Told(Mutex<Vec<QueueSnapshot>>);
+        impl EventSink for Told {
+            fn job_progress(&self, _: JobProgress) {}
+            fn queue_changed(&self, s: QueueSnapshot) {
+                self.0.lock().unwrap().push(s);
+            }
+            fn job_finished(&self, _: JobRun) {}
+        }
+        async fn until(what: impl Fn() -> bool) {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !what() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = JobStore::load(dir.path());
+        for id in ["first", "second"] {
+            let mut job = Job {
+                id: id.into(),
+                name: id.into(),
+                ..Default::default()
+            };
+            job.advanced.retry_attempts = 0;
+            store.upsert(job).unwrap();
+        }
+        let queue = RunQueue::new();
+        let busy = crate::busy::Busy::new();
+        let held = busy
+            .reserve(crate::busy::Doing::new("SSD check", "E:"))
+            .unwrap();
+        let sink = Arc::new(Told::default());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(run_queue_worker(
+            sink.clone(),
+            store.clone(),
+            queue.clone(),
+            busy.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(NoPasswords),
+            rx,
+            tx.downgrade(),
+            stop_rx,
+        ));
+        let told = || sink.0.lock().unwrap().last().cloned();
+        for id in ["first", "second"] {
+            queue.enqueue(id);
+            tx.send(id.into()).unwrap();
+            until(|| told().is_some_and(|s| s.pending.iter().any(|j| j == id))).await;
+        }
+        let waiting = told().unwrap();
+        assert_eq!(waiting.current, None, "nothing looks like it is running");
+        assert_eq!(waiting.pending, ["first", "second"]);
+        assert_eq!(waiting.machine.as_deref(), Some("SSD check (E:)"));
+        assert!(store.activity().is_empty());
+
+        assert!(queue.cancel_pending("first"), "it may still be taken out");
+        drop(held);
+        until(|| !store.activity().is_empty() && queue.is_idle()).await;
+        let ran: Vec<String> = store.activity().iter().map(|r| r.job_id.clone()).collect();
+        assert_eq!(ran, ["second"]);
+        assert_eq!(told().unwrap().machine, None);
         worker.abort();
     }
 
@@ -5951,7 +6075,7 @@ mod tests {
         let queue = RunQueue::new();
         let busy = crate::busy::Busy::new();
         let held = busy
-            .reserve(crate::busy::Doing::new("other", "probe"))
+            .reserve(crate::busy::Doing::new("other", "probe").shared(["archive-keys"]))
             .unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -6090,7 +6214,7 @@ mod tests {
         let queue = RunQueue::new();
         let busy = crate::busy::Busy::new();
         let held = busy
-            .reserve(crate::busy::Doing::new("other", "probe"))
+            .reserve(crate::busy::Doing::new("other", "probe").shared(["archive-keys"]))
             .unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
