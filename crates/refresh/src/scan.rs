@@ -86,7 +86,7 @@ pub struct Progress {
     pub check: u64,
     pub slow: u64,
     pub errors: u64,
-    /// Files compressed by NTFS: their speed is not measured.
+    /// Files compressed by NTFS, when they are not measured; else 0.
     pub compressed_files: u64,
     pub compressed_bytes: u64,
 }
@@ -160,7 +160,7 @@ pub struct ScanSummary {
     pub total_files: usize,
     /// Files whose speed was measured.
     pub measured_files: usize,
-    /// Too small, empty, compressed, links, more names of one file.
+    /// Too small, empty, links, more names of one file.
     pub skipped_files: usize,
     /// Could not be read; of them in use by another program, and deleted
     /// meanwhile.
@@ -177,7 +177,8 @@ pub struct ScanSummary {
     pub still_slow_after_wait: usize,
     /// Bytes read from the disk in step 2; of large files, only the pieces.
     pub read_bytes: u64,
-    /// Of the skipped files, those compressed by NTFS, and their size. Not in
+    /// Of the skipped files, those compressed by NTFS, and their size: 0
+    /// when they were measured on the volume, as the service does. Not in
     /// the records of the first test build.
     #[serde(default)]
     pub compressed_files: u64,
@@ -279,6 +280,9 @@ fn options(root: &Path, report: &Path, settings: &Settings) -> ScanOptions {
         after_wait: settings.after_wait,
         large_lead: LARGE_LEAD,
         mixed_order: true,
+        // The service may read the volume; a program without administrator
+        // rights may not, and then they are skipped.
+        compressed: true,
     }
 }
 
@@ -486,6 +490,109 @@ mod tests {
         assert_eq!(summary.status, "stopped");
     }
 
+    /// Compressed files, made in `OB_SSD_RAW_DIR` on NTFS and left there:
+    /// what comes from the volume is their data, and each is measured. Without
+    /// administrator rights the volume is closed, and they are skipped and
+    /// counted as before.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "native: writes 60 MB to a folder of this machine"]
+    fn compressed_files_are_measured_on_the_volume() {
+        use ssd_refresh::sys;
+        let Ok(dir) = std::env::var("OB_SSD_RAW_DIR") else { return };
+        let dir = PathBuf::from(dir).join(format!("packed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Everything written there from now on is compressed.
+        let made = std::process::Command::new("compact.exe").arg("/c").arg(&dir).output().unwrap();
+        assert!(made.status.success());
+        let mut state = 1u64;
+        let noise: Vec<u8> = (0..10 << 20)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (state >> 56) as u8
+            })
+            .collect();
+        // Half noise, half zeroes in each 64 KiB: packed to about a half.
+        let half: Vec<u8> = noise
+            .iter()
+            .cycle()
+            .take(40 << 20)
+            .enumerate()
+            .map(|(i, b)| if i % 65536 < 32768 { *b } else { 0 })
+            .collect();
+        let write = |name: &str, data: &[u8]| {
+            let mut f = std::fs::File::create(dir.join(name)).unwrap();
+            std::io::Write::write_all(&mut f, data).unwrap();
+            f.sync_all().unwrap();
+        };
+        write("noise.bin", &noise);
+        write("half.bin", &half);
+        (0..100).for_each(|i| write(&format!("small{i}.bin"), &half[i * 65536..][..65536 + i * 100]));
+
+        let vol = sys::volume(&dir).unwrap();
+        let on_disk = |name: &str| {
+            let f = sys::open_meta(&dir.join(name)).unwrap();
+            let m = sys::meta(&f).unwrap();
+            assert!(m.compressed, "{name}");
+            sys::layout(&f, &m, vol.block).unwrap().of_volume()
+        };
+        let packed: u64 = std::fs::read_dir(&dir)
+            .unwrap()
+            .flat_map(|e| on_disk(e.unwrap().file_name().to_str().unwrap()).0.extents)
+            .map(|x| x.len)
+            .sum();
+        let (places, size) = on_disk("half.bin");
+        let data: u64 = places.extents.iter().map(|x| x.len).sum();
+        println!(
+            "half.bin: {} MiB on the disk in {} places, read as {} MiB in {}",
+            data >> 20, places.extents.len(), size >> 20, places.runs().extents.len()
+        );
+        assert!(data < 30 << 20, "it is packed");
+
+        let volume = sys::open_volume_direct(&vol);
+        if let Ok(volume) = &volume {
+            // Noise cannot be packed: its units lie on the disk as they are.
+            let (places, size) = on_disk("noise.bin");
+            assert!(size >= noise.len() as u64);
+            let mut q = sys::IoQueue::new(1, 1 << 20);
+            let mut done = 0;
+            for x in &places.extents {
+                let mut at = 0;
+                while at < x.len {
+                    let n = (x.len - at).min(1 << 20) as usize;
+                    q.submit(volume, 0, x.physical.unwrap() + at, n).unwrap();
+                    let (_, read, _) = q.wait_any();
+                    assert_eq!(read.unwrap(), n);
+                    let from = done;
+                    assert!(q.buf(0)[..n] == noise[from..from + n], "other data at {from}");
+                    at += n as u64;
+                    done += n;
+                }
+            }
+            assert_eq!(done, noise.len());
+            println!("noise.bin: the volume has its data in {} places", places.extents.len());
+        }
+        let map = Arc::new(Mutex::new(DiskMap::new(vol.total_bytes)));
+        let settings = Settings {
+            after_wait: Duration::ZERO,
+            ..Settings::default()
+        };
+        let report = dir.with_extension("csv");
+        let s = run(&dir, &report, &settings, &|| false, Some(map.clone()), Arc::new(|_| {})).unwrap();
+        let t = map.lock().unwrap().snapshot().totals;
+        println!("administrator {} | {s:?} | map {t:?} | packed {packed}", volume.is_ok());
+        assert_eq!((s.total_files, s.error_files), (102, 0));
+        if volume.is_ok() {
+            assert_eq!((s.measured_files, s.compressed_files), (102, 0));
+            // Every place is on the map; of the large files only pieces are read.
+            assert_eq!(t.ok + t.check + t.slow, packed);
+            assert!((packed / 4..size + (20 << 20)).contains(&s.read_bytes));
+        } else {
+            assert_eq!((s.measured_files, s.compressed_files), (0, 102));
+            assert_eq!(t.skipped, packed);
+        }
+    }
+
     /// Records a real check of `OB_SSD_ETA_DIR` for `estimate::tests::replay`:
     /// when each file was taken up, its data came and it was done, to
     /// `OB_SSD_ETA_OUT` (sizes and times, no names). Tuning the estimate on
@@ -544,7 +651,11 @@ mod tests {
             options.read.sample = None;
         }
         let outcome = ssd_refresh::scan::run(&options, ctl).unwrap();
-        println!("slow {} fast after the wait {}", outcome.slow_total, outcome.fast_after_wait);
+        println!(
+            "files {} measured {} skipped {} errors {} | slow {} fast after the wait {}",
+            outcome.total_files, outcome.measured_files, outcome.skipped_files, outcome.error_files,
+            outcome.slow_total, outcome.fast_after_wait
+        );
         println!("END {:.1} s", start.elapsed().as_secs_f64());
         std::fs::write(&out, &trace.lock().unwrap().0).unwrap();
         let _ = std::fs::remove_file(report);

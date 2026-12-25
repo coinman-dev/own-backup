@@ -8,7 +8,7 @@
 //! the speed of the large ones behind them: «17 minutes» with four to go.
 //!
 //! So the kinds of work are timed apart, each by what it really costs:
-//! files only opened (compressed), small files (a price per file and one per
+//! files only opened (not measured), small files (a price per file and one per
 //! byte), large files (per byte, and separately while nothing else is read —
 //! the pace they go at once the small ones are done). What is left of each is
 //! multiplied by its price, with the lanes working side by side as in the
@@ -141,7 +141,8 @@ pub struct Shown {
     pub eta_secs: Option<u64>,
     /// Of the whole check; never goes back.
     pub percent: Option<f64>,
-    /// Files NTFS compresses, which are not measured, and their size.
+    /// Files NTFS compresses, when they are not measured, and their size: the
+    /// volume could not be read (`ScanOptions::compressed`).
     pub compressed_files: u64,
     pub compressed_bytes: u64,
 }
@@ -167,8 +168,12 @@ pub struct Estimator<T> {
     unread_files: u64,
     /// Of the unread, other names of files read already (hard links).
     other_names: u64,
-    /// Bytes of the files of this stage that are done and were read.
-    done_bytes: u64,
+    /// Small and large files of this stage that are done: what the plan
+    /// counted for them, and what came of it from the disk. The plan knows
+    /// neither how much NTFS packed a compressed file, nor which files are
+    /// other names of one, nor how many parts a large file is read in.
+    planned: [u64; 2],
+    came: [u64; 2],
     /// Everything that came from the disk; of it in step 2.
     arrived: u64,
     arrived_step2: u64,
@@ -199,7 +204,8 @@ impl<T: Eq + Hash> Estimator<T> {
             read_files: 0,
             unread_files: 0,
             other_names: 0,
-            done_bytes: 0,
+            planned: [0; 2],
+            came: [0; 2],
             arrived: 0,
             arrived_step2: 0,
             compressed: (0, 0),
@@ -242,7 +248,8 @@ impl<T: Eq + Hash> Estimator<T> {
                 self.read_files = 0;
                 self.unread_files = 0;
                 self.other_names = 0;
-                self.done_bytes = 0;
+                self.planned = [0; 2];
+                self.came = [0; 2];
                 self.stage_started = now;
                 self.check_started.get_or_insert(now);
             }
@@ -281,9 +288,8 @@ impl<T: Eq + Hash> Estimator<T> {
                     self.opened.add(now, memory, secs, 1.0);
                     return;
                 };
-                if b.arrived > 0 {
-                    self.done_bytes += bytes;
-                }
+                self.planned[usize::from(b.large)] += bytes;
+                self.came[usize::from(b.large)] += b.arrived;
                 if b.large {
                     self.left.large_files = self.left.large_files.saturating_sub(1);
                     self.left.large_bytes = self.left.large_bytes.saturating_sub(bytes);
@@ -305,12 +311,21 @@ impl<T: Eq + Hash> Estimator<T> {
     }
 
     /// Bytes of the files being read now that are behind.
-    fn in_flight(&self, large_only: bool) -> u64 {
+    fn in_flight(&self) -> u64 {
         self.busy
             .values()
-            .filter(|b| b.large || !large_only)
-            .map(|b| b.arrived.min(b.bytes.unwrap_or(0)))
+            .map(|b| b.arrived)
             .sum()
+    }
+
+    /// Bytes of the large (or small) files of this stage still to come from
+    /// the disk, by what came of the plan so far.
+    fn bytes_left(&self, large: bool) -> f64 {
+        let planned = if large { self.left.large_bytes } else { self.left.small_bytes } as f64;
+        let (of, came) = (self.planned[usize::from(large)], self.came[usize::from(large)]);
+        let share = if of > 0 { came as f64 / of as f64 } else { 1.0 };
+        let behind: u64 = self.busy.values().filter(|b| b.large == large).map(|b| b.arrived).sum();
+        (planned * share - behind as f64).max(0.0)
     }
 
     /// Seconds one lane needs for the small files left.
@@ -349,7 +364,7 @@ impl<T: Eq + Hash> Estimator<T> {
             let bytes = (p.small_bytes + p.large_bytes) as f64;
             (p.small_files + p.large_files) as f64 * RECHECK_FILE + bytes * RECHECK_BYTE
         };
-        let behind = self.in_flight(false) as f64 * RECHECK_BYTE;
+        let behind = self.in_flight() as f64 * RECHECK_BYTE;
         let left = (usual(&self.left) - behind).max(0.0);
         let done = usual(&self.plan) - left;
         if running <= 0.0 || done <= 0.0 {
@@ -360,7 +375,7 @@ impl<T: Eq + Hash> Estimator<T> {
 
     /// Seconds left of step 2, from its measured prices.
     fn stage_left(&self) -> Option<f64> {
-        let large_bytes = self.left.large_bytes.saturating_sub(self.in_flight(true)) as f64;
+        let large_bytes = self.bytes_left(true);
         let mut small = self.small_left()?;
         if self.left.unmeasured_files > 0 {
             let price = self.opened.price().or_else(|| self.small.cost(1.0, 0.0))?;
@@ -453,9 +468,9 @@ impl<T: Eq + Hash> Estimator<T> {
             let spent = now - start;
             self.percent = self.percent.max(100.0 * spent / (spent + value).max(0.001)).min(99.9);
         }
-        let done = self.done_bytes + self.in_flight(false);
+        let done = self.came[0] + self.came[1] + self.in_flight();
         let reading = self.check_started.is_some() && matches!(u.stage, Stage::Read | Stage::Recheck);
-        let left = (self.left.small_bytes + self.left.large_bytes).saturating_sub(self.in_flight(false));
+        let left = (self.bytes_left(false) + self.bytes_left(true)) as u64;
         Shown {
             bytes_done: if reading { done } else { 0 },
             total_bytes: if reading { done + left } else { 0 },
@@ -720,6 +735,29 @@ mod tests {
         assert_eq!(left(&mut e, &wait), Some(41));
         // Round 3 is the last.
         assert_eq!(left(&mut e, &u(3, 500)), Some(7));
+    }
+
+    #[test]
+    fn packed_files_are_foretold_by_what_came_of_them() {
+        // Ten files of 100 MB of which NTFS keeps 40 on the disk, a second
+        // each: the plan knows only the hundred.
+        let mut e = Estimator::new(Duration::ZERO);
+        let mut plan = ReadPlan { lanes: 1, ..Default::default() };
+        (0..10).for_each(|_| plan.read(100 * MB, true));
+        e.event(0, 0.0, &DiskEvent::Planned { stage: Stage::Read, plan });
+        for i in 0..5 {
+            let at = f64::from(i);
+            e.event(0, at, &DiskEvent::FileStarted { bytes: Some(100 * MB), large: true });
+            e.event(0, at + 1.0, &DiskEvent::Arrived { bytes: 40 * MB });
+            e.event(0, at + 1.0, &DiskEvent::FileDone { again: false });
+        }
+        // Half of the sixth is behind.
+        e.event(0, 5.0, &DiskEvent::FileStarted { bytes: Some(100 * MB), large: true });
+        e.event(0, 5.5, &DiskEvent::Arrived { bytes: 20 * MB });
+        let left = e.stage_left().unwrap();
+        assert!((left - 4.5).abs() < 0.01, "{left}");
+        let s = e.shown(5.5, &ProgressUpdate { stage: Stage::Read, ..Default::default() });
+        assert_eq!((s.bytes_done, s.total_bytes), (220 * MB, 400 * MB));
     }
 
     #[test]

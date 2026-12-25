@@ -42,7 +42,8 @@ pub enum Cell {
     Free = 0,
     /// In use, not read yet.
     Used = 1,
-    /// Reached, but its speed cannot be measured: compressed by NTFS.
+    /// Reached, but not measured: compressed by NTFS, and the volume could
+    /// not be read past the file system.
     Skipped = 2,
     /// Read, at normal speed.
     Ok = 3,

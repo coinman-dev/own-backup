@@ -126,6 +126,11 @@ pub fn unmeasured(_m: &std::fs::Metadata) -> Option<crate::common::Unmeasured> {
     None
 }
 
+/// Own Backup: see the Windows version. Not needed here: compressed files are not measured.
+pub fn open_volume_direct(_vol: &VolumeInfo) -> io::Result<super::ReadHandle> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
 pub fn volume_label(v: &VolumeInfo) -> String {
     v.root.to_string_lossy().into_owned()
 }

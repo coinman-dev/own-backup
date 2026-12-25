@@ -10,7 +10,9 @@
 //!    `after_wait` and read the slow files one more time. Some SSDs make data fast again
 //!    soon after a slow read. Round 3 records this. It does not change `slow`.
 
-use crate::common::{agree, count_of, fmt_bytes, fmt_count, hex, Kind, Unmeasured, VolumeInfo};
+use crate::common::{
+    agree, count_of, fmt_bytes, fmt_count, hex, Kind, Layout, Meta, Unmeasured, VolumeInfo,
+};
 use crate::control::{Control, DiskEvent, ProgressUpdate, ReadPlan, Stage};
 use crate::csv::CsvWriter;
 use crate::outcome::{RunStatus, ScanOutcome};
@@ -43,6 +45,10 @@ pub struct ScanOptions {
     /// per file can differ a hundred times between folders. False = the order of step 1, as
     /// upstream.
     pub mixed_order: bool,
+    /// Own Backup: measure compressed files too, by reading their places on the disk from the
+    /// volume (NTFS; administrator rights are needed). False, or no access to the volume: they
+    /// are skipped, as upstream.
+    pub compressed: bool,
 }
 
 /// Own Backup: a file that step 1 found, its size, and why it will not be measured.
@@ -228,10 +234,28 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
             ..Default::default()
         });
     }
-    let files: Vec<_> = found
+    let mut files: Vec<_> = found
         .into_iter()
         .filter(|(p, _, _)| !done.contains(&p.to_string_lossy().into_owned()))
         .collect();
+    let volume = match o.compressed.then(|| sys::open_volume_direct(&vol)) {
+        Some(Ok(volume)) => {
+            // To be read like the others, from the volume. Their size on the disk is not known
+            // yet: the plan counts that of the file.
+            for f in files.iter_mut().filter(|f| f.2 == Some(Unmeasured::Compressed)) {
+                f.2 = None;
+            }
+            Some(volume)
+        }
+        Some(Err(e)) => {
+            ctl.message(&format!(
+                "  Compressed files are not measured: the volume cannot be read ({e})."
+            ));
+            None
+        }
+        None => None,
+    };
+    let volume = volume.as_ref();
     let total: u64 = files.iter().map(|f| f.1).sum();
     ctl.message(&format!(
         "  Files to read: {}, {}.",
@@ -364,7 +388,7 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                         bytes: unmeasured.is_none().then(|| to_read(*size, o)),
                         large: *size >= LARGE_FILE,
                     });
-                    let (row, first) = scan_one(path, vol, o, first_pass, &mut q, seen, ctl);
+                    let (row, first) = scan_one(path, vol, volume, o, first_pass, &mut q, seen, ctl);
                     ctl.disk_event(&DiskEvent::FileDone {
                         again: row.status == "DUP_LINK",
                     });
@@ -483,7 +507,7 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                 ctl.wait_while_paused();
                 let (row, res) = &mut to_check[i];
                 file_started(row.size, o, &ctl);
-                recheck(row, res, &vol, o, &mut q, &ctl);
+                recheck(row, res, &vol, volume, o, &mut q, &ctl);
                 ctl.disk_event(&DiskEvent::FileDone { again: false });
                 prog.add_file(row.size);
                 if row.slow {
@@ -501,7 +525,7 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
         if !stopped {
             // A stop during round 3 does not lose rounds 1 and 2: the report gets their result.
             // The run is still a stop, so the status is Stopped.
-            round3_stopped = after_wait_round(&mut to_check, &vol, o, width, &ctl);
+            round3_stopped = after_wait_round(&mut to_check, &vol, volume, o, width, &ctl);
         }
     }
     if stopped {
@@ -671,6 +695,7 @@ impl Row {
 fn after_wait_round(
     to_check: &mut [(Row, ReadResult)],
     vol: &VolumeInfo,
+    volume: Option<&sys::ReadHandle>,
     o: &ScanOptions,
     width: usize,
     ctl: &Arc<Control>,
@@ -727,7 +752,7 @@ fn after_wait_round(
         ctl.wait_while_paused();
         let row = &mut to_check[i].0;
         file_started(row.size, o, ctl);
-        let read = read_after_wait(row, vol, o, &mut q, ctl);
+        let read = read_after_wait(row, vol, volume, o, &mut q, ctl);
         ctl.disk_event(&DiskEvent::FileDone { again: false });
         match read {
             Ok(res) => {
@@ -769,6 +794,7 @@ fn after_wait_round(
 fn read_after_wait(
     row: &Row,
     vol: &VolumeInfo,
+    volume: Option<&sys::ReadHandle>,
     o: &ScanOptions,
     q: &mut sys::IoQueue,
     ctl: &Control,
@@ -777,9 +803,10 @@ fn read_after_wait(
     let mf = sys::open_meta(&path)?;
     let m = sys::meta(&mf)?;
     let l = sys::layout(&mf, &m, vol.block)?;
-    let data = sys::open_direct(&path)?;
-    sys::set_read_priority(q, &data, o.read.measure_priority);
-    let (res, _) = read_file_confirmed(q, &data, m.size, &l, true, false, &o.read, ctl)?;
+    let data = Data::of(&path, &m, l, volume)?;
+    sys::set_read_priority(q, data.handle(), o.read.measure_priority);
+    let (res, _) =
+        read_file_confirmed(q, data.handle(), data.size, &data.layout, true, false, &o.read, ctl)?;
     res.complete_read(m.size)?;
     Ok(res)
 }
@@ -818,6 +845,7 @@ fn recheck(
     row: &mut Row,
     first: &mut ReadResult,
     vol: &VolumeInfo,
+    volume: Option<&sys::ReadHandle>,
     o: &ScanOptions,
     q: &mut sys::IoQueue,
     ctl: &Control,
@@ -827,12 +855,22 @@ fn recheck(
         let mf = sys::open_meta(&path)?;
         let m = sys::meta(&mf)?;
         let l = sys::layout(&mf, &m, vol.block)?;
-        let data = sys::open_direct(&path)?;
-        sys::set_read_priority(q, &data, o.read.measure_priority);
-        let (res, _) = read_file_confirmed(q, &data, m.size, &l, true, false, &o.read, ctl)?;
+        let (extents, kind) = (l.on_disk().count(), Kind::classify(&m, &l));
+        let data = Data::of(&path, &m, l, volume)?;
+        sys::set_read_priority(q, data.handle(), o.read.measure_priority);
+        let (res, _) = read_file_confirmed(
+            q,
+            data.handle(),
+            data.size,
+            &data.layout,
+            true,
+            false,
+            &o.read,
+            ctl,
+        )?;
         row.size = m.size;
-        row.extents = l.on_disk().count();
-        row.kind = Kind::classify(&m, &l).name().into();
+        row.extents = extents;
+        row.kind = kind.name().into();
         Ok(res)
     })();
     finish_recheck(row, first, r, &o.read);
@@ -862,10 +900,51 @@ fn finish_recheck(
     }
 }
 
+/// Own Backup: where the data of one file is read from.
+struct Data<'a> {
+    /// The file itself; `None`: its data is read from `volume`.
+    file: Option<sys::ReadHandle>,
+    volume: Option<&'a sys::ReadHandle>,
+    layout: Layout,
+    /// Bytes to read: of the file, or of its data on the disk.
+    size: u64,
+}
+
+impl<'a> Data<'a> {
+    /// `volume`: compressed files are read from it. The file is then not opened for reading.
+    fn of(
+        path: &Path,
+        m: &Meta,
+        layout: Layout,
+        volume: Option<&'a sys::ReadHandle>,
+    ) -> io::Result<Self> {
+        let volume = volume.filter(|_| Kind::classify(m, &layout) == Kind::Compressed);
+        let (layout, size) = match volume {
+            Some(_) => layout.of_volume(),
+            None => (layout, m.size),
+        };
+        Ok(Data {
+            file: match volume {
+                Some(_) => None,
+                None => Some(sys::open_direct(path)?),
+            },
+            volume,
+            layout,
+            size,
+        })
+    }
+
+    fn handle(&self) -> &sys::ReadHandle {
+        self.file.as_ref().or(self.volume).expect("one of the two")
+    }
+}
+
 /// Step 2 for one file. If the file goes on the check list, it also gives the read result.
+#[allow(clippy::too_many_arguments)]
 fn scan_one(
     path: &Path,
     vol: &VolumeInfo,
+    volume: Option<&sys::ReadHandle>,
     o: &ScanOptions,
     opts: &ReadOptions,
     q: &mut sys::IoQueue,
@@ -890,14 +969,17 @@ fn scan_one(
         let kind = Kind::classify(&m, &l);
         row.kind = kind.name().into();
         row.extents = l.on_disk().count();
-        if !kind.measurable() {
+        let from_volume = kind == Kind::Compressed && volume.is_some() && row.extents > 0;
+        if !kind.measurable() && !from_volume {
             ctl.disk_event(&DiskEvent::Skipped { layout: &l });
             row.status = "SKIP".into();
             return Ok(());
         }
-        let data = sys::open_direct(path)?;
-        sys::set_read_priority(q, &data, o.read.io_priority);
-        let res = read_file(q, &data, m.size, &l, true, o.hash, opts, ctl)?;
+        let data = Data::of(path, &m, l, volume)?;
+        sys::set_read_priority(q, data.handle(), o.read.io_priority);
+        // A SHA-256 is of the file, not of its packed data.
+        let hash = o.hash && !from_volume;
+        let res = read_file(q, data.handle(), data.size, &data.layout, true, hash, opts, ctl)?;
         fill_result(&mut row, &res)?;
         if res.is_slow() {
             check = Some(res);

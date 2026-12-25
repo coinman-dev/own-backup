@@ -5,7 +5,7 @@
       "before": "1ef2e236b1823e547b4fdf9feeb7afeab62037ee624c021fab4f15fafc77af3b"
     },
     "src/common.rs": {
-      "after": "715063031a614823be7da72a176a3dd19d3997c2d88143dbaabe3d99e56cc63f",
+      "after": "655b06bea104b83dd15a84247368267a0dcd3b371bdc86d79b57859bb38d7286",
       "before": "b0361c39e20938f277395442ac9e1630dccefb230bf5e01148028c8276076f3e"
     },
     "src/control.rs": {
@@ -17,7 +17,7 @@
       "before": "fbbadca3b64d6ac6b9404a2e5e95508c72260027a6090e043c048883fd653c61"
     },
     "src/gui_messages_tests.rs": {
-      "after": "29cb16ccbbb2f57941b48d368a16889b203c0a917bd8e492aad5d9abdd07b94e",
+      "after": "0a23935b106a257588867fd620af4840edb434cdf1c30260715998c4cc2c9105",
       "before": "7e8552cb9b25d9422b6846ed6afe4e335716093414f12ade9e33ba49ec521f44"
     },
     "src/progress.rs": {
@@ -25,7 +25,7 @@
       "before": "68518b3d3278efe68c161ccc186772b7708ab562e81fcf4141ca0e27128b3f5b"
     },
     "src/reader.rs": {
-      "after": "de62144360609763e7c482b475207a6a02473bb0ddf0d23b25b98196a42309fa",
+      "after": "691bf81cd5488bc2ca1cb4d0b12e63f6c555ca37bb22132ef971e0ad68b6bea3",
       "before": "bec54ec4c5bfa3ea62a18e5e802e22ec2ed4651d27d36103ef693b92a225b043"
     },
     "src/refresh/file.rs": {
@@ -37,11 +37,11 @@
       "before": "632f8702b1e444da0fd2ab2ffb1f66fb018a69f8b044ab7cae8765f2616f67dd"
     },
     "src/scan.rs": {
-      "after": "1106ab5323a9b79478c46c9f397ca9069bb33a97b7720e48e79181eca2db8f93",
+      "after": "830d870f19c30ea8c990c9d63394aaca8f4db1508cecec623c01a512d1c52ec7",
       "before": "83b6ac04c1d59fbf6c665c51364afd876862711ae28a85d73a53e267ba227459"
     },
     "src/sys/unix.rs": {
-      "after": "9fe5aea0f1b8b431383a31ea31b54b48747d37d4de6fa0c8140d0e58181aa062",
+      "after": "f8376112e115c0e3020f5964ba4f95636d507967eea20dde2ddb9ce6f3a3fa62",
       "before": "d8d30e5c1456029d43949607ce99c60ac5acd12fb24352ac57a91403b81d09d6"
     },
     "src/sys/windows/access.rs": {
@@ -49,7 +49,7 @@
       "before": "0b054b010c9df9c3779f9e4b71ea6415ca69c1aadac21450880b0b4456252e93"
     },
     "src/sys/windows/relocation.rs": {
-      "after": "6968e69c9acdef7b0bdc0cf3083781a7634228f74459599f11fd37557362ffe7",
+      "after": "556889f4f9e5b45ff424be34ff1f139b31639e126e8796abcfb3b882e771645f",
       "before": "2d62289a499f9437adf8aa4c6903fd48f3e49bcbe8ee611b75238c988c439a75"
     },
     "src/sys/windows/smart.rs": {

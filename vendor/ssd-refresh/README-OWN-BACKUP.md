@@ -69,6 +69,16 @@ Changes (2026-12-25):
   gives the place on the disk that each piece stands for; `slow_bytes` of a
   sampled file counts all of that. A read with a hash, and every read without
   `sample`, is as upstream.
+- `src/scan.rs`, `src/reader.rs`, `src/common.rs`,
+  `src/sys/windows/relocation.rs`, `src/sys/unix.rs`: `ScanOptions::compressed`
+  — files compressed by NTFS are measured too. A read of such a file times the
+  unpacking, so its places on the disk are read from the volume instead
+  (`open_volume_direct`, read-only, administrator rights), the file itself is
+  not opened for reading. `Layout::of_volume` makes the row of places,
+  `Layout::runs` joins neighbouring 64-KiB units across the small gaps NTFS
+  leaves, so that each unit does not get its own extra time. Without access
+  to the volume they are skipped, as upstream. `refresh` still does not move
+  them.
 - `src/sys/windows/relocation.rs`: `volume_usage` and `VolumeBitmap` — the
   volume bitmap that `Relocator` already reads, made public for the disk map
   (which clusters are in use before the scan reads anything).

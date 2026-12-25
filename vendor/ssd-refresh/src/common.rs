@@ -19,9 +19,59 @@ pub struct Layout {
     pub compressed: bool,
     pub shared: bool,
     pub encrypted: bool,
+    /// Own Backup: `logical` counts only what lies on the disk, and the data is read from the
+    /// volume at `physical`, not from the file. See `of_volume`.
+    pub on_volume: bool,
 }
 
 impl Layout {
+    /// Own Backup: the same places, to be read from the volume, and the bytes of the row that
+    /// they make. NTFS packs a compressed file in units of 64 KiB: it gives each unit 64 KiB on
+    /// the disk and takes back what the packed data does not fill. So the units follow each other
+    /// with small gaps. The gaps count in `logical`, which lets `runs` read across them.
+    pub fn of_volume(&self) -> (Layout, u64) {
+        const GAP: u64 = 64 << 10;
+        let mut extents: Vec<Extent> = Vec::new();
+        // Where the row ends, and the place after the last extent.
+        let (mut size, mut after) = (0, None);
+        for x in self.on_disk() {
+            let Some(physical) = x.physical else { continue };
+            let gap = after.and_then(|a| physical.checked_sub(a));
+            let gap = gap.filter(|g| *g <= GAP).unwrap_or(0);
+            extents.push(Extent {
+                logical: size + gap,
+                ..*x
+            });
+            size += gap + x.len;
+            after = Some(physical + x.len);
+        }
+        let layout = Layout {
+            extents,
+            known: true,
+            on_volume: true,
+            ..Default::default()
+        };
+        (layout, size)
+    }
+
+    /// Own Backup: of a layout of `of_volume`, what is read as one piece: the extents and the
+    /// gaps between them. Timed one by one, each unit would get its own extra time, and a slow
+    /// file would pass.
+    pub fn runs(&self) -> Layout {
+        let mut extents: Vec<Extent> = Vec::new();
+        for x in self.on_disk() {
+            let base = |e: &Extent| e.physical.unwrap_or(0).wrapping_sub(e.logical);
+            match extents.last_mut() {
+                Some(last) if base(last) == base(x) => last.len = x.logical + x.len - last.logical,
+                _ => extents.push(*x),
+            }
+        }
+        Layout {
+            extents,
+            ..self.clone()
+        }
+    }
+
     pub fn on_disk(&self) -> impl Iterator<Item = &Extent> {
         self.extents.iter().filter(|e| e.physical.is_some())
     }

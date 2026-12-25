@@ -373,6 +373,21 @@ pub fn volume_usage(vol: &VolumeInfo) -> io::Result<VolumeBitmap> {
     })
 }
 
+/// Own Backup: the volume for reads at a place on the disk, past the OS cache. Administrator
+/// rights are needed. Read-only. The reads of several threads may go through it at once.
+pub fn open_volume_direct(vol: &VolumeInfo) -> io::Result<crate::sys::ReadHandle> {
+    let file = open_raw(
+        &wide(std::ffi::OsStr::new(&vol.device)),
+        GENERIC_READ,
+        SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+        FLAG_NO_BUFFERING | FLAG_OVERLAPPED,
+    )?;
+    Ok(crate::sys::ReadHandle {
+        file,
+        cached: false,
+    })
+}
+
 /// How refresh moves data on this platform (shown before a refresh starts).
 pub const MOVE_METHOD: &str = "FSCTL_MOVE_FILE, the NTFS defragmentation API";
 

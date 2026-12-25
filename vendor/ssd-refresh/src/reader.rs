@@ -197,6 +197,11 @@ impl ReadResult {
     }
 
     pub fn complete_read(&self, size: u64) -> io::Result<()> {
+        // Own Backup: data read from the volume has its own size, not that of the file.
+        let size = match &self.source {
+            Some(s) if s.layout.on_volume => s.size,
+            _ => size,
+        };
         if self.short_read || self.file_bytes != size {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -346,23 +351,34 @@ pub fn read_file(
 ) -> io::Result<ReadResult> {
     // Cached reads can check data, but cannot measure disk speed.
     let measure = measure && !f.cached;
-    let meta = crate::sys::meta(f)?;
+    // Own Backup: `f` is then the volume, which has no size and no ID of a file.
+    let (id, now) = if layout.on_volume {
+        if !measure || hash {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
+        ((0, 0), size)
+    } else {
+        let meta = crate::sys::meta(f)?;
+        (meta.id, meta.size)
+    };
     let mut res = ReadResult {
         cached: f.cached,
         source: Some(ReadSource {
-            id: meta.id,
-            size: meta.size,
+            id,
+            size: now,
             layout: layout.clone(),
         }),
-        short_read: meta.size != size,
+        short_read: now != size,
         ..Default::default()
     };
     let end = align_up(size);
     // Own Backup: a hash needs all of the file, and an unmeasured read is for its data.
     let sample = opt.sample.filter(|_| measure && !hash && layout.known);
+    let runs = layout.on_volume.then(|| layout.runs());
+    let parts = runs.as_ref().unwrap_or(layout);
     let segs = match sample {
-        Some(sample) => sample_segments(layout, end, sample, &mut res),
-        None => build_segments(layout, end, measure, &mut res),
+        Some(sample) => sample_segments(parts, end, sample, &mut res),
+        None => build_segments(parts, end, measure, &mut res),
     };
     if sample.is_some() {
         let inside = |s: &Seg| (s.offset + s.len).min(size) - s.offset.min(size);
@@ -434,7 +450,12 @@ pub fn read_file(
             if let Some(e) = c.extent {
                 first_issue[e].get_or_insert(now);
             }
-            match q.submit(f, slot, c.offset, align_up(c.len) as usize) {
+            // Own Backup: on the volume, the place of the data itself.
+            let from = match c.extent.map(|e| &res.extents[e]) {
+                Some(x) if layout.on_volume => x.physical.unwrap_or(0) + (c.offset - x.offset),
+                _ => c.offset,
+            };
+            match q.submit(f, slot, from, align_up(c.len) as usize) {
                 Ok(()) => {
                     inflight += 1;
                     next += 1;
@@ -807,6 +828,81 @@ mod tests {
             layout,
         });
         assert_eq!(res.slow_bytes(), 18 * MIB);
+    }
+
+    #[test]
+    fn a_compressed_file_is_read_at_its_places_on_the_volume() {
+        // Units of 64 KiB: the second right after the first, the third after a gap, the fourth
+        // elsewhere.
+        const KIB: u64 = 1024;
+        let unit = |i: u64, data: u64, physical: u64| {
+            [
+                crate::common::Extent {
+                    logical: i * 64 * KIB,
+                    len: data,
+                    physical: Some(physical),
+                },
+                crate::common::Extent {
+                    logical: i * 64 * KIB + data,
+                    len: 64 * KIB - data,
+                    physical: None,
+                },
+            ]
+        };
+        let file = Layout {
+            known: true,
+            compressed: true,
+            extents: [
+                unit(0, 32 * KIB, 100 * KIB),
+                unit(1, 12 * KIB, 132 * KIB),
+                unit(2, 4 * KIB, 160 * KIB),
+                unit(3, 8 * KIB, 40 * KIB),
+            ]
+            .concat(),
+            ..Default::default()
+        };
+        let (layout, size) = file.of_volume();
+        assert_eq!(size, 72 * KIB);
+        let row = |l: &Layout| -> Vec<(u64, u64, u64)> {
+            let kib = |x: &crate::common::Extent| {
+                (x.logical / KIB, x.len / KIB, x.physical.unwrap() / KIB)
+            };
+            l.extents.iter().map(kib).collect()
+        };
+        assert_eq!(
+            row(&layout),
+            [(0, 32, 100), (32, 12, 132), (60, 4, 160), (64, 8, 40)]
+        );
+        assert_eq!(row(&layout.runs()), [(0, 64, 100), (64, 8, 40)]);
+        assert_eq!(Layout::default().of_volume().1, 0);
+
+        // A file stands for the volume: shorter than the places, so a read elsewhere is seen.
+        let path = std::env::temp_dir().join(format!("ssd-reader-vol-{}.dat", std::process::id()));
+        std::fs::write(&path, vec![1u8; 164 * KIB as usize]).unwrap();
+        let mut volume = crate::sys::open_direct(&path).unwrap();
+        volume.cached = false;
+        let opt = ReadOptions {
+            chunk: 4096,
+            qd: 2,
+            ..Default::default()
+        };
+        let mut queue = IoQueue::new(opt.qd, opt.chunk);
+        let ctl = Control::new(None);
+        let mut read = |layout: &Layout, measure: bool, hash: bool| {
+            read_file(&mut queue, &volume, size, layout, measure, hash, &opt, &ctl)
+        };
+        let res = read(&layout, true, false).unwrap();
+        assert_eq!((res.disk_bytes, res.extents.len()), (size, 2));
+        // The caller knows the size of the file, not of its data.
+        res.complete_read(256 * KIB).unwrap();
+        // The gap is read, but it is no place of the file.
+        let on_map: u64 = places(&layout, &res.extents).iter().map(|p| p.bytes).sum();
+        assert_eq!(on_map, 56 * KIB);
+        let mut past = layout.clone();
+        past.extents[3].physical = Some(160 * KIB);
+        assert!(read(&past, true, false).unwrap().complete_read(256 * KIB).is_err());
+        assert!(read(&layout, true, true).is_err(), "no hash of packed data");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
