@@ -1572,19 +1572,28 @@ export interface SsdProgress {
   files_done: number;
   /** 0 while the files are still being found. */
   total_files: number;
+  /** Of the files whose speed can be measured: read so far, and in all. */
   bytes_done: number;
   total_bytes: number;
   mbps: number;
+  /** To the end of the whole check, not of this step; `null`: not known yet. */
   eta_secs: number | null;
+  /** Of the whole check. */
+  percent: number | null;
   /** Step 2: files on the check list so far. Step 3: slow so far. */
   check: number;
   slow: number;
   errors: number;
+  /** Compressed by NTFS: their speed cannot be measured. */
+  compressed_files: number;
+  compressed_bytes: number;
 }
 
 /** Bytes of the volume in each state of the map. */
 export interface SsdMapTotals {
   used: number;
+  /** Compressed by NTFS: reached, not measured. */
+  skipped: number;
   ok: number;
   check: number;
   slow: number;
@@ -1592,7 +1601,7 @@ export interface SsdMapTotals {
   still_slow: number;
 }
 
-/** The whole map: one digit per cell, 0 free … 6 still slow. */
+/** The whole map: one digit per cell, 0 free … 7 still slow. */
 export interface SsdMapSnapshot {
   cells: string;
   cell_bytes: number;
@@ -1645,6 +1654,9 @@ export interface SsdScanSummary {
   fast_after_wait: number;
   still_slow_after_wait: number;
   read_bytes: number;
+  /** Of the skipped files, those compressed by NTFS; 0 in records of the first test build. */
+  compressed_files: number;
+  compressed_bytes: number;
   slowest: SsdSlowFile[];
   threshold_mbps: number;
   health: SsdHealth;

@@ -55,6 +55,17 @@ export function formatDuration(seconds: number): string {
   return m.fmt_dur_h_min({ h: hrs, min: remainMins });
 }
 
+/** Time left, rounded: an estimate shown to the second looks exact and
+ *  flickers. */
+export function formatTimeLeft(seconds: number): string {
+  if (seconds < 57.5) return m.fmt_dur_s({ s: Math.max(5, Math.round(seconds / 5) * 5) });
+  if (seconds < 600) {
+    const s = Math.round(seconds / 10) * 10;
+    return s % 60 === 0 ? m.fmt_dur_min({ min: s / 60 }) : formatDuration(s);
+  }
+  const min = Math.round(seconds / 60);
+  return min < 60 ? m.fmt_dur_min({ min }) : formatDuration(min * 60);
+}
 
 /** Format a millisecond duration as H:MM:SS or M:SS. */
 export function formatClock(ms: number): string {

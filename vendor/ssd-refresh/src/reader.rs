@@ -311,7 +311,8 @@ pub fn read_file(
     let end = align_up(size);
     let segs = build_segments(layout, end, measure, &mut res);
     // Own Backup: the disk map shows where a measured read goes.
-    if measure && ctl.wants_disk_events() {
+    let observed = measure && ctl.wants_disk_events();
+    if observed {
         ctl.disk_event(&DiskEvent::ReadStarted {
             stage: ctl.stage(),
             layout,
@@ -409,6 +410,11 @@ pub fn read_file(
             if let Some(e) = c.extent {
                 last_done[e] = Some(last_done[e].map_or(ts, |t| t.max(ts)));
                 res.disk_bytes += (n as u64).min(c.len);
+                if observed {
+                    ctl.disk_event(&DiskEvent::Arrived {
+                        bytes: (n as u64).min(c.len),
+                    });
+                }
             }
             if c.offset < size {
                 let want = c.len.min(size - c.offset);
@@ -628,7 +634,8 @@ mod tests {
                         format!("read {}", stage.as_str()),
                         extents.iter().map(|x| (x.physical, x.bytes)).collect(),
                     ),
-                    DiskEvent::Moved { .. } => ("moved".into(), vec![]),
+                    DiskEvent::Arrived { bytes } => ("arrived".into(), vec![(None, *bytes)]),
+                    _ => ("other".into(), vec![]),
                 };
                 sink.lock().unwrap().push(entry);
             }));
@@ -654,6 +661,10 @@ mod tests {
                 continue;
             }
             let places = vec![(Some(1 << 20), 8192), (Some(5 << 20), 4096)];
+            // Every byte is reported once as it arrives, in pieces of any size.
+            let arrived = seen.iter().filter(|e| e.0 == "arrived");
+            assert_eq!(arrived.map(|e| e.1[0].1).sum::<u64>(), 12288);
+            let seen: Vec<_> = seen.into_iter().filter(|e| e.0 != "arrived").collect();
             assert_eq!(
                 seen,
                 vec![

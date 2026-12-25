@@ -45,6 +45,22 @@ Changes (2026-12-25):
   progress display records its stage and the round of step 3 in `Control`
   (`Control::stage`, `Control::round`). Without an observer nothing is made
   or sent.
+- `src/scan.rs`, `src/control.rs`, `src/reader.rs`, `src/common.rs`,
+  `src/sys/windows/access.rs`, `src/sys/unix.rs`: the same observer is told the
+  work of a scan, from which Own Backup estimates the time left: what a step
+  is going to read (`ReadPlan`: small and large files, and the files whose
+  attributes already tell that they are not measured — compressed, reparse
+  points), each file taken up and finished (and whether it was another name of a
+  file read already), each piece of data as it arrives,
+  and the places of a file that is skipped. Upstream counts the size of a
+  skipped file as read; with NTFS compression its speed and time left are far
+  off. `ScanOptions::large_lead` lets the large files of step 2 start before
+  the small ones, so that the speed of the disk without other reads is known.
+  `ScanOptions::mixed_order` reads the files of step 2 in a mixed order instead
+  of folder after folder: the time per file differs a hundred times between
+  folders (measured on a system volume: an antivirus program checks files when
+  they are opened), and only a fair sample tells the time left. Zero and false
+  are the upstream behaviour. What is read, and the verdicts, are not changed.
 - `src/sys/windows/relocation.rs`: `volume_usage` and `VolumeBitmap` — the
   volume bitmap that `Relocator` already reads, made public for the disk map
   (which clusters are in use before the scan reads anything).
@@ -54,7 +70,8 @@ Changes (2026-12-25):
   spawns a process (the child holds the open file description until exec),
   and the test failed at random.
 - Tests for the observer in `src/control.rs`, `src/progress.rs`,
-  `src/reader.rs` and `src/refresh/file_tests.rs`.
+  `src/reader.rs` and `src/refresh/file_tests.rs`; the new field in
+  `src/gui_messages_tests.rs`.
 
 Review notes (2026-12-25, `.ai/PLAN.md`, section 6в): the Windows code paths
 were read in full; the upstream VHDX safety test passed on the owner's

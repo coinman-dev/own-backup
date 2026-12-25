@@ -13,6 +13,20 @@ pub fn is_reparse_dir(m: &std::fs::Metadata) -> bool {
     m.file_attributes() & ATTR_REPARSE != 0
 }
 
+/// Own Backup: a file that the scan will not measure, known without opening it.
+pub fn unmeasured(m: &std::fs::Metadata) -> Option<crate::common::Unmeasured> {
+    use crate::common::Unmeasured;
+    use std::os::windows::fs::MetadataExt;
+    let attributes = m.file_attributes();
+    if attributes & ATTR_REPARSE != 0 {
+        Some(Unmeasured::Reparse)
+    } else if attributes & ATTR_COMPRESSED != 0 {
+        Some(Unmeasured::Compressed)
+    } else {
+        None
+    }
+}
+
 pub fn is_elevated() -> bool {
     let mut tok: HANDLE = 0;
     if unsafe { OpenProcessToken(GetCurrentProcess(), 0x8, &mut tok) } == 0 {

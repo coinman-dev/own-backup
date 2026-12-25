@@ -6,8 +6,10 @@
 //! files to new clusters. The work is done by the ssd-refresh library
 //! (`vendor/ssd-refresh`); this crate decides which volumes are offered
 //! ([`suitability`]), runs the check ([`scan`]) and draws where on the
-//! volume it is and what it found ([`map`]).
+//! volume it is and what it found ([`map`]), and how long it still takes
+//! ([`estimate`]).
 
+pub mod estimate;
 pub mod map;
 pub mod scan;
 pub mod suitability;

@@ -24,7 +24,8 @@ OWN = {"OWN-BACKUP-PATCH.json", "OWN-BACKUP.patch", "README-OWN-BACKUP.md"}
 REASON = ("The library of ssd-refresh for the SSD refresh part of Own Backup. Command line "
           "removed (with ctrlc); sha2 0.10; NVMe SMART query fixed (upstream got "
           "ERROR_INVALID_FUNCTION and read the answer 8 bytes early); no vssadmin output "
-          "parsing; an optional observer of places on the volume for the disk map; a flaky "
+          "parsing; an optional observer of places on the volume for the disk map and of the "
+          "work ahead for the time left; a flaky "
           "Linux test retries a busy lock. See README-OWN-BACKUP.md.")
 
 

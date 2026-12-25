@@ -121,6 +121,11 @@ pub fn is_reparse_dir(m: &std::fs::Metadata) -> bool {
     m.file_type().is_symlink()
 }
 
+/// Own Backup: a file that the scan will not measure, known without opening it.
+pub fn unmeasured(_m: &std::fs::Metadata) -> Option<crate::common::Unmeasured> {
+    None
+}
+
 pub fn volume_label(v: &VolumeInfo) -> String {
     v.root.to_string_lossy().into_owned()
 }

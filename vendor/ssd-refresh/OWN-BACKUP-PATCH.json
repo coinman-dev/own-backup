@@ -4,20 +4,28 @@
       "after": "a877857c59ae260efa99fff4dcd9ee6aebfd52721fbe0d0221512839fef48627",
       "before": "1ef2e236b1823e547b4fdf9feeb7afeab62037ee624c021fab4f15fafc77af3b"
     },
+    "src/common.rs": {
+      "after": "715063031a614823be7da72a176a3dd19d3997c2d88143dbaabe3d99e56cc63f",
+      "before": "b0361c39e20938f277395442ac9e1630dccefb230bf5e01148028c8276076f3e"
+    },
     "src/control.rs": {
-      "after": "47297a0c6ff3d1ab60cf267ab294e8f8e2aad203663fe087d20da08b42857ae9",
+      "after": "1324124659a128391a65ee9cbece72dc0c1aea49b4e6c5779587e41bb6b3207e",
       "before": "bb746979f7f4e155622983b01be3a50f90953e8ba26aabba08288041bea262ea"
     },
     "src/csv.rs": {
       "after": "7c1af9f324788a3a26f6e6adf1e45868afc7ad633bf1060ab3022e8465a29e6c",
       "before": "fbbadca3b64d6ac6b9404a2e5e95508c72260027a6090e043c048883fd653c61"
     },
+    "src/gui_messages_tests.rs": {
+      "after": "29cb16ccbbb2f57941b48d368a16889b203c0a917bd8e492aad5d9abdd07b94e",
+      "before": "7e8552cb9b25d9422b6846ed6afe4e335716093414f12ade9e33ba49ec521f44"
+    },
     "src/progress.rs": {
       "after": "8ba888053c3d42b0f9f2d84884795ef8f9b29f31db14c33e4502baa5e5e676d1",
       "before": "68518b3d3278efe68c161ccc186772b7708ab562e81fcf4141ca0e27128b3f5b"
     },
     "src/reader.rs": {
-      "after": "d3719f94a107a6d84603318616fd5c8a75f68cb7e1b858cb2c11d8a7438b77ff",
+      "after": "e538a9f5575aadb8716cb27ea9af95098fc671c32e1ea52c8dce7b2ee77edc7a",
       "before": "bec54ec4c5bfa3ea62a18e5e802e22ec2ed4651d27d36103ef693b92a225b043"
     },
     "src/refresh/file.rs": {
@@ -28,8 +36,16 @@
       "after": "6e27b72688cd6f523fe783bc0b4670125354db3172006f80f7ac92af76cd0652",
       "before": "632f8702b1e444da0fd2ab2ffb1f66fb018a69f8b044ab7cae8765f2616f67dd"
     },
+    "src/scan.rs": {
+      "after": "ce1efaf378d8138c71fd068da5c2fee871582da4b9417a49f9087938b8667999",
+      "before": "83b6ac04c1d59fbf6c665c51364afd876862711ae28a85d73a53e267ba227459"
+    },
+    "src/sys/unix.rs": {
+      "after": "9fe5aea0f1b8b431383a31ea31b54b48747d37d4de6fa0c8140d0e58181aa062",
+      "before": "d8d30e5c1456029d43949607ce99c60ac5acd12fb24352ac57a91403b81d09d6"
+    },
     "src/sys/windows/access.rs": {
-      "after": "6c74b37008d0586cb198e534ea3906dec52f11210ff56d2f14a0098930f90165",
+      "after": "5f050c9d72ac27a3637391a858305bba1173cf9af773069c353ff5362ba27eec",
       "before": "0b054b010c9df9c3779f9e4b71ea6415ca69c1aadac21450880b0b4456252e93"
     },
     "src/sys/windows/relocation.rs": {
@@ -49,7 +65,7 @@
     "src/main.rs"
   ],
   "patch": "OWN-BACKUP.patch",
-  "reason": "The library of ssd-refresh for the SSD refresh part of Own Backup. Command line removed (with ctrlc); sha2 0.10; NVMe SMART query fixed (upstream got ERROR_INVALID_FUNCTION and read the answer 8 bytes early); no vssadmin output parsing; an optional observer of places on the volume for the disk map; a flaky Linux test retries a busy lock. See README-OWN-BACKUP.md.",
+  "reason": "The library of ssd-refresh for the SSD refresh part of Own Backup. Command line removed (with ctrlc); sha2 0.10; NVMe SMART query fixed (upstream got ERROR_INVALID_FUNCTION and read the answer 8 bytes early); no vssadmin output parsing; an optional observer of places on the volume for the disk map and of the work ahead for the time left; a flaky Linux test retries a busy lock. See README-OWN-BACKUP.md.",
   "upstream_commit": "0a55cfa37aae5e123adb9b63a6eb509cb160ab14",
   "upstream_files": {
     "Cargo.toml": "1ef2e236b1823e547b4fdf9feeb7afeab62037ee624c021fab4f15fafc77af3b",

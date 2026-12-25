@@ -27,7 +27,7 @@ export const ssd = $state({
   mapTick: 0,
 });
 
-/** The map: up to 16384 cells, one state each (0 free … 6 still slow).
+/** The map: up to 16384 cells, one state each (0 free … 7 still slow).
  *  Kept after the check ends, until another starts. */
 export const ssdMap = {
   volume: '',

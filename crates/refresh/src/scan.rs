@@ -10,16 +10,22 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use ssd_refresh::control::{Control, ProgressUpdate, Stage};
+use ssd_refresh::control::{Control, DiskEvent, ProgressUpdate, Stage};
 use ssd_refresh::outcome::{RunStatus, ScanOutcome};
 use ssd_refresh::reader::ReadOptions;
 use ssd_refresh::scan::ScanOptions;
 use ssd_refresh::SmartStatus;
 
+use crate::estimate::{Estimator, Shown};
 use crate::map::DiskMap;
+
+/// The large files start this much before the small ones, so that the speed
+/// of the disk alone, at which most of them will be read, is known from the
+/// start ([`crate::estimate`]).
+const LARGE_LEAD: Duration = Duration::from_millis(1500);
 
 /// How the check reads.
 #[derive(Clone, Debug)]
@@ -52,30 +58,44 @@ pub struct Progress {
     pub files_done: u64,
     /// 0 while the files are still being found.
     pub total_files: u64,
+    /// Of the files whose speed can be measured: read so far, and in all.
     pub bytes_done: u64,
     pub total_bytes: u64,
+    /// What comes from the disk now.
     pub mbps: f64,
+    /// To the end of the whole check, not of this stage; `None`: not known
+    /// yet.
     pub eta_secs: Option<u64>,
+    /// Of the whole check, for the bar.
+    pub percent: Option<f64>,
     /// Step 2: files on the check list so far. Step 3: slow so far.
     pub check: u64,
     pub slow: u64,
     pub errors: u64,
+    /// Files compressed by NTFS: their speed is not measured.
+    pub compressed_files: u64,
+    pub compressed_bytes: u64,
 }
 
-impl From<&ProgressUpdate> for Progress {
-    fn from(u: &ProgressUpdate) -> Self {
+impl Progress {
+    /// The library's counts of files with our own counts of bytes and time.
+    fn new(u: &ProgressUpdate, shown: &Shown) -> Self {
         Progress {
             stage: u.stage.as_str().into(),
             round: u.round,
             files_done: u.files_done,
             total_files: u.total_files,
-            bytes_done: u.bytes_done,
-            total_bytes: u.total_bytes,
-            mbps: u.mbps,
-            eta_secs: u.eta_secs,
+            // While files are found, the bytes are those found so far.
+            bytes_done: if u.stage == Stage::Find { u.bytes_done } else { shown.bytes_done },
+            total_bytes: shown.total_bytes,
+            mbps: shown.mbps,
+            eta_secs: shown.eta_secs,
+            percent: shown.percent,
             check: u.check,
             slow: u.slow,
             errors: u.errors,
+            compressed_files: shown.compressed_files,
+            compressed_bytes: shown.compressed_bytes,
         }
     }
 }
@@ -141,8 +161,14 @@ pub struct ScanSummary {
     /// Of the slow files, read once more after the wait: fast again, slow.
     pub fast_after_wait: usize,
     pub still_slow_after_wait: usize,
-    /// Bytes read in step 2.
+    /// Bytes read from the disk in step 2.
     pub read_bytes: u64,
+    /// Of the skipped files, those compressed by NTFS, and their size. Not in
+    /// the records of the first test build.
+    #[serde(default)]
+    pub compressed_files: u64,
+    #[serde(default)]
+    pub compressed_bytes: u64,
     /// The slowest files (up to 500), slowest first.
     pub slowest: Vec<SlowFile>,
     pub threshold_mbps: f64,
@@ -150,7 +176,13 @@ pub struct ScanSummary {
 }
 
 impl ScanSummary {
-    fn from_outcome(o: &ScanOutcome, read_bytes: u64, threshold: f64, health: Health) -> Self {
+    fn from_outcome(
+        o: &ScanOutcome,
+        read_bytes: u64,
+        (compressed_files, compressed_bytes): (u64, u64),
+        threshold: f64,
+        health: Health,
+    ) -> Self {
         ScanSummary {
             status: match o.status {
                 RunStatus::Stopped => "stopped",
@@ -169,6 +201,8 @@ impl ScanSummary {
             fast_after_wait: o.fast_after_wait,
             still_slow_after_wait: o.still_slow_after_wait,
             read_bytes,
+            compressed_files,
+            compressed_bytes,
             slowest: o
                 .slow_files
                 .iter()
@@ -212,6 +246,23 @@ pub fn volume_map(root: &Path) -> io::Result<DiskMap> {
     Ok(DiskMap::new(vol.total_bytes))
 }
 
+fn options(root: &Path, report: &Path, settings: &Settings) -> ScanOptions {
+    ScanOptions {
+        root: PathBuf::from(root),
+        out: PathBuf::from(report),
+        hash: false,
+        resume: false,
+        parallel: settings.parallel.max(1),
+        read: ReadOptions {
+            threshold_mbps: settings.threshold_mbps,
+            ..ReadOptions::default()
+        },
+        after_wait: settings.after_wait,
+        large_lead: LARGE_LEAD,
+        mixed_order: true,
+    }
+}
+
 /// Check the read speed of every file on the volume at `root`, writing the
 /// library's report (one row per file, what a refresh starts from) to
 /// `report`, which must not exist. Stops when `stop` says so (asked ten
@@ -235,38 +286,37 @@ pub fn run(
             tracing::info!(target: "ssd_refresh", "{line}");
         }
     }));
-    let read_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let start = Instant::now();
+    let estimate = Arc::new(Mutex::new(Estimator::new(settings.after_wait)));
     {
-        let read_bytes = read_bytes.clone();
+        let estimate = estimate.clone();
         ctl.set_progress_reporter(Arc::new(move |u: ProgressUpdate| {
-            if u.stage == Stage::Read {
-                read_bytes.store(u.bytes_done, Ordering::Relaxed);
-            }
-            on_progress(Progress::from(&u));
+            let shown = estimate.lock().unwrap().shown(start.elapsed().as_secs_f64(), &u);
+            on_progress(Progress::new(&u, &shown));
         }));
     }
-    if let Some(map) = &map {
-        let map = map.clone();
+    {
+        let (map, estimate) = (map.clone(), estimate.clone());
         let weak = Arc::downgrade(&ctl);
-        ctl.set_disk_observer(Arc::new(move |event: &ssd_refresh::control::DiskEvent<'_>| {
-            let round = weak.upgrade().map_or(0, |c| c.round());
-            if let Ok(mut m) = map.lock() {
-                m.event(std::thread::current().id(), round, event);
+        ctl.set_disk_observer(Arc::new(move |event: &DiskEvent<'_>| {
+            let thread = std::thread::current().id();
+            match event {
+                DiskEvent::ReadStarted { .. }
+                | DiskEvent::Read { .. }
+                | DiskEvent::Skipped { .. }
+                | DiskEvent::Moved { .. } => {
+                    let Some(map) = &map else { return };
+                    let round = weak.upgrade().map_or(0, |c| c.round());
+                    map.lock().unwrap().event(thread, round, event);
+                }
+                _ => {
+                    let mut e = estimate.lock().unwrap();
+                    e.event(thread, start.elapsed().as_secs_f64(), event);
+                }
             }
         }));
     }
-    let options = ScanOptions {
-        root: PathBuf::from(root),
-        out: PathBuf::from(report),
-        hash: false,
-        resume: false,
-        parallel: settings.parallel.max(1),
-        read: ReadOptions {
-            threshold_mbps: settings.threshold_mbps,
-            ..ReadOptions::default()
-        },
-        after_wait: settings.after_wait,
-    };
+    let options = options(root, report, settings);
     if stop() {
         ctl.request_stop();
     }
@@ -291,10 +341,15 @@ pub fn run(
         }
     }
     let outcome = outcome?;
+    let (read_bytes, compressed) = {
+        let e = estimate.lock().unwrap();
+        (e.read_bytes(), e.compressed())
+    };
     match outcome.status {
         RunStatus::Completed | RunStatus::Stopped => Ok(ScanSummary::from_outcome(
             &outcome,
-            read_bytes.load(Ordering::Relaxed),
+            read_bytes,
+            compressed,
             settings.threshold_mbps,
             health,
         )),
@@ -322,14 +377,23 @@ mod tests {
     }
 
     #[test]
-    fn progress_carries_the_stage_as_a_word() {
-        let p = Progress::from(&ProgressUpdate {
+    fn progress_has_the_librarys_files_and_our_own_bytes_and_time() {
+        let u = ProgressUpdate {
             stage: Stage::Recheck,
             round: 2,
             files_done: 3,
+            bytes_done: 1000,
+            eta_secs: Some(1),
             ..Default::default()
-        });
+        };
+        let shown = Shown {
+            bytes_done: 10,
+            eta_secs: Some(40),
+            ..Default::default()
+        };
+        let p = Progress::new(&u, &shown);
         assert_eq!((p.stage.as_str(), p.round, p.files_done), ("recheck", 2, 3));
+        assert_eq!((p.bytes_done, p.eta_secs), (10, Some(40)));
     }
 
     /// A real check of a small folder on this machine's disk: files are found,
@@ -365,6 +429,11 @@ mod tests {
         assert_eq!(summary.status, "completed");
         assert_eq!(summary.total_files, 6);
         assert_eq!(summary.measured_files + summary.skipped_files + summary.error_files, 6);
+        if summary.measured_files == 6 {
+            // Every byte of the files came from the disk, in whole sectors.
+            let size: u64 = (0..6).map(|i| 300_000 + i * 4096).sum();
+            assert!((size..size + 6 * 4096).contains(&summary.read_bytes), "{}", summary.read_bytes);
+        }
         assert!(report.exists());
         assert!(calls.load(Ordering::Relaxed) > 0);
         assert!(map.lock().unwrap().snapshot().current.is_empty());
@@ -396,5 +465,58 @@ mod tests {
         )
         .unwrap();
         assert_eq!(summary.status, "stopped");
+    }
+
+    /// Records a real check of `OB_SSD_ETA_DIR` for `estimate::tests::replay`:
+    /// when each file was taken up, its data came and it was done, to
+    /// `OB_SSD_ETA_OUT` (sizes and times, no names). Tuning the estimate on
+    /// recordings spares the disk, and the same run can be compared.
+    #[test]
+    #[ignore = "native: reads a folder or a volume of this machine"]
+    fn record_for_replay() {
+        use std::collections::HashMap;
+        use std::fmt::Write;
+        let (Ok(dir), Ok(out)) = (std::env::var("OB_SSD_ETA_DIR"), std::env::var("OB_SSD_ETA_OUT"))
+        else {
+            return;
+        };
+        let report = PathBuf::from(format!("{out}.csv"));
+        let trace: Arc<Mutex<(String, HashMap<std::thread::ThreadId, usize>)>> = Arc::default();
+        let start = Instant::now();
+        let ctl = Control::new(None);
+        let sink = trace.clone();
+        ctl.set_progress_reporter(Arc::new(move |u: ProgressUpdate| {
+            let mut t = sink.lock().unwrap();
+            let (now, stage, eta) = (start.elapsed().as_secs_f64(), u.stage.as_str(), u.eta_secs.unwrap_or(0));
+            writeln!(t.0, "U {now:.6} {stage} {} {} {} {} {} {eta}", u.round, u.files_done, u.total_files, u.check, u.slow)
+                .unwrap();
+        }));
+        let sink = trace.clone();
+        ctl.set_disk_observer(Arc::new(move |event: &DiskEvent<'_>| {
+            let now = start.elapsed().as_secs_f64();
+            let mut t = sink.lock().unwrap();
+            let (text, lanes) = &mut *t;
+            let next = lanes.len();
+            let lane = *lanes.entry(std::thread::current().id()).or_insert(next);
+            match *event {
+                DiskEvent::Planned { stage, plan: p } => writeln!(
+                    text,
+                    "P {now:.6} {} {} {} {} {} {} {} {} {}",
+                    stage.as_str(), p.lanes, p.small_files, p.small_bytes, p.large_files, p.large_bytes,
+                    p.unmeasured_files, p.compressed_files, p.compressed_bytes
+                ),
+                DiskEvent::FileStarted { bytes, large } => {
+                    writeln!(text, "S {now:.6} {lane} {} {large}", bytes.map_or(-1, |b| b as i64))
+                }
+                DiskEvent::Arrived { bytes } => writeln!(text, "A {now:.6} {lane} {bytes}"),
+                DiskEvent::FileDone { again } => writeln!(text, "D {now:.6} {lane} {again}"),
+                _ => Ok(()),
+            }
+            .unwrap();
+        }));
+        ssd_refresh::scan::run(&options(Path::new(&dir), &report, &Settings::default()), ctl).unwrap();
+        println!("END {:.1} s", start.elapsed().as_secs_f64());
+        std::fs::write(&out, &trace.lock().unwrap().0).unwrap();
+        let _ = std::fs::remove_file(report);
     }
 }

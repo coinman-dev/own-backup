@@ -93,6 +93,48 @@ pub enum DiskEvent<'a> {
         before: &'a Layout,
         after: &'a Layout,
     },
+    /// What scan step 2, or one round of step 3, is going to do. Sent before its first file.
+    Planned { stage: Stage, plan: ReadPlan },
+    /// This thread takes up a file. `bytes` is what the plan counted for it; `None`: the plan
+    /// counted it as a file that is not measured.
+    FileStarted { bytes: Option<u64>, large: bool },
+    /// More data of the file of this thread arrived from the disk.
+    Arrived { bytes: u64 },
+    /// The file cannot be measured (compressed and so on): the places it takes.
+    Skipped { layout: &'a Layout },
+    /// This thread is done with its file, whether it was read or not. `again`: it is another
+    /// name (a hard link) of a file that was read already.
+    FileDone { again: bool },
+}
+
+/// Own Backup: the work of a stage that reads files, for an estimate of the time left. Large
+/// files are read one at a time, the others at the same time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadPlan {
+    /// The files that are read at the same time.
+    pub lanes: usize,
+    pub small_files: u64,
+    pub small_bytes: u64,
+    pub large_files: u64,
+    pub large_bytes: u64,
+    /// Files known not to be measured. They are only opened.
+    pub unmeasured_files: u64,
+    /// Of these, the compressed ones, and their size.
+    pub compressed_files: u64,
+    pub compressed_bytes: u64,
+}
+
+impl ReadPlan {
+    /// Counts one file of `bytes` that is going to be read.
+    pub fn read(&mut self, bytes: u64, large: bool) {
+        if large {
+            self.large_files += 1;
+            self.large_bytes += bytes;
+        } else {
+            self.small_files += 1;
+            self.small_bytes += bytes;
+        }
+    }
 }
 
 /// Own Backup: receives [`DiskEvent`]s. Called on the thread that reads or moves (scan reads
@@ -315,6 +357,7 @@ mod tests {
                     format!("read {} {}", stage.as_str(), extents.len())
                 }
                 DiskEvent::Moved { .. } => "moved".to_string(),
+                _ => "work".to_string(),
             };
             sink.lock().unwrap().push(what);
         }));

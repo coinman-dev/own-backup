@@ -10,8 +10,8 @@
 //!    `after_wait` and read the slow files one more time. Some SSDs make data fast again
 //!    soon after a slow read. Round 3 records this. It does not change `slow`.
 
-use crate::common::{agree, count_of, fmt_bytes, fmt_count, hex, Kind, VolumeInfo};
-use crate::control::{Control, ProgressUpdate, Stage};
+use crate::common::{agree, count_of, fmt_bytes, fmt_count, hex, Kind, Unmeasured, VolumeInfo};
+use crate::control::{Control, DiskEvent, ProgressUpdate, ReadPlan, Stage};
 use crate::csv::CsvWriter;
 use crate::outcome::{RunStatus, ScanOutcome};
 use crate::progress::{Phase, Progress};
@@ -34,7 +34,19 @@ pub struct ScanOptions {
     pub read: ReadOptions,
     /// Step 3, round 3: the wait before the last read of the slow files. Zero = no round 3.
     pub after_wait: Duration,
+    /// Own Backup: in step 2 the large files start this much earlier than the small ones. The
+    /// speed of the disk without other reads is then known from the start, which the estimate
+    /// of the time left needs. Zero = all start together, as upstream.
+    pub large_lead: Duration,
+    /// Own Backup: step 2 reads the files in a mixed order, not folder after folder. An SSD
+    /// does not mind, and the files read so far are then a fair sample of all of them: the time
+    /// per file can differ a hundred times between folders (an antivirus program checks some
+    /// files when they are opened). False = the order of step 1, as upstream.
+    pub mixed_order: bool,
 }
+
+/// Own Backup: a file that step 1 found, its size, and why it will not be measured.
+type Found = (PathBuf, u64, Option<Unmeasured>);
 
 /// The default wait before round 3 of step 3.
 pub const DEFAULT_AFTER_WAIT: Duration = Duration::from_secs(60);
@@ -54,21 +66,24 @@ pub fn enumerate(root: &Path) -> Vec<(PathBuf, u64)> {
         &AtomicU64::new(0),
         &Control::new(None),
     )
+    .into_iter()
+    .map(|(path, size, _)| (path, size))
+    .collect()
 }
 
 /// The same as `enumerate`. It also updates `count` and `bytes` for a progress line, and honors pause/stop.
-pub fn enumerate_counted(
+fn enumerate_counted(
     root: &Path,
     count: &AtomicU64,
     bytes: &AtomicU64,
     ctl: &Control,
-) -> Vec<(PathBuf, u64)> {
+) -> Vec<Found> {
     let mut out = Vec::new();
     let Ok(md) = std::fs::symlink_metadata(root) else {
         return out;
     };
     if md.is_file() {
-        out.push((root.to_path_buf(), md.len()));
+        out.push((root.to_path_buf(), md.len(), sys::unmeasured(&md)));
         return out;
     }
     let dev = sys::dev_of(&md);
@@ -98,7 +113,7 @@ pub fn enumerate_counted(
             } else if m.is_file() {
                 count.fetch_add(1, Ordering::Relaxed);
                 bytes.fetch_add(m.len(), Ordering::Relaxed);
-                out.push((p, m.len()));
+                out.push((p, m.len(), sys::unmeasured(&m)));
             }
         }
         subdirs.sort();
@@ -108,7 +123,7 @@ pub fn enumerate_counted(
 }
 
 /// Step 1, with a counter of the files that it found.
-fn enumerate_with_progress(root: &Path, ctl: &Arc<Control>) -> Vec<(PathBuf, u64)> {
+fn enumerate_with_progress(root: &Path, ctl: &Arc<Control>) -> Vec<Found> {
     let start = Instant::now();
     let progress = Progress::new(Phase::Find, 0, 0, ctl.clone());
     let files = enumerate_counted(root, progress.file_counter(), progress.byte_counter(), ctl);
@@ -215,7 +230,7 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
     }
     let files: Vec<_> = found
         .into_iter()
-        .filter(|(p, _)| !done.contains(&p.to_string_lossy().into_owned()))
+        .filter(|(p, _, _)| !done.contains(&p.to_string_lossy().into_owned()))
         .collect();
     let total: u64 = files.iter().map(|f| f.1).sum();
     ctl.message(&format!(
@@ -281,10 +296,40 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
     // Thus a large file gets the full bandwidth, and other large files do not change its time.
     // Small files need little bandwidth, so the other lanes read them at the same time. When
     // there are no more large files, the large-file lane also reads small files.
-    let (large, small): (Vec<usize>, Vec<usize>) =
+    let (mut large, mut small): (Vec<usize>, Vec<usize>) =
         (0..files.len()).partition(|&i| files[i].1 >= LARGE_FILE);
+    if o.mixed_order {
+        mix(&mut large);
+        mix(&mut small);
+    }
     let next_large = AtomicUsize::new(0);
     let next_small = AtomicUsize::new(0);
+    // Own Backup: the work ahead, for the estimate of the time left.
+    let mut plan = ReadPlan {
+        lanes: parallel,
+        ..Default::default()
+    };
+    for (_, size, unmeasured) in &files {
+        match unmeasured {
+            None => plan.read(*size, *size >= LARGE_FILE),
+            Some(why) => {
+                plan.unmeasured_files += 1;
+                if *why == Unmeasured::Compressed {
+                    plan.compressed_files += 1;
+                    plan.compressed_bytes += size;
+                }
+            }
+        }
+    }
+    ctl.disk_event(&DiskEvent::Planned {
+        stage: Stage::Read,
+        plan,
+    });
+    let lead = if plan.large_files > 0 && parallel > 1 {
+        o.large_lead
+    } else {
+        Duration::ZERO
+    };
     let (tx, rx) = mpsc::channel::<(Row, Option<ReadResult>)>();
     std::thread::scope(|s| {
         for lane in 0..parallel {
@@ -293,6 +338,14 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
             let (large, small, next_large, next_small) = (&large, &small, &next_large, &next_small);
             s.spawn(move || {
                 let mut q = sys::IoQueue::new(o.read.qd, o.read.chunk);
+                // Own Backup: see `ScanOptions::large_lead`. No large files left: no wait.
+                while lane != 0
+                    && step2.elapsed() < lead
+                    && next_large.load(Ordering::Relaxed) <= large.len()
+                    && !ctl.stopped()
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
                 loop {
                     if ctl.stopped() {
                         break;
@@ -306,7 +359,15 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                         small.get(next_small.fetch_add(1, Ordering::Relaxed))
                     };
                     let Some(&i) = pick else { break };
-                    let (row, first) = scan_one(&files[i].0, vol, o, first_pass, &mut q, seen, ctl);
+                    let (path, size, unmeasured) = &files[i];
+                    ctl.disk_event(&DiskEvent::FileStarted {
+                        bytes: unmeasured.is_none().then_some(*size),
+                        large: *size >= LARGE_FILE,
+                    });
+                    let (row, first) = scan_one(path, vol, o, first_pass, &mut q, seen, ctl);
+                    ctl.disk_event(&DiskEvent::FileDone {
+                        again: row.status == "DUP_LINK",
+                    });
                     if ctl.stopped() && row.status == "ERROR" {
                         break; // stopped during this file: no row, so --resume reads it again
                     }
@@ -411,6 +472,7 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                 fmt_bytes(bytes)
             ));
             round_start = Instant::now();
+            plan_recheck(todo.iter().map(|&i| to_check[i].0.size), &ctl);
             let prog = Progress::new(Phase::Recheck(round), todo.len() as u64, bytes, ctl.clone());
             let mut q = sys::IoQueue::new(o.read.qd, o.read.chunk);
             for &i in &todo {
@@ -420,7 +482,9 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                 }
                 ctl.wait_while_paused();
                 let (row, res) = &mut to_check[i];
+                file_started(row.size, &ctl);
                 recheck(row, res, &vol, o, &mut q, &ctl);
+                ctl.disk_event(&DiskEvent::FileDone { again: false });
                 prog.add_file(row.size);
                 if row.slow {
                     prog.add_slow();
@@ -479,6 +543,38 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
     };
     report_summary(&outcome, &o.out, o.read.threshold_mbps, &ctl);
     Ok(outcome)
+}
+
+/// Own Backup: see `ScanOptions::mixed_order`. The same list always gives the same order.
+fn mix(list: &mut [usize]) {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    for i in (1..list.len()).rev() {
+        // xorshift64
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        list.swap(i, (state % (i as u64 + 1)) as usize);
+    }
+}
+
+/// Own Backup: tells the observer the work of one round of step 3: one file at a time.
+fn plan_recheck(sizes: impl Iterator<Item = u64>, ctl: &Control) {
+    let mut plan = ReadPlan {
+        lanes: 1,
+        ..Default::default()
+    };
+    sizes.for_each(|size| plan.read(size, size >= LARGE_FILE));
+    ctl.disk_event(&DiskEvent::Planned {
+        stage: Stage::Recheck,
+        plan,
+    });
+}
+
+fn file_started(size: u64, ctl: &Control) {
+    ctl.disk_event(&DiskEvent::FileStarted {
+        bytes: Some(size),
+        large: size >= LARGE_FILE,
+    });
 }
 
 fn fmt_duration(d: Duration) -> String {
@@ -613,6 +709,7 @@ fn after_wait_round(
         fmt_bytes(bytes)
     ));
     let start = Instant::now();
+    plan_recheck(todo.iter().map(|&i| to_check[i].0.size), ctl);
     let prog = Progress::new(Phase::Recheck(3), todo.len() as u64, bytes, ctl.clone());
     let mut q = sys::IoQueue::new(o.read.qd, o.read.chunk);
     let (mut fast, mut still) = (0u64, 0u64);
@@ -624,7 +721,10 @@ fn after_wait_round(
         }
         ctl.wait_while_paused();
         let row = &mut to_check[i].0;
-        match read_after_wait(row, vol, o, &mut q, ctl) {
+        file_started(row.size, ctl);
+        let read = read_after_wait(row, vol, o, &mut q, ctl);
+        ctl.disk_event(&DiskEvent::FileDone { again: false });
+        match read {
             Ok(res) => {
                 if res.cached {
                     let _ = fill_result(row, &res);
@@ -786,6 +886,7 @@ fn scan_one(
         row.kind = kind.name().into();
         row.extents = l.on_disk().count();
         if !kind.measurable() {
+            ctl.disk_event(&DiskEvent::Skipped { layout: &l });
             row.status = "SKIP".into();
             return Ok(());
         }
@@ -1071,5 +1172,17 @@ mod tests {
         let none = Row::default().values(HEADER.len());
         assert_eq!(none[14], "");
         assert_eq!(none[15], "");
+    }
+
+    #[test]
+    fn a_mixed_order_has_every_file_once_and_is_not_the_old_order() {
+        let mut list: Vec<usize> = (0..1000).collect();
+        mix(&mut list);
+        // The first hundred come from all parts of the list.
+        let parts: HashSet<usize> = list[..100].iter().map(|i| i / 100).collect();
+        assert_eq!(parts.len(), 10);
+        list.sort_unstable();
+        assert_eq!(list, (0..1000).collect::<Vec<_>>());
+        mix(&mut []);
     }
 }

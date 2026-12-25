@@ -6,7 +6,7 @@
   import { onMount } from 'svelte';
   import { api } from '../lib/api';
   import { m } from '../lib/paraglide/messages';
-  import { formatBytes, formatDate, formatDuration } from '../lib/format';
+  import { formatBytes, formatDate, formatDuration, formatTimeLeft } from '../lib/format';
   import { ssd, ssdMap, listenSsd, loadLast, loadState, loadVolumes, startScan, stopScan } from '../lib/ssdStore.svelte';
   import type { SsdLastBrief, SsdProgress, SsdVolumeRow } from '../lib/types';
   import SsdVolumeMap from '../components/SsdVolumeMap.svelte';
@@ -75,7 +75,8 @@
     else parts.push(m.ssd_files_done({ done: p.files_done, total: p.total_files }));
     if (p.total_bytes > 0) parts.push(m.ssd_bytes_done({ done: formatBytes(p.bytes_done), total: formatBytes(p.total_bytes) }));
     if (p.mbps > 0) parts.push(m.ssd_speed({ speed: Math.round(p.mbps) }));
-    if (p.eta_secs != null && p.eta_secs > 0) parts.push(m.ssd_eta({ time: formatDuration(p.eta_secs) }));
+    if (p.eta_secs != null) parts.push(m.ssd_eta({ time: formatTimeLeft(p.eta_secs) }));
+    else if (p.stage !== 'find') parts.push(m.ssd_eta_wait());
     return parts.join(' · ');
   }
 
@@ -88,13 +89,9 @@
     return parts.join(' · ');
   }
 
-  const percent = $derived.by(() => {
-    const p = ssd.running?.progress;
-    if (!p) return null;
-    if (p.total_bytes > 0) return Math.min(100, (p.bytes_done / p.total_bytes) * 100);
-    if (p.total_files > 0) return Math.min(100, (p.files_done / p.total_files) * 100);
-    return null;
-  });
+  /** Of the whole check by time, as the service reckons it: neither the
+   *  files nor the bytes pass evenly. */
+  const percent = $derived(ssd.running?.progress?.percent ?? null);
 
   function healthText(status: string): string {
     if (status === 'healthy') return m.ssd_health_healthy();
@@ -121,10 +118,11 @@
 
   const LEGEND = [
     { state: 0, token: '--map-free', label: m.ssd_legend_free, key: null },
-    { state: 1, token: '--map-used', label: m.ssd_legend_used, key: 'used' },
-    { state: 2, token: '--map-ok', label: m.ssd_legend_ok, key: 'ok' },
-    { state: 3, token: '--map-check', label: m.ssd_legend_check, key: 'check' },
-    { state: 4, token: '--map-slow', label: m.ssd_legend_slow, key: 'slow' },
+    { state: 1, token: '--map-used', label: () => (ssd.running ? m.ssd_legend_used() : m.ssd_legend_unread()), key: 'used' },
+    { state: 2, token: '--map-skipped', label: m.ssd_legend_skipped, key: 'skipped' },
+    { state: 3, token: '--map-ok', label: m.ssd_legend_ok, key: 'ok' },
+    { state: 4, token: '--map-check', label: m.ssd_legend_check, key: 'check' },
+    { state: 5, token: '--map-slow', label: m.ssd_legend_slow, key: 'slow' },
   ] as const;
 
   // `ssdMap` is not reactive: `ssd.mapTick` says it changed.
@@ -239,6 +237,9 @@
           <div class="bar"><div style:width={percent == null ? '0%' : `${percent}%`}></div></div>
           {#if countsText(p)}<div class="counts">{countsText(p)}</div>{/if}
           {#if findingsText(p)}<div class="counts">{findingsText(p)}</div>{/if}
+          {#if p && p.compressed_files > 0}
+            <p class="muted small note">{m.ssd_compressed_skip({ count: p.compressed_files, size: formatBytes(p.compressed_bytes) })}</p>
+          {/if}
         </div>
       {/if}
 
@@ -251,7 +252,7 @@
           </div>
           <SsdVolumeMap bind:squareBytes tick={ssd.mapTick} live={!!ssd.running && ssd.running.volume === mapVolume} />
           <div class="legend">
-            {#each LEGEND as l (l.state)}
+            {#each LEGEND.filter((l) => l.key !== 'skipped' || totals?.skipped) as l (l.state)}
               <span class="item">
                 <i style:background={`var(${l.token})`}></i>
                 {l.label()}
@@ -293,7 +294,10 @@
           </div>
           {#if s.fast_after_wait > 0}<p class="muted small">{m.ssd_fast_after_wait({ count: s.fast_after_wait })}</p>{/if}
           {#if s.slow_files === 0 && s.status !== 'stopped'}
-            <p class="good">{m.ssd_none_slow()}</p>
+            <p class="good">{s.compressed_files > 0 ? m.ssd_none_slow_read() : m.ssd_none_slow()}</p>
+          {/if}
+          {#if s.compressed_files > 0}
+            <p class="muted small note">{m.ssd_compressed_skip({ count: s.compressed_files, size: formatBytes(s.compressed_bytes) })}</p>
           {/if}
           {#if s.slowest.length > 0}
             <div class="cap top">{m.ssd_slowest()}</div>

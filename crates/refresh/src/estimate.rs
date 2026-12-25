@@ -1,0 +1,823 @@
+//! How long a speed check still takes, and how fast the disk is read.
+//!
+//! The library's own estimate is one average over the bytes it has gone
+//! through, and it was wrong both ways on the owner's disks (2026-12-25).
+//! On C: most files are NTFS-compressed; the library cannot measure those and
+//! passes them in no time, yet counted their size as read: «7–10 seconds» for
+//! three minutes. On E: thousands of small files came first, at a tenth of
+//! the speed of the large ones behind them: «17 minutes» with four to go.
+//!
+//! So the kinds of work are timed apart, each by what it really costs:
+//! files only opened (compressed), small files (a price per file and one per
+//! byte), large files (per byte, and separately while nothing else is read —
+//! the pace they go at once the small ones are done). What is left of each is
+//! multiplied by its price, with the lanes working side by side as in the
+//! library. A price holds for the files ahead only because the library reads
+//! them in a mixed order: folder after folder, files an antivirus program
+//! checks when they are opened (60 ms each in System32) came in one row, and
+//! foretold ten minutes for the one that was left.
+//!
+//! Step 3 is counted in before it starts, from the files already on
+//! its list. The number shown then follows the estimate smoothly.
+
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::time::Duration;
+
+use ssd_refresh::control::{DiskEvent, ProgressUpdate, ReadPlan, Stage};
+
+/// How far back measured prices reach, in seconds; in a long check, half of
+/// it. The pace comes in waves (on C: 1500 files a second for ten seconds,
+/// then 400 for thirty, whatever the files), and a short memory took each
+/// wave for the rest of the check.
+const MEMORY: f64 = 120.0;
+/// Until step 2 has run this long, nothing is said.
+const WARM_UP: f64 = 8.0;
+/// Step 3 reads its list one file at a time: a millisecond a file and 1 GB/s
+/// (measured: 0.45 ms a file on E:, 0.7 to 2.6 ms on C:, all included).
+const RECHECK_FILE: f64 = 0.001;
+const RECHECK_BYTE: f64 = 1e-9;
+/// After this many seconds of a round its own pace counts as much as that.
+const RECHECK_TRUST: f64 = 10.0;
+/// The library starts round 2 this long after round 1 at the earliest.
+const RECHECK_GAP: f64 = 30.0;
+/// The shown number closes most of a difference in this many seconds; sooner
+/// at the start, where the estimate itself is still finding its place.
+const SMOOTH: f64 = 10.0;
+
+/// Price per unit from recent samples.
+#[derive(Clone, Copy, Debug, Default)]
+struct Rate {
+    secs: f64,
+    units: f64,
+    at: f64,
+}
+
+impl Rate {
+    fn add(&mut self, now: f64, memory: f64, secs: f64, units: f64) {
+        let keep = (-(now - self.at).max(0.0) / memory).exp();
+        self.secs = self.secs * keep + secs;
+        self.units = self.units * keep + units;
+        self.at = now;
+    }
+
+    fn price(&self) -> Option<f64> {
+        (self.units > 0.0).then(|| self.secs / self.units)
+    }
+}
+
+/// Price per file and per byte from recent files: a least-squares line.
+#[derive(Clone, Copy, Debug, Default)]
+struct Line {
+    n: f64,
+    x: f64,
+    y: f64,
+    xx: f64,
+    xy: f64,
+    at: f64,
+}
+
+impl Line {
+    fn add(&mut self, now: f64, memory: f64, bytes: f64, secs: f64) {
+        let keep = (-(now - self.at).max(0.0) / memory).exp();
+        for v in [&mut self.n, &mut self.x, &mut self.y, &mut self.xx, &mut self.xy] {
+            *v *= keep;
+        }
+        // Megabytes: squares of byte counts lose the small terms.
+        let x = bytes / 1e6;
+        self.n += 1.0;
+        self.x += x;
+        self.y += secs;
+        self.xx += x * x;
+        self.xy += x * secs;
+        self.at = now;
+    }
+
+    /// Seconds for `files` more files of `bytes` in all.
+    fn cost(&self, files: f64, bytes: f64) -> Option<f64> {
+        if self.n <= 0.0 {
+            return None;
+        }
+        let spread = self.xx - self.x * self.x / self.n;
+        let mut per_mb = if spread > 1e-9 {
+            ((self.xy - self.x * self.y / self.n) / spread).max(0.0)
+        } else {
+            0.0
+        };
+        let mut per_file = (self.y - per_mb * self.x) / self.n;
+        if per_file < 0.0 {
+            per_file = 0.0;
+            per_mb = self.y / self.x;
+        }
+        Some(files * per_file + bytes / 1e6 * per_mb)
+    }
+}
+
+/// A file a thread is busy with.
+#[derive(Clone, Copy, Debug)]
+struct Busy {
+    bytes: Option<u64>,
+    large: bool,
+    arrived: u64,
+    since: f64,
+    /// Large files: when their last piece arrived.
+    mark: f64,
+}
+
+/// What the window shows, beside the library's counts of files.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Shown {
+    /// Of the files that are read: bytes behind and in all, in this stage.
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+    pub mbps: f64,
+    /// To the end of the whole check, all steps.
+    pub eta_secs: Option<u64>,
+    /// Of the whole check; never goes back.
+    pub percent: Option<f64>,
+    /// Files NTFS compresses, which are not measured, and their size.
+    pub compressed_files: u64,
+    pub compressed_bytes: u64,
+}
+
+/// Fed with the library's events (`now` is seconds on any steady clock; `T`
+/// tells its threads apart).
+pub struct Estimator<T> {
+    after_wait: f64,
+    stage: Stage,
+    plan: ReadPlan,
+    /// Files and bytes of `plan` not done yet.
+    left: ReadPlan,
+    busy: HashMap<T, Busy>,
+    /// Files only opened: compressed ones, and small ones that turned out to
+    /// need no read (another name of a file read already, a file in use).
+    opened: Rate,
+    small: Line,
+    /// Large files, per byte: beside other reads, and alone on the disk.
+    shared: Rate,
+    alone: Rate,
+    /// Small files of this stage read so far, and passed without a read.
+    read_files: u64,
+    unread_files: u64,
+    /// Of the unread, other names of files read already (hard links).
+    other_names: u64,
+    /// Bytes of the files of this stage that are done and were read.
+    done_bytes: u64,
+    /// Everything that came from the disk; of it in step 2.
+    arrived: u64,
+    arrived_step2: u64,
+    /// Of step 2, for the result.
+    compressed: (u64, u64),
+    check_started: Option<f64>,
+    stage_started: f64,
+    /// What reading the slow files of this round of step 3 once more takes.
+    again: f64,
+    speed: f64,
+    speed_at: (f64, u64),
+    shown: Option<(f64, f64)>,
+    percent: f64,
+}
+
+impl<T: Eq + Hash> Estimator<T> {
+    pub fn new(after_wait: Duration) -> Self {
+        Estimator {
+            after_wait: after_wait.as_secs_f64(),
+            stage: Stage::Find,
+            plan: ReadPlan::default(),
+            left: ReadPlan::default(),
+            busy: HashMap::new(),
+            opened: Rate::default(),
+            small: Line::default(),
+            shared: Rate::default(),
+            alone: Rate::default(),
+            read_files: 0,
+            unread_files: 0,
+            other_names: 0,
+            done_bytes: 0,
+            arrived: 0,
+            arrived_step2: 0,
+            compressed: (0, 0),
+            check_started: None,
+            stage_started: 0.0,
+            again: 0.0,
+            speed: 0.0,
+            speed_at: (0.0, 0),
+            shown: None,
+            percent: 0.0,
+        }
+    }
+
+    /// Bytes read from the disk in step 2: every measured file once.
+    pub fn read_bytes(&self) -> u64 {
+        self.arrived_step2
+    }
+
+    /// Files that are not measured because NTFS compresses them, their size.
+    pub fn compressed(&self) -> (u64, u64) {
+        self.compressed
+    }
+
+    pub fn event(&mut self, thread: T, now: f64, event: &DiskEvent<'_>) {
+        let memory = ((now - self.stage_started) / 2.0).max(MEMORY);
+        match *event {
+            DiskEvent::Planned { stage, plan } => {
+                self.stage = stage;
+                self.plan = plan;
+                self.left = plan;
+                if stage == Stage::Read {
+                    self.compressed = (plan.compressed_files, plan.compressed_bytes);
+                }
+                self.busy.clear();
+                // Another way of reading: one at a time, a higher priority.
+                self.opened = Rate::default();
+                self.small = Line::default();
+                self.shared = Rate::default();
+                self.alone = Rate::default();
+                self.read_files = 0;
+                self.unread_files = 0;
+                self.other_names = 0;
+                self.done_bytes = 0;
+                self.stage_started = now;
+                self.check_started.get_or_insert(now);
+            }
+            DiskEvent::FileStarted { bytes, large } => {
+                self.busy.insert(
+                    thread,
+                    Busy {
+                        bytes,
+                        large,
+                        arrived: 0,
+                        since: now,
+                        mark: now,
+                    },
+                );
+            }
+            DiskEvent::Arrived { bytes } => {
+                self.arrived += bytes;
+                if self.stage == Stage::Read {
+                    self.arrived_step2 += bytes;
+                }
+                let alone = self.busy.len() == 1;
+                let Some(b) = self.busy.get_mut(&thread) else { return };
+                b.arrived += bytes;
+                if b.large {
+                    let secs = now - b.mark;
+                    b.mark = now;
+                    let rate = if alone { &mut self.alone } else { &mut self.shared };
+                    rate.add(now, memory, secs, bytes as f64);
+                }
+            }
+            DiskEvent::FileDone { again } => {
+                let Some(b) = self.busy.remove(&thread) else { return };
+                let secs = now - b.since;
+                let Some(bytes) = b.bytes else {
+                    self.left.unmeasured_files = self.left.unmeasured_files.saturating_sub(1);
+                    self.opened.add(now, memory, secs, 1.0);
+                    return;
+                };
+                if b.arrived > 0 {
+                    self.done_bytes += bytes;
+                }
+                if b.large {
+                    self.left.large_files = self.left.large_files.saturating_sub(1);
+                    self.left.large_bytes = self.left.large_bytes.saturating_sub(bytes);
+                } else {
+                    self.left.small_files = self.left.small_files.saturating_sub(1);
+                    self.left.small_bytes = self.left.small_bytes.saturating_sub(bytes);
+                    if b.arrived > 0 {
+                        self.read_files += 1;
+                        self.small.add(now, memory, bytes as f64, secs);
+                    } else {
+                        self.unread_files += 1;
+                        self.other_names += u64::from(again);
+                        self.opened.add(now, memory, secs, 1.0);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Bytes of the files being read now that are behind.
+    fn in_flight(&self, large_only: bool) -> u64 {
+        self.busy
+            .values()
+            .filter(|b| b.large || !large_only)
+            .map(|b| b.arrived.min(b.bytes.unwrap_or(0)))
+            .sum()
+    }
+
+    /// Seconds one lane needs for the small files left.
+    fn small_left(&self) -> Option<f64> {
+        let files = self.left.small_files as f64;
+        let bytes = self.left.small_bytes as f64;
+        if files == 0.0 {
+            return Some(0.0);
+        }
+        // Which of them need no read is not known ahead, only their share so
+        // far. A second name counts as one once the first was read: in a
+        // mixed order that is rare at the start and usual at the end, so
+        // their number grows as the square of the way.
+        let seen = (self.read_files + self.unread_files) as f64;
+        let way = seen / (seen + files);
+        let share = if seen > 0.0 {
+            let names = self.other_names as f64;
+            let unread = (self.unread_files as f64 - names) / way + names / (way * way);
+            (1.0 - (unread - self.unread_files as f64) / files).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let opening = self.opened.price().unwrap_or(0.0) * files;
+        let reading = self.small.cost(files, bytes);
+        match reading {
+            Some(reading) => Some(reading * share + opening * (1.0 - share)),
+            None => (opening > 0.0).then_some(opening),
+        }
+    }
+
+    /// Seconds left of a round of step 3 that runs `running` seconds. The
+    /// pace comes in waves and a round is short, so what is usual counts
+    /// first; a disk that is slow indeed shows it soon enough.
+    fn round_left(&self, running: f64) -> f64 {
+        let usual = |p: &ReadPlan| {
+            let bytes = (p.small_bytes + p.large_bytes) as f64;
+            (p.small_files + p.large_files) as f64 * RECHECK_FILE + bytes * RECHECK_BYTE
+        };
+        let behind = self.in_flight(false) as f64 * RECHECK_BYTE;
+        let left = (usual(&self.left) - behind).max(0.0);
+        let done = usual(&self.plan) - left;
+        if running <= 0.0 || done <= 0.0 {
+            return left;
+        }
+        left * (running / done).powf(running / (running + RECHECK_TRUST))
+    }
+
+    /// Seconds left of step 2, from its measured prices.
+    fn stage_left(&self) -> Option<f64> {
+        let large_bytes = self.left.large_bytes.saturating_sub(self.in_flight(true)) as f64;
+        let mut small = self.small_left()?;
+        if self.left.unmeasured_files > 0 {
+            let price = self.opened.price().or_else(|| self.small.cost(1.0, 0.0))?;
+            small += self.left.unmeasured_files as f64 * price;
+        }
+        if large_bytes == 0.0 {
+            return Some(small / self.plan.lanes.max(1) as f64);
+        }
+        let alone = self
+            .alone
+            .price()
+            .or(self.shared.price())
+            .or_else(|| self.small.cost(0.0, 1.0))?;
+        if self.plan.lanes <= 1 {
+            return Some(small + large_bytes * alone);
+        }
+        // One lane reads the large files, the rest the small ones. Whichever
+        // ends first, what remains goes on at its own pace.
+        let shared = self.shared.price().unwrap_or(alone).max(alone);
+        let small_lanes = (self.plan.lanes - 1) as f64;
+        let small_ends = small / small_lanes;
+        let large_ends = large_bytes * shared;
+        Some(if large_ends <= small_ends {
+            large_ends + (small - large_ends * small_lanes) / self.plan.lanes as f64
+        } else {
+            small_ends + (large_bytes - small_ends / shared) * alone
+        })
+    }
+
+    /// Step 3 seen from step 2: the files on its list so far, as many again
+    /// for each part of the files still to be read.
+    fn recheck_ahead(&self, listed: u64) -> f64 {
+        let planned = (self.plan.small_files + self.plan.large_files) as f64;
+        let left = (self.left.small_files + self.left.large_files) as f64;
+        let done = planned - left;
+        if listed == 0 || done <= 0.0 {
+            return 0.0;
+        }
+        let files = listed as f64 * planned / done;
+        let size = self.plan.small_bytes as f64 / self.plan.small_files.max(1) as f64;
+        files * (RECHECK_FILE + size * RECHECK_BYTE)
+    }
+
+    /// The numbers for one of the library's reports.
+    pub fn shown(&mut self, now: f64, u: &ProgressUpdate) -> Shown {
+        let dt = now - self.speed_at.0;
+        if dt >= 0.2 {
+            let current = (self.arrived - self.speed_at.1) as f64 / 1e6 / dt;
+            self.speed += (current - self.speed) * (1.0 - (-dt / 3.0).exp());
+            self.speed_at = (now, self.arrived);
+        }
+        let running = now - self.stage_started;
+        let raw = match u.stage {
+            Stage::Read if self.stage == Stage::Read && running >= WARM_UP => {
+                let ahead = self.recheck_ahead(u.check);
+                self.stage_left().map(|s| s + ahead)
+            }
+            Stage::Recheck if self.stage == Stage::Recheck => {
+                let s = self.round_left(running);
+                // Files still slow are read in one more round, after a wait.
+                let planned = self.plan.small_files + self.plan.large_files;
+                self.again = u.slow as f64 / u.files_done.max(1) as f64 * planned as f64 * RECHECK_FILE;
+                let wait = match (u.round, u.slow) {
+                    (1, 1..) => (RECHECK_GAP - running - s).max(0.0),
+                    (2, 1..) => self.after_wait,
+                    _ => 0.0,
+                };
+                // Round 3 is the last; without a wait there is none.
+                if u.slow == 0 || u.round >= 3 || u.round == 2 && self.after_wait == 0.0 {
+                    self.again = 0.0;
+                }
+                Some(s + wait + self.again)
+            }
+            Stage::Settle => Some(u.eta_secs.unwrap_or(0) as f64 + self.again),
+            _ => None,
+        };
+        let shown = raw.map(|raw| {
+            let value = match self.shown {
+                Some((value, at)) => {
+                    let dt = (now - at).max(0.0);
+                    let expected = (value - dt).max(0.0);
+                    expected + (raw - expected) * (1.0 - (-dt / SMOOTH.min(running / 4.0).max(0.5)).exp())
+                }
+                None => raw,
+            };
+            self.shown = Some((value, now));
+            value
+        });
+        if let (Some(value), Some(start)) = (shown, self.check_started) {
+            let spent = now - start;
+            self.percent = self.percent.max(100.0 * spent / (spent + value).max(0.001)).min(99.9);
+        }
+        let done = self.done_bytes + self.in_flight(false);
+        let reading = self.check_started.is_some() && matches!(u.stage, Stage::Read | Stage::Recheck);
+        let left = (self.left.small_bytes + self.left.large_bytes).saturating_sub(self.in_flight(false));
+        Shown {
+            bytes_done: if reading { done } else { 0 },
+            total_bytes: if reading { done + left } else { 0 },
+            mbps: if reading { self.speed } else { 0.0 },
+            eta_secs: shown.map(|s| s.round().max(1.0) as u64),
+            percent: shown.map(|_| self.percent),
+            compressed_files: self.compressed.0,
+            compressed_bytes: self.compressed.1,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MB: u64 = 1_000_000;
+
+    /// One file of a made-up disk: bytes (`None`: compressed), and the
+    /// seconds it takes beside other reads and alone.
+    #[derive(Clone, Copy)]
+    struct File {
+        bytes: Option<u64>,
+        large: bool,
+        busy: f64,
+        alone: f64,
+        /// Names of one file have one number here; only the first is read.
+        link: Option<usize>,
+    }
+
+    fn small(bytes: u64, busy: f64, alone: f64) -> File {
+        File { bytes: Some(bytes), large: false, busy, alone, link: None }
+    }
+
+    fn compressed(secs: f64) -> File {
+        File { bytes: None, large: false, busy: secs, alone: secs, link: None }
+    }
+
+    /// The order the library reads in (`ScanOptions::mixed_order`).
+    fn mixed(mut files: Vec<File>) -> Vec<File> {
+        let mut state = 7u64;
+        for i in (1..files.len()).rev() {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            files.swap(i, ((state >> 33) % (i as u64 + 1)) as usize);
+        }
+        files
+    }
+
+    /// Runs step 2 over `files` as the library does: lane 0 takes the large
+    /// ones and then helps, seven lanes the small ones, a second later. Gives
+    /// the whole time and what was shown at each quarter of a second.
+    fn step2(files: &[File], checked: f64) -> (f64, Vec<(f64, Shown)>) {
+        let mut e = Estimator::new(Duration::from_secs(60));
+        let (large, small): (Vec<File>, Vec<File>) = files.iter().partition(|f| f.large);
+        let mut plan = ReadPlan {
+            lanes: 8,
+            ..Default::default()
+        };
+        for f in files {
+            match f.bytes {
+                Some(b) => plan.read(b, f.large),
+                None => plan.unmeasured_files += 1,
+            }
+        }
+        e.event(0, 0.0, &DiskEvent::Planned { stage: Stage::Read, plan });
+        const STEP: f64 = 0.001;
+        let (mut large, mut small) = (large.into_iter(), small.into_iter());
+        // Of each lane: its file, the share of it done, bytes told.
+        let mut lanes: Vec<Option<(File, f64, u64)>> = vec![None; 8];
+        let mut names = std::collections::HashSet::new();
+        let (mut now, mut done, mut log) = (0.0, 0u64, Vec::new());
+        let mut tick = 0u64;
+        loop {
+            for (i, lane) in lanes.iter_mut().enumerate() {
+                if lane.is_none() && (i == 0 || now >= 1.0) {
+                    let next = if i == 0 { large.next().or_else(|| small.next()) } else { small.next() };
+                    if let Some(mut f) = next {
+                        e.event(i, now, &DiskEvent::FileStarted { bytes: f.bytes, large: f.large });
+                        // Read already: known once it is open.
+                        if f.link.is_some_and(|l| !names.insert(l)) {
+                            f = File { bytes: None, busy: 0.0005, alone: 0.0005, ..f };
+                        } else {
+                            f.link = None;
+                        }
+                        *lane = Some((f, 0.0, 0));
+                    }
+                }
+            }
+            let working = lanes.iter().filter(|l| l.is_some()).count();
+            if working == 0 {
+                break;
+            }
+            now += STEP;
+            for (i, lane) in lanes.iter_mut().enumerate() {
+                let Some((f, share, told)) = lane else { continue };
+                *share += STEP / if working > 1 { f.busy } else { f.alone };
+                let came = (f.bytes.unwrap_or(0) as f64 * share.min(1.0)) as u64;
+                if came - *told >= MB || *share >= 1.0 && came > *told {
+                    e.event(i, now, &DiskEvent::Arrived { bytes: came - *told });
+                    *told = came;
+                }
+                if *share >= 1.0 {
+                    e.event(i, now, &DiskEvent::FileDone { again: f.link.is_some() });
+                    done += 1;
+                    *lane = None;
+                }
+            }
+            tick += 1;
+            if tick.is_multiple_of(250) {
+                let u = ProgressUpdate {
+                    stage: Stage::Read,
+                    files_done: done,
+                    total_files: files.len() as u64,
+                    check: (done as f64 * checked) as u64,
+                    ..Default::default()
+                };
+                log.push((now, e.shown(now, &u)));
+            }
+        }
+        (now, log)
+    }
+
+    /// The worst miss from `from` seconds on, as a share of the time left
+    /// (of ten seconds at least).
+    fn worst(end: f64, log: &[(f64, Shown)], from: f64) -> f64 {
+        log.iter()
+            .filter(|(t, _)| *t >= from)
+            .map(|(t, s)| {
+                let left = end - t;
+                (s.eta_secs.expect("an estimate by now") as f64 - left).abs() / left.max(10.0)
+            })
+            .fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn compressed_files_are_no_work_done() {
+        // The owner's C:, one fifth of it: two thirds of the files are
+        // compressed and only opened, the bytes are in few of them.
+        let files: Vec<File> = (0..80_000)
+            .map(|i| match i % 9 {
+                0..=5 => compressed(0.002),
+                _ => small(20_000 + i % 7 * 9000, 0.008, 0.002),
+            })
+            .collect();
+        let (end, log) = step2(&files, 0.0);
+        assert!(end > 35.0, "{end}");
+        let miss = worst(end, &log, 9.0);
+        assert!(miss < 0.2, "{miss}");
+        // Only what is read counts as read.
+        let total: u64 = files.iter().filter_map(|f| f.bytes).sum();
+        assert_eq!(log.last().unwrap().1.total_bytes, total);
+    }
+
+    #[test]
+    fn folders_an_antivirus_holds_do_not_scare() {
+        // Measured on C:, a quarter of it: 60 ms to open a file in System32,
+        // 2 ms in WinSxS, compressed files between. Folder after folder the
+        // first tenth of the files promised ten times too much.
+        let mut files = vec![small(40_000, 0.06, 0.06); 2500];
+        files.extend(vec![compressed(0.001); 65_000]);
+        files.extend(vec![small(40_000, 0.002, 0.002); 18_000]);
+        let (end, log) = step2(&files, 0.0);
+        assert!(worst(end, &log, 9.0) > 2.0, "folder after folder it cannot be told");
+        let (end, log) = step2(&mixed(files), 0.0);
+        let miss = worst(end, &log, 9.0);
+        assert!(miss < 0.25, "{miss}");
+    }
+
+    #[test]
+    fn large_files_behind_small_ones_are_counted_at_their_own_pace() {
+        // The owner's E:, one fifth: slow small files, and large ones that
+        // go five times faster once the small ones are done.
+        let mut files: Vec<File> = (0..10_000)
+            .map(|i| small(100_000 + i % 11 * 20_000, 0.019, 0.003))
+            .collect();
+        files.extend((0..400).map(|_| File { large: true, ..small(100 * MB, 0.5, 0.1) }));
+        let (end, log) = step2(&files, 0.0);
+        assert!(end > 50.0, "{end}");
+        let miss = worst(end, &log, 9.0);
+        assert!(miss < 0.25, "{miss}");
+        // One average over the bytes, as the library has it, at a quarter.
+        let (t, s) = log.iter().find(|(t, _)| *t >= end / 4.0).unwrap();
+        let average = t * (s.total_bytes - s.bytes_done) as f64 / s.bytes_done as f64;
+        assert!(average > 2.0 * (end - t), "{average} {}", end - t);
+    }
+
+    #[test]
+    fn second_names_come_mostly_at_the_end() {
+        // System32 and WinSxS on C:: every other file has two names.
+        let mut files: Vec<File> = (0..36_000).map(|_| small(60_000, 0.01, 0.002)).collect();
+        for i in 0..12_000 {
+            files[i].link = Some(i);
+            files.push(files[i]);
+        }
+        let (end, log) = step2(&mixed(files), 0.0);
+        let miss = worst(end, &log, 9.0);
+        assert!(miss < 0.2, "{miss}");
+    }
+
+    #[test]
+    fn step_3_is_counted_before_it_starts() {
+        let files = vec![small(100_000, 0.01, 0.002); 16_000];
+        let (_, plain) = step2(&files, 0.0);
+        let (end, listed) = step2(&files, 0.5);
+        // Half of the files go on the list: eight thousand, 1.1 ms each.
+        let at = plain.iter().position(|(t, _)| *t >= end / 2.0).unwrap();
+        let more = listed[at].1.eta_secs.unwrap() - plain[at].1.eta_secs.unwrap();
+        assert!((7..=11).contains(&more), "{more}");
+    }
+
+    #[test]
+    fn the_bar_never_goes_back_and_the_number_does_not_jump() {
+        let files: Vec<File> = (0..20_000)
+            .map(|i| {
+                // The second half is three times slower.
+                let busy = if i < 10_000 { 0.004 } else { 0.012 };
+                small(50_000, busy, busy)
+            })
+            .collect();
+        let (_, log) = step2(&files, 0.0);
+        let seen: Vec<Shown> = log.iter().map(|l| l.1).filter(|s| s.eta_secs.is_some()).collect();
+        for w in seen.windows(2) {
+            assert!(w[1].percent >= w[0].percent);
+            assert!(w[1].eta_secs.unwrap().abs_diff(w[0].eta_secs.unwrap()) <= 3, "{w:?}");
+        }
+    }
+
+    #[test]
+    fn step_3_counts_its_rounds_and_waits() {
+        let mut e = Estimator::new(Duration::from_secs(60));
+        let mut plan = ReadPlan { lanes: 1, ..Default::default() };
+        (0..10_000).for_each(|_| plan.read(100_000, false));
+        e.event(0, 100.0, &DiskEvent::Planned { stage: Stage::Recheck, plan });
+        let mut now = 100.0;
+        for _ in 0..5000 {
+            e.event(0, now, &DiskEvent::FileStarted { bytes: Some(100_000), large: false });
+            now += 0.002;
+            e.event(0, now, &DiskEvent::Arrived { bytes: 100_000 });
+            e.event(0, now, &DiskEvent::FileDone { again: false });
+        }
+        let u = |round, slow| ProgressUpdate {
+            stage: Stage::Recheck,
+            round,
+            files_done: 5000,
+            total_files: 10_000,
+            slow,
+            ..Default::default()
+        };
+        // Ten seconds of twenty are behind, at twice the usual price, half
+        // believed yet; none slow: that is all.
+        let left = |e: &mut Estimator<i32>, u: &ProgressUpdate| {
+            e.shown = None;
+            e.shown(now, u).eta_secs
+        };
+        assert_eq!(left(&mut e, &u(1, 0)), Some(7));
+        // A tenth slow: the pause up to 30 s and the thousand once more.
+        assert_eq!(left(&mut e, &u(1, 500)), Some(21));
+        // Round 2: a minute of waiting and one more read of the slow ones.
+        assert_eq!(left(&mut e, &u(2, 500)), Some(68));
+        // In that wait only its rest counts.
+        let wait = ProgressUpdate { stage: Stage::Settle, eta_secs: Some(40), ..Default::default() };
+        assert_eq!(left(&mut e, &wait), Some(41));
+        // Round 3 is the last.
+        assert_eq!(left(&mut e, &u(3, 500)), Some(7));
+    }
+
+    #[test]
+    fn a_disk_that_is_slow_indeed_shows_it_in_step_3() {
+        // A hundred files of 100 MB at 20 MB/s: 500 s.
+        let mut e = Estimator::new(Duration::ZERO);
+        let mut plan = ReadPlan { lanes: 1, ..Default::default() };
+        (0..100).for_each(|_| plan.read(100 * MB, true));
+        e.event(0, 0.0, &DiskEvent::Planned { stage: Stage::Recheck, plan });
+        for i in 0..20 {
+            e.event(0, i as f64 * 5.0, &DiskEvent::FileStarted { bytes: Some(100 * MB), large: true });
+            e.event(0, i as f64 * 5.0 + 5.0, &DiskEvent::Arrived { bytes: 100 * MB });
+            e.event(0, i as f64 * 5.0 + 5.0, &DiskEvent::FileDone { again: false });
+        }
+        let left = e.round_left(100.0);
+        assert!((250.0..=400.0).contains(&left), "{left}");
+    }
+
+    #[test]
+    fn nothing_is_said_while_files_are_found_and_at_the_very_start() {
+        let mut e: Estimator<u8> = Estimator::new(Duration::ZERO);
+        assert_eq!(e.shown(5.0, &ProgressUpdate::default()), Shown::default());
+        let plan = ReadPlan { lanes: 8, small_files: 10, small_bytes: 1000, ..Default::default() };
+        e.event(1, 6.0, &DiskEvent::Planned { stage: Stage::Read, plan });
+        let u = ProgressUpdate { stage: Stage::Read, ..Default::default() };
+        let s = e.shown(7.0, &u);
+        assert_eq!((s.eta_secs, s.percent, s.total_bytes), (None, None, 1000));
+    }
+
+    /// What the window would have shown in a recorded check
+    /// (`scan::tests::record_for_replay`), beside what was left indeed:
+    /// `OB_SSD_ETA_TRACE` names recordings, separated by `|`.
+    #[test]
+    #[ignore = "needs recordings of real checks"]
+    fn replay() {
+        let traces = std::env::var("OB_SSD_ETA_TRACE").unwrap_or_default();
+        let every: f64 = std::env::var("OB_SSD_ETA_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(5.0);
+        for trace in traces.split('|').filter(|t| !t.is_empty()) {
+            let text = std::fs::read_to_string(trace).unwrap();
+            let end: f64 = text.lines().last().unwrap().split(' ').nth(1).unwrap().parse().unwrap();
+            let mut e = Estimator::new(Duration::from_secs(60));
+            let (mut next, mut from, mut misses) = (0.0, None, Vec::new());
+            println!("== {trace}: {end:.0} s");
+            for line in text.lines() {
+                let f: Vec<&str> = line.split(' ').collect();
+                let n = |i: usize| f[i].parse::<u64>().unwrap_or(0);
+                let now: f64 = f[1].parse().unwrap();
+                let stage = |s: &str| match s {
+                    "find" => Stage::Find,
+                    "read" => Stage::Read,
+                    "settle" => Stage::Settle,
+                    _ => Stage::Recheck,
+                };
+                match f[0] {
+                    "P" => {
+                        from.get_or_insert(now);
+                        let plan = ReadPlan {
+                            lanes: n(3) as usize,
+                            small_files: n(4),
+                            small_bytes: n(5),
+                            large_files: n(6),
+                            large_bytes: n(7),
+                            unmeasured_files: n(8),
+                            compressed_files: n(9),
+                            compressed_bytes: n(10),
+                        };
+                        e.event(0, now, &DiskEvent::Planned { stage: stage(f[2]), plan });
+                    }
+                    "S" => {
+                        let bytes = f[3].parse().ok();
+                        e.event(n(2), now, &DiskEvent::FileStarted { bytes, large: f[4] == "true" });
+                    }
+                    "A" => e.event(n(2), now, &DiskEvent::Arrived { bytes: n(3) }),
+                    "D" => e.event(n(2), now, &DiskEvent::FileDone { again: f.get(3) == Some(&"true") }),
+                    _ => {
+                        let u = ProgressUpdate {
+                            stage: stage(f[2]),
+                            round: n(3) as u8,
+                            files_done: n(4),
+                            total_files: n(5),
+                            check: n(6),
+                            slow: n(7),
+                            eta_secs: (f[2] == "settle").then(|| n(8)),
+                            ..Default::default()
+                        };
+                        let s = e.shown(now, &u);
+                        if let Some(eta) = s.eta_secs {
+                            misses.push((eta as f64 - (end - now)) / (end - now).max(20.0));
+                        }
+                        if now >= next {
+                            next = now + every;
+                            println!(
+                                "{:5.0} {:7} {} | left {:>4}, was {:4.0} | {:4.0} %, was {:4.0} % | {:5.0} MB/s",
+                                now, f[2], n(3), s.eta_secs.map_or("-".into(), |v| v.to_string()), end - now,
+                                s.percent.unwrap_or(0.0),
+                                from.map_or(0.0, |from| 100.0 * (now - from) / (end - from)), s.mbps
+                            );
+                        }
+                    }
+                }
+            }
+            misses.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
+            let at = |q: f64| 100.0 * misses[((misses.len() - 1) as f64 * q) as usize];
+            println!("miss: half {:.0} %, nine tenths {:.0} %, worst {:.0} %", at(0.5), at(0.9), at(1.0));
+        }
+    }
+}

@@ -156,6 +156,13 @@ impl Kind {
     }
 }
 
+/// Own Backup: why the scan will not measure a file, as far as its directory entry tells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unmeasured {
+    Compressed,
+    Reparse,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SmartStatus {
     Healthy,

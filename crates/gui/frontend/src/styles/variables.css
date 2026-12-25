@@ -65,6 +65,7 @@
   /* «Обновление SSD»: the volume map's cells (views/SsdRefresh.svelte). */
   --map-free: var(--track);
   --map-used: #c6c1ea;
+  --map-skipped: #a9a9b6;
   --map-ok: var(--info);
   --map-check: var(--warning);
   --map-slow: var(--error);
@@ -139,6 +140,7 @@
   --hatch: rgba(255, 255, 255, 0.05);
   --map-free: var(--track);
   --map-used: #4a4572;
+  --map-skipped: #74747f;
   --map-ok: var(--info);
   --map-check: var(--warning);
   --map-slow: var(--error);

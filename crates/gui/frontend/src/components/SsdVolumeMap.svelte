@@ -24,7 +24,7 @@
   let { tick, live, squareBytes = $bindable(0) }: Props = $props();
 
   /** The cell states' colours, by state number (crates/refresh/src/map.rs). */
-  const TOKENS = ['--map-free', '--map-used', '--map-ok', '--map-check', '--map-slow', '--map-moved', '--map-still-slow'];
+  const TOKENS = ['--map-free', '--map-used', '--map-skipped', '--map-ok', '--map-check', '--map-slow', '--map-moved', '--map-still-slow'];
   /** A square with its gap, in CSS pixels. 3 pixels (the first build, every
    *  service cell drawn) could not be made out (owner, 2026-12-25). */
   const SQUARE = 8;
@@ -124,7 +124,8 @@
 
   const NAMES = [
     m.ssd_legend_free,
-    m.ssd_legend_used,
+    () => (live ? m.ssd_legend_used() : m.ssd_legend_unread()),
+    m.ssd_legend_skipped,
     m.ssd_legend_ok,
     m.ssd_legend_check,
     m.ssd_legend_slow,

@@ -40,29 +40,32 @@ pub enum Cell {
     Free = 0,
     /// In use, not read yet.
     Used = 1,
+    /// Reached, but its speed cannot be measured: compressed by NTFS.
+    Skipped = 2,
     /// Read, at normal speed.
-    Ok = 2,
+    Ok = 3,
     /// Read slowly once: on the check list, read again in step 3.
-    Check = 3,
+    Check = 4,
     /// Slow in every read: a file to refresh.
-    Slow = 4,
+    Slow = 5,
     /// Moved by a refresh: the new place of a file.
-    Moved = 5,
+    Moved = 6,
     /// Slow, and could not be moved.
-    StillSlow = 6,
+    StillSlow = 7,
 }
 
-const STATES: usize = 7;
+const STATES: usize = 8;
 
 impl Cell {
     fn from_index(i: usize) -> Cell {
         match i {
             1 => Cell::Used,
-            2 => Cell::Ok,
-            3 => Cell::Check,
-            4 => Cell::Slow,
-            5 => Cell::Moved,
-            6 => Cell::StillSlow,
+            2 => Cell::Skipped,
+            3 => Cell::Ok,
+            4 => Cell::Check,
+            5 => Cell::Slow,
+            6 => Cell::Moved,
+            7 => Cell::StillSlow,
             _ => Cell::Free,
         }
     }
@@ -71,7 +74,9 @@ impl Cell {
 /// Bytes of the volume in each state, for the legend.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Totals {
+    /// In use and not reached yet; after a check: what it did not read.
     pub used: u64,
+    pub skipped: u64,
     pub ok: u64,
     pub check: u64,
     pub slow: u64,
@@ -242,7 +247,21 @@ impl DiskMap {
                     _ => {}
                 }
             }
-            DiskEvent::Moved { .. } => {}
+            DiskEvent::Skipped { layout } => {
+                let pieces: Vec<Piece> = layout
+                    .on_disk()
+                    .filter_map(|e| {
+                        e.physical.map(|start| Piece {
+                            start,
+                            len: e.len,
+                            state: Cell::Skipped,
+                        })
+                    })
+                    .collect();
+                self.apply(&pieces, true);
+            }
+            // A refresh; and the events for the estimate of the time left.
+            _ => {}
         }
     }
 
@@ -299,10 +318,18 @@ impl DiskMap {
 
     fn state(&self, cell: usize) -> Cell {
         let b = &self.bytes[cell];
-        (1..STATES)
-            .rev()
-            .find(|&i| b[i] > 0)
-            .map_or(Cell::Free, Cell::from_index)
+        if let Some(i) = (Cell::Ok as usize..STATES).rev().find(|&i| b[i] > 0) {
+            return Cell::from_index(i);
+        }
+        let (used, skipped) = (b[Cell::Used as usize], b[Cell::Skipped as usize]);
+        // A few compressed files in a cell do not make it look reached.
+        if skipped > 0 && skipped >= used.saturating_sub(skipped) {
+            Cell::Skipped
+        } else if used > 0 {
+            Cell::Used
+        } else {
+            Cell::Free
+        }
     }
 
     fn totals(&self) -> Totals {
@@ -313,11 +340,12 @@ impl DiskMap {
             }
             // The bitmap counts a cell's bytes once, before anything is
             // read; what was read since is no longer waiting for it.
-            let read: u64 = b[Cell::Ok as usize..].iter().sum();
+            let read: u64 = b[Cell::Skipped as usize..].iter().sum();
             sum[Cell::Used as usize] -= read.min(b[Cell::Used as usize]);
         }
         Totals {
             used: sum[Cell::Used as usize],
+            skipped: sum[Cell::Skipped as usize],
             ok: sum[Cell::Ok as usize],
             check: sum[Cell::Check as usize],
             slow: sum[Cell::Slow as usize],
@@ -501,7 +529,7 @@ mod tests {
         read(&mut map, Stage::Read, 0, &[timing(0, MIB, false)]);
         read(&mut map, Stage::Read, 0, &[timing(2 * MIB, MIB, false), timing(4 * MIB, MIB, true)]);
         let snap = map.snapshot();
-        assert_eq!(&snap.cells[..6], "202030");
+        assert_eq!(&snap.cells[..6], "303040");
         assert_eq!(map.files.len(), 1, "the fast file is not kept");
         assert_eq!(snap.totals.check, MIB);
         assert_eq!(snap.totals.ok, 2 * MIB);
@@ -514,24 +542,24 @@ mod tests {
         read(&mut map, Stage::Read, 0, &file);
         // Round 1: slow again, then read again at once and fast.
         read(&mut map, Stage::Recheck, 1, &[timing(2 * MIB, MIB, true), timing(4 * MIB, MIB, true)]);
-        assert_eq!(&map.snapshot().cells[..6], "004040");
+        assert_eq!(&map.snapshot().cells[..6], "005050");
         read(&mut map, Stage::Recheck, 1, &file.clone().map(|mut t| {
             t.slow = false;
             t
         }));
         let snap = map.snapshot();
-        assert_eq!(&snap.cells[..6], "002020");
+        assert_eq!(&snap.cells[..6], "003030");
         assert_eq!(snap.totals, Totals { ok: 2 * MIB, ..Default::default() });
         // Round 2 slow in both reads: slow.
         read(&mut map, Stage::Recheck, 2, &[timing(2 * MIB, MIB, false), timing(4 * MIB, MIB, true)]);
-        assert_eq!(&map.snapshot().cells[..6], "002040");
+        assert_eq!(&map.snapshot().cells[..6], "003050");
         // Round 3, after the wait: fast, but the scan's verdict stands.
         read(&mut map, Stage::Recheck, 3, &file.clone().map(|mut t| {
             t.slow = false;
             t
         }));
         let snap = map.snapshot();
-        assert_eq!(&snap.cells[..6], "002040");
+        assert_eq!(&snap.cells[..6], "003050");
         assert_eq!(snap.totals.slow, MIB);
         assert_eq!(snap.totals.ok, MIB);
     }
@@ -540,7 +568,7 @@ mod tests {
     fn a_piece_across_cells_is_split_between_them() {
         let mut map = DiskMap::with_cells(8 * MIB, 8);
         read(&mut map, Stage::Read, 0, &[timing(MIB / 2, 2 * MIB, true)]);
-        assert_eq!(map.snapshot().cells, "33300000");
+        assert_eq!(map.snapshot().cells, "44400000");
         let cell = map.cell_bytes();
         let per_cell: Vec<u64> = map.bytes.iter().map(|b| b[Cell::Check as usize]).collect();
         assert_eq!(per_cell.iter().sum::<u64>(), 2 * MIB);
@@ -583,7 +611,7 @@ mod tests {
         read(&mut map, Stage::Read, 0, &[timing(0, MIB, false)]);
         read(&mut map, Stage::Read, 0, &[timing(MIB, MIB / 2, true)]);
         let first = map.take_changes();
-        assert_eq!(first.changes, vec![[0, 2], [1, 3]]);
+        assert_eq!(first.changes, vec![[0, 3], [1, 4]]);
         assert!(map.take_changes().changes.is_empty());
         // More bytes of the same state: nothing to tell.
         read(&mut map, Stage::Read, 0, &[timing(MIB / 2, MIB / 4, false)]);
@@ -613,6 +641,22 @@ mod tests {
     }
 
     #[test]
+    fn compressed_files_are_shown_apart_where_nothing_was_read() {
+        let mut map = DiskMap::with_cells(64 * MIB, 64);
+        // The first 4 MiB are in use.
+        map.mark_used(&[0b1111], 4, MIB);
+        let me = std::thread::current().id();
+        let l = layout(&[(0, MIB), (MIB, MIB / 4), (2 * MIB, MIB)]);
+        map.event(me, 0, &DiskEvent::Skipped { layout: &l });
+        read(&mut map, Stage::Read, 0, &[timing(2 * MIB, MIB / 8, false)]);
+        let snap = map.snapshot();
+        // All compressed; a quarter of it; beside a read file; not reached.
+        assert_eq!(&snap.cells[..5], "21310");
+        assert_eq!(snap.totals.skipped, 2 * MIB + MIB / 4);
+        assert_eq!(snap.totals.used, MIB - MIB / 4 + MIB);
+    }
+
+    #[test]
     fn a_snapshot_names_the_last_changes_it_already_shows() {
         let mut map = DiskMap::with_cells(64 * MIB, 64);
         assert_eq!(map.snapshot().seq, 0);
@@ -622,8 +666,8 @@ mod tests {
         // Taken now, the snapshot shows cell 1 already; the changes that
         // follow are newer than it.
         let snap = map.snapshot();
-        assert_eq!((snap.seq, &snap.cells[..2]), (1, "22"));
+        assert_eq!((snap.seq, &snap.cells[..2]), (1, "33"));
         let next = map.take_changes();
-        assert_eq!((next.seq, next.changes), (2, vec![[1, 2]]));
+        assert_eq!((next.seq, next.changes), (2, vec![[1, 3]]));
     }
 }

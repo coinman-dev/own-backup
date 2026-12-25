@@ -74,6 +74,8 @@ fn scan_options(root: &Path, out: PathBuf) -> scan::ScanOptions {
             ..ReadOptions::default()
         },
         after_wait: Duration::ZERO,
+        large_lead: Duration::ZERO,
+        mixed_order: true,
     }
 }
 

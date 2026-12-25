@@ -79,8 +79,10 @@ for name, version in [("glib", "0.18.5"), ("glib-macros", "0.18.5"), ("gtk3-macr
 
 # ssd-refresh is a git source, not a crates.io crate, and its changes are too large
 # for inline replacements: the recorded patch is applied in reverse instead.
-SSD_REFRESH_CHANGED = {"Cargo.toml", "src/control.rs", "src/csv.rs", "src/progress.rs", "src/reader.rs",
-                       "src/refresh/file.rs", "src/refresh/file_tests.rs", "src/sys/windows/access.rs",
+SSD_REFRESH_CHANGED = {"Cargo.toml", "src/common.rs", "src/control.rs", "src/csv.rs",
+                       "src/gui_messages_tests.rs", "src/progress.rs", "src/reader.rs",
+                       "src/refresh/file.rs", "src/refresh/file_tests.rs", "src/scan.rs",
+                       "src/sys/unix.rs", "src/sys/windows/access.rs",
                        "src/sys/windows/relocation.rs", "src/sys/windows/smart.rs"}
 root = repo / "vendor" / "ssd-refresh"
 manifest = json.loads((root / "OWN-BACKUP-PATCH.json").read_text())
