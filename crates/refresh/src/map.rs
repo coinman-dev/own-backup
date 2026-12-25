@@ -311,6 +311,10 @@ impl DiskMap {
             for (s, v) in sum.iter_mut().zip(b) {
                 *s += v;
             }
+            // The bitmap counts a cell's bytes once, before anything is
+            // read; what was read since is no longer waiting for it.
+            let read: u64 = b[Cell::Ok as usize..].iter().sum();
+            sum[Cell::Used as usize] -= read.min(b[Cell::Used as usize]);
         }
         Totals {
             used: sum[Cell::Used as usize],
@@ -589,6 +593,23 @@ mod tests {
         let _ = map.snapshot();
         map.snapshot_sent();
         assert!(map.take_changes().changes.is_empty());
+    }
+
+    #[test]
+    fn what_was_read_is_no_longer_counted_as_not_read_yet() {
+        let mut map = DiskMap::with_cells(64 * MIB, 64);
+        // The first 4 MiB are in use.
+        map.mark_used(&[0b1111], 4, MIB);
+        read(&mut map, Stage::Read, 0, &[timing(0, MIB, false)]);
+        read(&mut map, Stage::Read, 0, &[timing(MIB, MIB / 2, true)]);
+        let t = map.snapshot().totals;
+        assert_eq!((t.used, t.ok, t.check), (2 * MIB + MIB / 2, MIB, MIB / 2));
+        // Read again, it is still the same bytes.
+        read(&mut map, Stage::Recheck, 1, &[timing(MIB, MIB / 2, true)]);
+        assert_eq!(map.snapshot().totals.used, 2 * MIB + MIB / 2);
+        // Written after the bitmap was taken: nothing goes below zero.
+        read(&mut map, Stage::Read, 0, &[timing(10 * MIB, MIB, false)]);
+        assert_eq!(map.snapshot().totals.used, 2 * MIB + MIB / 2);
     }
 
     #[test]

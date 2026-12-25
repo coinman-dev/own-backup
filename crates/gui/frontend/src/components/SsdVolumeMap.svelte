@@ -1,8 +1,9 @@
 <script lang="ts">
   // The volume map of «Обновление SSD», as defragmenters drew theirs: the
   // volume from its start to its end, left to right and top to bottom, one
-  // square per cell (up to 16384 of them). A cell shows the most important of
-  // what lies in it; the cells being read now blink.
+  // square per cell. The service counts in up to 16384 cells; neighbours are
+  // merged here until the squares are large enough to see. A square shows the
+  // most important of what lies in it; those being read now blink.
   //
   // Drawn on a canvas, not as elements: the map changes four times a second
   // and has thousands of cells. The cells live in `ssdMap` (not reactive);
@@ -17,12 +18,17 @@
     tick: number;
     /** A check runs: the cells being read blink. */
     live: boolean;
+    /** Out: bytes of the volume in one square, for the caption. */
+    squareBytes?: number;
   }
-  let { tick, live }: Props = $props();
+  let { tick, live, squareBytes = $bindable(0) }: Props = $props();
 
   /** The cell states' colours, by state number (crates/refresh/src/map.rs). */
   const TOKENS = ['--map-free', '--map-used', '--map-ok', '--map-check', '--map-slow', '--map-moved', '--map-still-slow'];
-  const MAX_HEIGHT = 300;
+  /** A square with its gap, in CSS pixels. 3 pixels (the first build, every
+   *  service cell drawn) could not be made out (owner, 2026-12-25). */
+  const SQUARE = 8;
+  const MAX_HEIGHT = 360;
 
   let host: HTMLDivElement | undefined = $state();
   let canvas: HTMLCanvasElement | undefined = $state();
@@ -32,19 +38,30 @@
   let blinkOn = $state(true);
   let hover = $state('');
 
-  /** Square size (with its gap), columns, rows: the largest squares that
-   *  keep the map within MAX_HEIGHT. */
+  /** Columns, rows, and how many of the service's cells one square stands
+   *  for: as few as keep the map within MAX_HEIGHT. */
   const grid = $derived.by(() => {
     void tick;
     const n = ssdMap.cells.length;
-    const w = Math.max(width, 1);
-    for (let s = 14; s >= 2; s--) {
-      const cols = Math.max(1, Math.floor(w / s));
-      const rows = Math.ceil(n / cols);
-      if (rows * s <= MAX_HEIGHT || s === 2) return { s, cols, rows, gap: s >= 5 ? 1 : 0 };
-    }
-    return { s: 2, cols: Math.floor(w / 2), rows: 1, gap: 0 };
+    const cols = Math.max(1, Math.floor(width / SQUARE));
+    const group = Math.max(1, Math.ceil(n / (cols * Math.floor(MAX_HEIGHT / SQUARE))));
+    const squares = Math.ceil(n / group);
+    return { cols, group, squares, rows: Math.max(1, Math.ceil(squares / cols)) };
   });
+
+  $effect(() => {
+    void tick;
+    squareBytes = ssdMap.cellBytes * grid.group;
+  });
+
+  /** What a square shows: states are numbered least important first. */
+  function stateOf(square: number): number {
+    const { group } = grid;
+    const to = Math.min((square + 1) * group, ssdMap.cells.length);
+    let state = 0;
+    for (let c = square * group; c < to; c++) if (ssdMap.cells[c] > state) state = ssdMap.cells[c];
+    return state;
+  }
 
   function readColors() {
     const css = getComputedStyle(document.documentElement);
@@ -53,35 +70,28 @@
   }
 
   function draw() {
-    if (!canvas) return;
-    const { s, cols, rows, gap } = grid;
+    if (!canvas || width === 0) return;
+    const { cols, rows, group, squares } = grid;
+    // Whole device pixels: at 125 % a one-pixel gap would otherwise blur.
     const dpr = window.devicePixelRatio || 1;
-    const cssW = cols * s;
-    const cssH = Math.max(rows * s, s);
-    if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
-      canvas.width = Math.round(cssW * dpr);
-      canvas.height = Math.round(cssH * dpr);
-      canvas.style.width = `${cssW}px`;
-      canvas.style.height = `${cssH}px`;
+    const step = Math.max(2, Math.floor(SQUARE * dpr));
+    const size = step - Math.max(1, Math.round(dpr));
+    if (canvas.width !== cols * step || canvas.height !== rows * step) {
+      canvas.width = cols * step;
+      canvas.height = rows * step;
+      canvas.style.width = `${(cols * step) / dpr}px`;
+      canvas.style.height = `${(rows * step) / dpr}px`;
     }
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, cssW, cssH);
-    const cells = ssdMap.cells;
-    const size = s - gap;
-    // One colour at a time: thousands of squares, a handful of fills.
-    for (let state = 0; state < colors.length; state++) {
-      ctx.fillStyle = colors[state];
-      for (let i = 0; i < cells.length; i++) {
-        if (cells[i] === state) ctx.fillRect((i % cols) * s, Math.floor(i / cols) * s, size, size);
-      }
-    }
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    const fill = (i: number, color: string) => {
+      ctx.fillStyle = color;
+      ctx.fillRect((i % cols) * step, Math.floor(i / cols) * step, size, size);
+    };
+    for (let i = 0; i < squares; i++) fill(i, colors[stateOf(i)]);
     if (live && blinkOn) {
-      ctx.fillStyle = current;
-      for (const i of ssdMap.current) {
-        if (i < cells.length) ctx.fillRect((i % cols) * s, Math.floor(i / cols) * s, size, size);
-      }
+      for (const c of ssdMap.current) if (c < ssdMap.cells.length) fill(Math.floor(c / group), current);
     }
   }
 
@@ -125,20 +135,20 @@
   function onMove(e: MouseEvent) {
     if (!canvas) return;
     const r = canvas.getBoundingClientRect();
-    const { s, cols } = grid;
-    const col = Math.floor((e.clientX - r.left) / s);
-    const row = Math.floor((e.clientY - r.top) / s);
+    const { cols, rows, squares } = grid;
+    const col = Math.floor(((e.clientX - r.left) / r.width) * cols);
+    const row = Math.floor(((e.clientY - r.top) / r.height) * rows);
     const i = row * cols + col;
-    if (col < 0 || col >= cols || i < 0 || i >= ssdMap.cells.length) {
+    if (col < 0 || col >= cols || row < 0 || i >= squares) {
       hover = '';
       return;
     }
-    const from = i * ssdMap.cellBytes;
-    const to = Math.min(from + ssdMap.cellBytes, ssdMap.volumeBytes);
+    const from = i * squareBytes;
+    const to = Math.min(from + squareBytes, ssdMap.volumeBytes);
     hover = m.ssd_map_cell_title({
       from: formatBytes(from),
       to: formatBytes(to),
-      state: NAMES[ssdMap.cells[i]]?.() ?? '',
+      state: NAMES[stateOf(i)]?.() ?? '',
     });
   }
 </script>

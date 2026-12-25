@@ -140,10 +140,8 @@
     void ssd.mapTick;
     return ssdMap.volume;
   });
-  const cellBytes = $derived.by(() => {
-    void ssd.mapTick;
-    return ssdMap.cellBytes;
-  });
+  /** What one square of the map stands for: the map decides by its width. */
+  let squareBytes = $state(0);
 </script>
 
 <div class="page">
@@ -178,7 +176,7 @@
                 <th class="radio"></th>
                 <th>{m.ssd_col_volume()}</th>
                 <th>{m.ssd_col_disk()}</th>
-                <th>{m.ssd_col_used()}</th>
+                <th class="num">{m.ssd_col_used()}</th>
                 <th>{m.ssd_col_last()}</th>
               </tr>
             </thead>
@@ -208,7 +206,7 @@
                   </td>
                   <td>
                     {#each v.disks as d, i (i)}
-                      <div class="disk">{d.model || '—'}{#if d.media_type}<span class="sub"> · {d.media_type}</span>{/if}</div>
+                      <div class="disk">{d.model || '—'}{#if d.media_type}<span class="sub">{` · ${d.media_type}`}</span>{/if}</div>
                     {/each}
                     {#if v.unsuitable}<div class="why">{why(v)}</div>{/if}
                   </td>
@@ -249,9 +247,9 @@
           <div class="map-head">
             <span class="cap">{m.ssd_map_title({ volume: mapVolume })}</span>
             <span class="grow"></span>
-            <span class="muted small">{m.ssd_map_cell({ size: formatBytes(cellBytes) })}</span>
+            <span class="muted small">{m.ssd_map_cell({ size: formatBytes(squareBytes) })}</span>
           </div>
-          <SsdVolumeMap tick={ssd.mapTick} live={!!ssd.running && ssd.running.volume === mapVolume} />
+          <SsdVolumeMap bind:squareBytes tick={ssd.mapTick} live={!!ssd.running && ssd.running.volume === mapVolume} />
           <div class="legend">
             {#each LEGEND as l (l.state)}
               <span class="item">
