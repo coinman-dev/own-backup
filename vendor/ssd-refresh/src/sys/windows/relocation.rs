@@ -333,6 +333,46 @@ fn volume_bitmap(vol: &File, total: u64) -> io::Result<Vec<u8>> {
     }
 }
 
+/// Own Backup: which clusters of a volume are in use, for a disk map. Bit `i` (least significant
+/// bit first) of `bits` is cluster `i`, 1 = in use; cluster `i` starts at byte
+/// `i * cluster_bytes` of the volume, the unit of `Extent::physical`.
+#[derive(Clone, Debug, Default)]
+pub struct VolumeBitmap {
+    pub bits: Vec<u8>,
+    pub clusters: u64,
+    pub cluster_bytes: u64,
+}
+
+/// Own Backup: the volume bitmap (`FSCTL_GET_VOLUME_BITMAP`) of an NTFS volume, read through a
+/// read-only volume handle, as `Relocator` reads it. Administrator rights are needed.
+pub fn volume_usage(vol: &VolumeInfo) -> io::Result<VolumeBitmap> {
+    let handle = open_volume(vol, false)?;
+    let mut nd = [0u8; 256];
+    let mut ret = 0u32;
+    if unsafe {
+        DeviceIoControl(
+            raw(&handle),
+            FSCTL_GET_NTFS_VOLUME_DATA,
+            std::ptr::null(),
+            0,
+            nd.as_mut_ptr().cast(),
+            256,
+            &mut ret,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(last_err());
+    }
+    let total = i64::from_le_bytes(nd[16..24].try_into().unwrap()) as u64;
+    let bits = volume_bitmap(&handle, total)?;
+    Ok(VolumeBitmap {
+        clusters: total.min(bits.len() as u64 * 8),
+        bits,
+        cluster_bytes: vol.block,
+    })
+}
+
 /// How refresh moves data on this platform (shown before a refresh starts).
 pub const MOVE_METHOD: &str = "FSCTL_MOVE_FILE, the NTFS defragmentation API";
 

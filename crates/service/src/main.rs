@@ -26,6 +26,7 @@ mod sd_notify;
 mod settings;
 mod shutdown;
 mod single_instance;
+mod ssd_refresh;
 
 #[cfg(target_os = "windows")]
 mod windows_service;

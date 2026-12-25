@@ -134,6 +134,7 @@ pub struct Control {
     cli: AtomicBool,
     disk: Mutex<Option<DiskObserver>>,
     stage: AtomicU8,
+    round: AtomicU8,
 }
 
 impl Control {
@@ -151,6 +152,7 @@ impl Control {
             cli: AtomicBool::new(false),
             disk: Mutex::new(None),
             stage: AtomicU8::new(stage_code(Stage::Find)),
+            round: AtomicU8::new(0),
         })
     }
 
@@ -179,6 +181,17 @@ impl Control {
 
     pub(crate) fn set_stage(&self, stage: Stage) {
         self.stage.store(stage_code(stage), Ordering::Relaxed);
+    }
+
+    /// Own Backup: the round of scan step 3 that runs now (1, 2, or 3 after the wait), as
+    /// `ProgressUpdate::round` gives it; 0 in the other stages. Set with the stage, before the
+    /// reads of that round start.
+    pub fn round(&self) -> u8 {
+        self.round.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_round(&self, round: u8) {
+        self.round.store(round, Ordering::Relaxed);
     }
 
     /// The command line calls this. Then `cli_note` shows its text.

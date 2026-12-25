@@ -42,15 +42,19 @@ Changes (2026-12-25):
   window (`Control::set_disk_observer`, `DiskEvent`). A measured read reports
   where it starts and, at its end, every timed piece with its place and
   verdict; a move reports the places of the file before and after. Each
-  progress display records its stage in `Control`. Without an observer
-  nothing is made or sent.
+  progress display records its stage and the round of step 3 in `Control`
+  (`Control::stage`, `Control::round`). Without an observer nothing is made
+  or sent.
+- `src/sys/windows/relocation.rs`: `volume_usage` and `VolumeBitmap` — the
+  volume bitmap that `Relocator` already reads, made public for the disk map
+  (which clusters are in use before the scan reads anything).
 - `src/csv.rs` (a test only): `resume_recovers_multiline_records_at_every_byte_boundary`
   retries for up to a second when the output lock is busy. On Linux the
   `flock` of the previous writer outlives its close while a parallel test
   spawns a process (the child holds the open file description until exec),
   and the test failed at random.
-- Tests for the observer in `src/control.rs`, `src/reader.rs` and
-  `src/refresh/file_tests.rs`.
+- Tests for the observer in `src/control.rs`, `src/progress.rs`,
+  `src/reader.rs` and `src/refresh/file_tests.rs`.
 
 Review notes (2026-12-25, `.ai/PLAN.md`, section 6в): the Windows code paths
 were read in full; the upstream VHDX safety test passed on the owner's

@@ -3160,6 +3160,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "own-backup-refresh"
+version = "0.2.5-beta"
+dependencies = [
+ "own-backup-common",
+ "serde",
+ "serde_json",
+ "ssd-refresh",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "own-backup-restore"
 version = "0.2.5-beta"
 dependencies = [
@@ -3210,6 +3222,7 @@ dependencies = [
  "own-backup-core",
  "own-backup-inventory",
  "own-backup-metadata",
+ "own-backup-refresh",
  "own-backup-restore",
  "own-backup-scheduler",
  "own-backup-snapshot",

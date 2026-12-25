@@ -158,6 +158,22 @@ pub const GPT_TYPE_BASIC_DATA: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
 /// NTFS…).
 const MBR_VISIBLE_TYPES: [u8; 7] = [0x01, 0x04, 0x06, 0x07, 0x0B, 0x0C, 0x0E];
 
+/// What a disk is, for deciding what may be done with it. [`DiskInfo::media_type`]
+/// says the same in words, for showing only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DiskKind {
+    /// No moving head (an SSD, NVMe, flash): `Some(true)`; a spinning disk:
+    /// `Some(false)`; the storage stack did not say: `None`.
+    pub solid_state: Option<bool>,
+    /// Attached from outside the machine: USB, FireWire, an SD or MMC card,
+    /// or media that the drive reports as removable.
+    pub external: bool,
+    /// Not one physical drive: a virtual disk (VHD, VHDX), an iSCSI target
+    /// (a backup image mounted by this program among them), Storage Spaces —
+    /// what it is made of is not known.
+    pub virtual_disk: bool,
+}
+
 impl PartitionInfo {
     /// A partition the system keeps out of sight, which Disk Management will
     /// not give a letter: the EFI system partition, the recovery environment,

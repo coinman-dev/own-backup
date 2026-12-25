@@ -67,8 +67,12 @@ impl Progress {
         &self.inner.c.bytes
     }
     pub fn new(phase: Phase, total_files: u64, total_bytes: u64, ctl: Arc<Control>) -> Progress {
-        // Own Backup: disk map events carry the stage that runs now.
+        // Own Backup: disk map events carry the stage that runs now, and the round of step 3.
         ctl.set_stage(stage_of(phase));
+        ctl.set_round(match phase {
+            Phase::Recheck(round) => round,
+            _ => 0,
+        });
         let inner = Arc::new(Inner {
             phase,
             total_files,
@@ -217,6 +221,19 @@ pub fn eta_secs(sec: f64, b: u64, total_b: u64, f: u64, total_f: u64) -> Option<
 #[cfg(test)]
 mod tests {
     use super::eta_secs;
+
+    #[test]
+    fn each_display_sets_the_stage_and_round_that_disk_events_read() {
+        use super::{Phase, Progress};
+        use crate::control::{Control, Stage};
+        let ctl = Control::new(None);
+        let p = Progress::new(Phase::Recheck(3), 1, 1, ctl.clone());
+        assert_eq!((ctl.stage(), ctl.round()), (Stage::Recheck, 3));
+        p.finish();
+        let p = Progress::new(Phase::Scan, 1, 1, ctl.clone());
+        assert_eq!((ctl.stage(), ctl.round()), (Stage::Read, 0));
+        p.finish();
+    }
 
     #[test]
     fn eta_uses_bytes_when_total_is_known() {

@@ -15,6 +15,7 @@ members = [
     "crates/shell",
     "crates/tc-plugin",
     "crates/cleanup",
+    "crates/refresh",
     # ssd-refresh 1.2.1, the library only, with local changes; provenance is
     # checked by scripts/check-vendor.py. A member so that its tests run.
     "vendor/ssd-refresh",
@@ -120,6 +121,7 @@ own-backup-scheduler = { path = "crates/scheduler" }
 own-backup-core = { path = "crates/core" }
 own-backup-client = { path = "crates/client" }
 own-backup-cleanup = { path = "crates/cleanup" }
+own-backup-refresh = { path = "crates/refresh" }
 
 # Argon2id is deliberately expensive, and an unoptimised build makes it
 # absurdly so: the production profile (256 MiB, 3 passes) takes ~10 s per

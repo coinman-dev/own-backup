@@ -666,5 +666,33 @@
   "hidden_mounts.busy": {"ru": "%{dir} занят: закройте открытые там файлы и окна (файловый менеджер, терминал) и попробуйте снова", "en": "%{dir} is busy: close the files and windows open there (file manager, terminal) and try again"},
   "hidden_mounts.umount_failed": {"ru": "Не удалось отключить %{dir}: %{error}", "en": "Could not unmount %{dir}: %{error}"},
   "hidden_mounts.not_listed": {"ru": "Раздел %{device} не найден среди неподключённых — обновите список", "en": "The partition %{device} is not among the unmounted ones; refresh the list"},
-  "grpc_server.busy_volume_mount": {"ru": "подключение раздела", "en": "mounting a partition"}
+  "grpc_server.busy_volume_mount": {"ru": "подключение раздела", "en": "mounting a partition"},
+  "grpc_server.ssd_refresh_windows_only": {
+    "ru": "Обновления SSD здесь нет: пока оно есть только в Windows, и не на загрузочном носителе.",
+    "en": "There is no SSD refresh here: for now it is on Windows only, and not on the boot medium."
+  },
+  "grpc_server.ssd_refresh_admin_only": {
+    "ru": "Проверять и обновлять SSD может только администратор компьютера: проверка читает файлы всех пользователей.",
+    "en": "Only a computer's administrator may check and refresh an SSD: the check reads the files of every user."
+  },
+  "grpc_server.ssd_refresh_no_volume": {
+    "ru": "Тома «%{volume}» нет — обновите список томов.",
+    "en": "There is no volume \"%{volume}\" — refresh the list of volumes."
+  },
+  "grpc_server.ssd_refresh_unsuitable": {
+    "ru": "Том %{volume} проверить нельзя: обновление SSD работает только с томами NTFS на внутренних SSD.",
+    "en": "Volume %{volume} cannot be checked: SSD refresh works only with NTFS volumes on internal SSDs."
+  },
+  "grpc_server.ssd_refresh_busy": {
+    "ru": "Проверка SSD уже идёт — дождитесь её конца или остановите.",
+    "en": "An SSD check is already running — wait for it to end or stop it."
+  },
+  "grpc_server.ssd_refresh_failed": {
+    "ru": "Проверка SSD не удалась: %{error}",
+    "en": "The SSD check failed: %{error}"
+  },
+  "grpc_server.busy_ssd_check": {
+    "ru": "проверка скорости SSD",
+    "en": "SSD speed check"
+  }
 }

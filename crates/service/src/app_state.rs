@@ -44,6 +44,9 @@ pub struct AppState {
     /// The disk cleanup: the window's, the scheduled one, the one before a
     /// copy — one at a time ([`crate::auto_cleanup`]).
     pub auto: Arc<crate::auto_cleanup::AutoCleanup>,
+    /// The window's «Обновление SSD»: one check at a time, its reports in a
+    /// private folder of the data folder ([`crate::ssd_refresh`]).
+    pub ssd: Arc<crate::ssd_refresh::Refresher>,
     /// Archive-encryption authorizations prepared but not yet confirmed
     /// (plan §7.5). Deliberately in memory only: nothing about a pending one
     /// should survive a service restart, least of all the private key in it.
@@ -77,8 +80,12 @@ impl AppState {
             store.clone(),
             events.clone(),
         ));
+        let ssd = Arc::new(crate::ssd_refresh::Refresher::new(
+            config.data_dir.join("ssd-refresh"),
+        ));
         Arc::new(Self {
             auto,
+            ssd,
             config,
             store,
             queue,

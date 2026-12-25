@@ -81,7 +81,7 @@ for name, version in [("glib", "0.18.5"), ("glib-macros", "0.18.5"), ("gtk3-macr
 # for inline replacements: the recorded patch is applied in reverse instead.
 SSD_REFRESH_CHANGED = {"Cargo.toml", "src/control.rs", "src/csv.rs", "src/progress.rs", "src/reader.rs",
                        "src/refresh/file.rs", "src/refresh/file_tests.rs", "src/sys/windows/access.rs",
-                       "src/sys/windows/smart.rs"}
+                       "src/sys/windows/relocation.rs", "src/sys/windows/smart.rs"}
 root = repo / "vendor" / "ssd-refresh"
 manifest = json.loads((root / "OWN-BACKUP-PATCH.json").read_text())
 assert manifest["crate"] == "ssd-refresh" and manifest["version"] == "1.2.1"

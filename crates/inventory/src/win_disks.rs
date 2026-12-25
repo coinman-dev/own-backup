@@ -184,6 +184,7 @@ struct DiskFacts {
     model: String,
     serial: String,
     media_type: String,
+    kind: own_backup_common::disk::DiskKind,
 }
 
 /// `IOCTL_DISK_GET_DRIVE_GEOMETRY_EX`: exact capacity and logical sector size.
@@ -280,7 +281,18 @@ fn disk_facts(handle: HANDLE) -> DiskFacts {
         model,
         serial,
         media_type: media_type_of(bus, seek_penalty, removable),
+        kind: crate::win_parse::disk_kind_of(bus, seek_penalty, removable),
     }
+}
+
+/// What the disk at `device` (`\\.\PhysicalDriveN`) is, for decisions: solid
+/// state or not, external, virtual. `None` when it cannot be opened. Asked
+/// apart from the enumeration, which keeps only the words of
+/// [`DiskInfo::media_type`]; the drive answers from its descriptors, without
+/// reading the medium.
+pub fn disk_kind(device: &str) -> Option<own_backup_common::disk::DiskKind> {
+    let handle = open_query(device)?;
+    Some(disk_facts(handle.0).kind)
 }
 
 /// One partition as the partition manager describes it.

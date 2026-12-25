@@ -1,0 +1,18 @@
+[package]
+name = "own-backup-refresh"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+# SSD refresh, the window's «Обновление SSD» (PLAN §6в): which volumes are
+# offered, the speed check and the volume map, over the ssd-refresh library
+# copied into vendor/. No service here, so that it is tested on its own.
+[dependencies]
+own-backup-common = { workspace = true }
+serde = { workspace = true }
+tracing = { workspace = true }
+ssd-refresh = { path = "../../vendor/ssd-refresh" }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tempfile = "3"

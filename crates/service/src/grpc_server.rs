@@ -4884,6 +4884,163 @@ impl BackupService for BackupServiceImpl {
         }
         json_reply(&report)
     }
+
+    async fn ssd_refresh(&self, req: Request<JsonRequest>) -> Result<Response<JsonReply>, Status> {
+        use crate::ssd_refresh::{
+            activity_record, disk_kind, volume_name, volume_rows, EventDto, Request as Op,
+        };
+        check_auth(&req, &self.service_token)?;
+        // Windows for now (Linux, ext4: stage 5 of PLAN §6в); not on the boot
+        // medium, where nothing runs from the disks.
+        if !cfg!(windows) || own_backup_common::media_mode::is_media_mode() {
+            return Err(Status::unimplemented(
+                tr!("grpc_server.ssd_refresh_windows_only").into_owned(),
+            ));
+        }
+        let admin = cleanup_asker(&req).admin;
+        let op: Op = serde_json::from_str(&req.into_inner().json)
+            .map_err(|e| Status::invalid_argument(format!("ssd_refresh: {e}")))?;
+        // The check reads everyone's files and its report lists their paths.
+        // Another window learns only that it is not an administrator's.
+        if !admin {
+            if matches!(op, Op::State) {
+                return json_reply(&crate::ssd_refresh::StateReply {
+                    admin: false,
+                    running: None,
+                });
+            }
+            return Err(Status::permission_denied(
+                tr!("grpc_server.ssd_refresh_admin_only").into_owned(),
+            ));
+        }
+        let ssd = self.state.ssd.clone();
+        let named = |v: &str| {
+            volume_name(v).ok_or_else(|| {
+                Status::invalid_argument(
+                    tr!("grpc_server.ssd_refresh_no_volume", volume = v).into_owned(),
+                )
+            })
+        };
+        let blocking = |e: tokio::task::JoinError| Status::internal(e.to_string());
+        let volume = match op {
+            Op::State => return json_reply(&ssd.state()),
+            Op::Cancel => {
+                ssd.cancel();
+                return json_reply(&serde_json::json!({}));
+            }
+            Op::Last { volume } => {
+                let volume = named(&volume)?;
+                let last = tokio::task::spawn_blocking(move || {
+                    let id = own_backup_refresh::scan::volume_serial(std::path::Path::new(
+                        &format!("{volume}\\"),
+                    ));
+                    ssd.last(&volume, id)
+                })
+                .await
+                .map_err(blocking)?;
+                return json_reply(&last);
+            }
+            Op::Volumes => {
+                let disks = machine_disks().await?;
+                let rows = tokio::task::spawn_blocking(move || {
+                    ssd.volumes(volume_rows(&disks, &disk_kind))
+                })
+                .await
+                .map_err(blocking)?;
+                return json_reply(&rows);
+            }
+            Op::Scan { volume } => named(&volume)?,
+        };
+        let disks = machine_disks().await?;
+        let row = tokio::task::spawn_blocking(move || volume_rows(&disks, &disk_kind))
+            .await
+            .map_err(blocking)?
+            .into_iter()
+            .find(|r| r.volume == volume)
+            .ok_or_else(|| {
+                Status::not_found(
+                    tr!("grpc_server.ssd_refresh_no_volume", volume = volume).into_owned(),
+                )
+            })?;
+        if let Some(why) = row.unsuitable {
+            info!(%volume, ?why, "SSD check refused: the volume is not offered");
+            return Err(Status::failed_precondition(
+                tr!("grpc_server.ssd_refresh_unsuitable", volume = volume).into_owned(),
+            ));
+        }
+        let what = tr!("grpc_server.busy_ssd_check").into_owned();
+        let slot = self.reserve(&what, &volume).await?;
+        info!(%volume, "gRPC: SsdRefresh scan");
+        // A task of its own, not this call's: the check takes hours, and a
+        // window closed meanwhile drops the call — the check must still end
+        // in the activity and in the event a reopened window waits for.
+        let state = self.state.clone();
+        let task = tokio::spawn(async move {
+            let token = slot.cancel();
+            let events = state.events.clone();
+            let started = chrono::Utc::now();
+            let outcome = {
+                let (volume, token) = (volume.clone(), token.clone());
+                tokio::task::spawn_blocking(move || {
+                    let _slot = slot;
+                    let _awake = keep_awake(&what);
+                    ssd.scan(&volume, &|| token.is_cancelled(), &|e| {
+                        emit_engine(&events, "ssd_refresh", e)
+                    })
+                })
+                .await
+                .map_err(|e| e.to_string())
+            };
+            let result = match outcome {
+                Ok(Err(_busy)) => return Err(()),
+                Ok(Ok(r)) => r.map_err(|e| e.to_string()),
+                Err(e) => Err(e),
+            };
+            match &result {
+                Ok(last) => info!(
+                    %volume,
+                    status = %last.summary.status,
+                    files = last.summary.total_files,
+                    slow = last.summary.slow_files,
+                    "SSD check finished"
+                ),
+                Err(e) => tracing::error!(%volume, error = %e, "SSD check failed"),
+            }
+            let mut run = activity_record(&volume, started, &result, token.is_cancelled());
+            if let Err(e) = state.store.record_run(run.clone()) {
+                tracing::error!(error = %e, "the SSD check could not be recorded in the activity");
+            }
+            run.in_language(own_backup_common::lang::code());
+            let _ = state.events.send(Event {
+                kind: "finished".into(),
+                json: serde_json::to_string(&run).unwrap_or_default(),
+            });
+            emit_engine(
+                &state.events,
+                "ssd_refresh",
+                &EventDto::Finished {
+                    volume: volume.clone(),
+                    last: result.as_ref().ok().map(|l| l.brief()),
+                    error: result.as_ref().err().cloned().unwrap_or_default(),
+                },
+            );
+            Ok(result)
+        });
+        let result = match task.await.map_err(blocking)? {
+            Err(()) => {
+                return Err(Status::failed_precondition(
+                    tr!("grpc_server.ssd_refresh_busy").into_owned(),
+                ))
+            }
+            Ok(r) => r,
+        };
+        match result {
+            Ok(last) => json_reply(&last),
+            Err(e) => Err(Status::internal(
+                tr!("grpc_server.ssd_refresh_failed", error = e).into_owned(),
+            )),
+        }
+    }
 }
 
 /// Who asks for a cleanup: their SID and whether they may clean other users'

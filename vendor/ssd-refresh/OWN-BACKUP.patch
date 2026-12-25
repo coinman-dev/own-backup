@@ -49,7 +49,7 @@ index 7158bfa2da74aeae15dce54cdbca17e3b91fdcca..935e5ccc635e01dc64234d683d93cb55
 -    "gui/src-tauri"
 -]
 diff --git a/src/control.rs b/src/control.rs
-index e001e99c4e5923e079d0b267e2e35c4bdc592571..336c2e0282c5308ac76d3a5e1f2542ed0e46e46b 100644
+index e001e99c4e5923e079d0b267e2e35c4bdc592571..780c38aa5d3267e48f80eb8b10f4cc727973551d 100644
 --- a/src/control.rs
 +++ b/src/control.rs
 @@ -5,9 +5,11 @@
@@ -117,21 +117,23 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..336c2e0282c5308ac76d3a5e1f2542ed
  pub struct Control {
      key_paused: AtomicBool,
      stop: AtomicBool,
-@@ -85,6 +132,8 @@ pub struct Control {
+@@ -85,6 +132,9 @@ pub struct Control {
      reporter: Mutex<Option<ProgressReporter>>,
      confirmer: Mutex<Option<Confirmer>>,
      cli: AtomicBool,
 +    disk: Mutex<Option<DiskObserver>>,
 +    stage: AtomicU8,
++    round: AtomicU8,
  }
  
  impl Control {
-@@ -100,9 +149,38 @@ impl Control {
+@@ -100,9 +150,50 @@ impl Control {
              reporter: Mutex::new(None),
              confirmer: Mutex::new(None),
              cli: AtomicBool::new(false),
 +            disk: Mutex::new(None),
 +            stage: AtomicU8::new(stage_code(Stage::Find)),
++            round: AtomicU8::new(0),
          })
      }
  
@@ -162,10 +164,21 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..336c2e0282c5308ac76d3a5e1f2542ed
 +        self.stage.store(stage_code(stage), Ordering::Relaxed);
 +    }
 +
++    /// Own Backup: the round of scan step 3 that runs now (1, 2, or 3 after the wait), as
++    /// `ProgressUpdate::round` gives it; 0 in the other stages. Set with the stage, before the
++    /// reads of that round start.
++    pub fn round(&self) -> u8 {
++        self.round.load(Ordering::Relaxed)
++    }
++
++    pub(crate) fn set_round(&self, round: u8) {
++        self.round.store(round, Ordering::Relaxed);
++    }
++
      /// The command line calls this. Then `cli_note` shows its text.
      pub fn set_cli(&self) {
          self.cli.store(true, Ordering::Relaxed);
-@@ -204,6 +282,53 @@ mod tests {
+@@ -204,6 +295,53 @@ mod tests {
          lines
      }
  
@@ -247,7 +260,7 @@ index 92110838087c3f1d0aa596e6c6b1cbf3a34e4f56..38d3b818c59e8c90b8b3656343bb424c
              drop(writer);
              let text = std::fs::read_to_string(&path).unwrap();
 diff --git a/src/progress.rs b/src/progress.rs
-index 1d171683e64ee8df3d9f49f4afd533ec226ff272..d422fefd8acd6a4162facbe90f8b9b847038f598 100644
+index 1d171683e64ee8df3d9f49f4afd533ec226ff272..53ac16035a4d00cc8a27bf2e20b780a95927a9a2 100644
 --- a/src/progress.rs
 +++ b/src/progress.rs
 @@ -20,6 +20,16 @@ pub enum Phase {
@@ -267,16 +280,20 @@ index 1d171683e64ee8df3d9f49f4afd533ec226ff272..d422fefd8acd6a4162facbe90f8b9b84
  #[derive(Default)]
  struct Counters {
      files: AtomicU64,
-@@ -57,6 +67,8 @@ impl Progress {
+@@ -57,6 +67,12 @@ impl Progress {
          &self.inner.c.bytes
      }
      pub fn new(phase: Phase, total_files: u64, total_bytes: u64, ctl: Arc<Control>) -> Progress {
-+        // Own Backup: disk map events carry the stage that runs now.
++        // Own Backup: disk map events carry the stage that runs now, and the round of step 3.
 +        ctl.set_stage(stage_of(phase));
++        ctl.set_round(match phase {
++            Phase::Recheck(round) => round,
++            _ => 0,
++        });
          let inner = Arc::new(Inner {
              phase,
              total_files,
-@@ -156,13 +168,7 @@ impl Inner {
+@@ -156,13 +172,7 @@ impl Inner {
  
      fn report(&self, finished: bool) {
          let s = self.snapshot();
@@ -291,6 +308,26 @@ index 1d171683e64ee8df3d9f49f4afd533ec226ff272..d422fefd8acd6a4162facbe90f8b9b84
          self.ctl.report_progress(ProgressUpdate {
              stage,
              files_done: s.files,
+@@ -212,6 +222,19 @@ pub fn eta_secs(sec: f64, b: u64, total_b: u64, f: u64, total_f: u64) -> Option<
+ mod tests {
+     use super::eta_secs;
+ 
++    #[test]
++    fn each_display_sets_the_stage_and_round_that_disk_events_read() {
++        use super::{Phase, Progress};
++        use crate::control::{Control, Stage};
++        let ctl = Control::new(None);
++        let p = Progress::new(Phase::Recheck(3), 1, 1, ctl.clone());
++        assert_eq!((ctl.stage(), ctl.round()), (Stage::Recheck, 3));
++        p.finish();
++        let p = Progress::new(Phase::Scan, 1, 1, ctl.clone());
++        assert_eq!((ctl.stage(), ctl.round()), (Stage::Read, 0));
++        p.finish();
++    }
++
+     #[test]
+     fn eta_uses_bytes_when_total_is_known() {
+         // 25% of the bytes in 10 s: 30 s are left.
 diff --git a/src/reader.rs b/src/reader.rs
 index 4609b4d01d742bfa4f688beacd09b7decd488e83..48771c3c3289fc29dda48382d1bea58daefd859e 100644
 --- a/src/reader.rs
@@ -547,6 +584,57 @@ index 60a021578b88530438ab1422e76b6a669a61e8dc..9c8e3b8e6b57edefe8ae5e89c4a9042a
 +    // output of system tools.
      warnings
  }
+ 
+diff --git a/src/sys/windows/relocation.rs b/src/sys/windows/relocation.rs
+index f9e87b26cf78027a34300ee46624a79e146db88d..208a549d90a33742b2238d3cd17d33f6a80467f6 100644
+--- a/src/sys/windows/relocation.rs
++++ b/src/sys/windows/relocation.rs
+@@ -333,6 +333,46 @@ fn volume_bitmap(vol: &File, total: u64) -> io::Result<Vec<u8>> {
+     }
+ }
+ 
++/// Own Backup: which clusters of a volume are in use, for a disk map. Bit `i` (least significant
++/// bit first) of `bits` is cluster `i`, 1 = in use; cluster `i` starts at byte
++/// `i * cluster_bytes` of the volume, the unit of `Extent::physical`.
++#[derive(Clone, Debug, Default)]
++pub struct VolumeBitmap {
++    pub bits: Vec<u8>,
++    pub clusters: u64,
++    pub cluster_bytes: u64,
++}
++
++/// Own Backup: the volume bitmap (`FSCTL_GET_VOLUME_BITMAP`) of an NTFS volume, read through a
++/// read-only volume handle, as `Relocator` reads it. Administrator rights are needed.
++pub fn volume_usage(vol: &VolumeInfo) -> io::Result<VolumeBitmap> {
++    let handle = open_volume(vol, false)?;
++    let mut nd = [0u8; 256];
++    let mut ret = 0u32;
++    if unsafe {
++        DeviceIoControl(
++            raw(&handle),
++            FSCTL_GET_NTFS_VOLUME_DATA,
++            std::ptr::null(),
++            0,
++            nd.as_mut_ptr().cast(),
++            256,
++            &mut ret,
++            std::ptr::null_mut(),
++        )
++    } == 0
++    {
++        return Err(last_err());
++    }
++    let total = i64::from_le_bytes(nd[16..24].try_into().unwrap()) as u64;
++    let bits = volume_bitmap(&handle, total)?;
++    Ok(VolumeBitmap {
++        clusters: total.min(bits.len() as u64 * 8),
++        bits,
++        cluster_bytes: vol.block,
++    })
++}
++
+ /// How refresh moves data on this platform (shown before a refresh starts).
+ pub const MOVE_METHOD: &str = "FSCTL_MOVE_FILE, the NTFS defragmentation API";
  
 diff --git a/src/sys/windows/smart.rs b/src/sys/windows/smart.rs
 index ff4d3e344e0c4a2f67e64c50e497166eef266a8a..5e08a81244420e71db4831ed21b2c03ada7435e4 100644

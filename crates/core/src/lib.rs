@@ -552,15 +552,39 @@ pub struct CleanupSummary {
     pub items: Vec<own_backup_common::lang::Localized>,
 }
 
+/// What an SSD refresh did (`operation: "ssd_refresh"`, no job), as
+/// «Активность» shows it (PLAN §6в).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct SsdRefreshSummary {
+    /// `scan` — the speed check, which changes nothing; `refresh` later.
+    pub mode: String,
+    /// The volume: `C:`.
+    pub volume: String,
+    /// Files found, and of them measured and unreadable.
+    pub files: u64,
+    pub measured: u64,
+    pub errors: u64,
+    /// Slow in every read, their size, and the bytes that read slowly.
+    pub slow_files: u64,
+    pub slow_file_bytes: u64,
+    pub slow_bytes: u64,
+    /// Bytes read.
+    pub read_bytes: u64,
+}
+
 /// A single completed (or failed) run — feeds the dashboard and Activity.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct JobRun {
-    /// backup (also the default for old history) | verify | cleanup.
+    /// backup (also the default for old history) | verify | cleanup |
+    /// ssd_refresh.
     pub operation: String,
     pub verification: Option<own_backup_common::engine_dto::JobVerifySummary>,
     /// What a disk cleanup removed (`operation: "cleanup"`, no job).
     pub cleanup: Option<CleanupSummary>,
+    /// What an SSD refresh found or did (`operation: "ssd_refresh"`, no job).
+    pub ssd_refresh: Option<SsdRefreshSummary>,
     pub id: String,
     pub job_id: String,
     pub job_name: String,

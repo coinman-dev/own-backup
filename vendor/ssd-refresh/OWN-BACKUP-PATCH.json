@@ -5,7 +5,7 @@
       "before": "1ef2e236b1823e547b4fdf9feeb7afeab62037ee624c021fab4f15fafc77af3b"
     },
     "src/control.rs": {
-      "after": "80ebff40972dbe72470c53e2eb4e795194f709758bed23a8d32c025aa894872f",
+      "after": "47297a0c6ff3d1ab60cf267ab294e8f8e2aad203663fe087d20da08b42857ae9",
       "before": "bb746979f7f4e155622983b01be3a50f90953e8ba26aabba08288041bea262ea"
     },
     "src/csv.rs": {
@@ -13,7 +13,7 @@
       "before": "fbbadca3b64d6ac6b9404a2e5e95508c72260027a6090e043c048883fd653c61"
     },
     "src/progress.rs": {
-      "after": "6849f787b9de63f36c7d2789740b3c60e683b41eef670612a1400bf4c02a906f",
+      "after": "8ba888053c3d42b0f9f2d84884795ef8f9b29f31db14c33e4502baa5e5e676d1",
       "before": "68518b3d3278efe68c161ccc186772b7708ab562e81fcf4141ca0e27128b3f5b"
     },
     "src/reader.rs": {
@@ -31,6 +31,10 @@
     "src/sys/windows/access.rs": {
       "after": "6c74b37008d0586cb198e534ea3906dec52f11210ff56d2f14a0098930f90165",
       "before": "0b054b010c9df9c3779f9e4b71ea6415ca69c1aadac21450880b0b4456252e93"
+    },
+    "src/sys/windows/relocation.rs": {
+      "after": "6968e69c9acdef7b0bdc0cf3083781a7634228f74459599f11fd37557362ffe7",
+      "before": "2d62289a499f9437adf8aa4c6903fd48f3e49bcbe8ee611b75238c988c439a75"
     },
     "src/sys/windows/smart.rs": {
       "after": "810fa81237b8b7f949c235d2b1349ea7ea0ca2c640f1f17433cf55222b664f6b",
