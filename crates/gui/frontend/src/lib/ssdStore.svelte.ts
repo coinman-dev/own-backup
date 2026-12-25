@@ -16,7 +16,8 @@ export const ssd = $state({
   /** The check under way, this window's or not. */
   running: null as { volume: string; started_at: string; progress: SsdProgress | null } | null,
   /** «Проверить» was pressed here and the check has not started yet: it
-   *  waits for the machine's slot. */
+   *  waits for the machine's slot (half a minute at most, then the service
+   *  says what holds it). */
   waiting: null as string | null,
   cancelling: false,
   /** The last check of `selected`, with its slowest files. */
@@ -118,14 +119,17 @@ export async function startScan(volume: string): Promise<void> {
   }
 }
 
+/** Stop the check under way. Not offered while it waits for the slot: the
+ *  service's general stop would reach what holds the slot as well. */
 export async function stopScan(): Promise<void> {
+  if (!ssd.running) return;
   ssd.cancelling = true;
-  // Still waiting for its turn: only the slot's own stop reaches it.
-  if (!ssd.running) await api.cancelEngineOp().catch(() => {});
-  else await api.ssdCancel().catch((e) => (ssd.error = String(e)));
+  await api.ssdCancel().catch((e) => (ssd.error = String(e)));
 }
 
 let listening = false;
+/** An event came before the first state: one more ask is planned. */
+let askAgain = false;
 
 /** Heard for the whole life of the window, not only while the page is open:
  *  a check that ends while another section is shown must still end here. */
@@ -134,6 +138,21 @@ export async function listenSsd(): Promise<void> {
   listening = true;
   await listen<SsdEvent>('ssd-refresh-progress', (e) => {
     const ev = e.payload;
+    // Not an administrator's window: the page shows none of it, and asking
+    // for the state on every report would ask four times a second.
+    if (ssd.admin === false) return;
+    // The first answer is still on its way and may describe a moment before
+    // this event: ask again once it is in.
+    if (ssd.admin === null) {
+      if (!askAgain) {
+        askAgain = true;
+        void loadState().then(() => {
+          askAgain = false;
+          return loadState();
+        });
+      }
+      return;
+    }
     if (ev.phase === 'started') {
       ssd.waiting = null;
       ssd.running = { volume: ev.volume, started_at: ev.started_at, progress: null };

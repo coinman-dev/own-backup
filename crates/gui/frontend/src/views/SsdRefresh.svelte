@@ -111,6 +111,7 @@
   }
 
   function hint(): string {
+    if (!ssd.admin) return '';
     if (ssd.running && ssd.running.volume !== ssd.selected) return m.ssd_other_running({ volume: ssd.running.volume });
     if (ssd.waiting && !ssd.running) return m.ssd_stage_waiting();
     if (ssd.running) return stageText(ssd.running.progress);
@@ -335,11 +336,11 @@
         <div class="now">{countsText(ssd.running?.progress ?? null)}</div>
       {/if}
     </div>
-    {#if busy}
+    {#if ssd.running}
       <button class="btn danger" disabled={ssd.cancelling} onclick={stopScan}>
         {ssd.cancelling ? m.ssd_stopping() : m.ssd_stop()}
       </button>
-    {:else if ssd.admin}
+    {:else if ssd.admin && !ssd.waiting}
       <button
         class="btn green"
         disabled={!selectedRow || !!selectedRow.unsuitable}
