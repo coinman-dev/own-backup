@@ -291,7 +291,8 @@
             <div><span class="k">{m.ssd_res_measured()}</span><span class="v">{s.measured_files}</span></div>
             {#if s.skipped_files > 0}<div><span class="k">{m.ssd_res_skipped()}</span><span class="v">{s.skipped_files}</span></div>{/if}
             {#if s.in_use_files > 0}<div><span class="k">{m.ssd_res_in_use()}</span><span class="v">{s.in_use_files}</span></div>{/if}
-            {#if s.error_files > 0}<div><span class="k">{m.ssd_res_errors()}</span><span class="v">{s.error_files}</span></div>{/if}
+            <!-- `error_files` counts those in use too. -->
+            {#if s.error_files > s.in_use_files}<div><span class="k">{m.ssd_res_errors()}</span><span class="v">{s.error_files - s.in_use_files}</span></div>{/if}
             <div><span class="k">{m.ssd_res_slow()}</span><span class="v" class:bad={s.slow_files > 0}>{s.slow_files}</span></div>
             {#if s.slow_files > 0}<div><span class="k">{m.ssd_res_slow_size()}</span><span class="v">{formatBytes(s.slow_file_bytes)}</span></div>{/if}
             <div><span class="k">{m.ssd_res_read()}</span><span class="v">{formatBytes(s.read_bytes)}</span></div>
