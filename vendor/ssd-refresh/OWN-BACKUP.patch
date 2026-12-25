@@ -1,0 +1,633 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 7158bfa2da74aeae15dce54cdbca17e3b91fdcca..935e5ccc635e01dc64234d683d93cb55b68d9df9 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -8,38 +8,19 @@ readme = "README.md"
+ license = "MIT OR Apache-2.0"
+ keywords = ["ssd", "defrag", "ntfs", "ext4", "storage"]
+ categories = ["command-line-utilities", "filesystem"]
++# Own Backup: the library of ssd-refresh v1.2.1 (https://github.com/zenshay/ssd-refresh),
++# without its command line (src/main.rs, src/cli.rs, src/help.rs, src/bin/) and therefore
++# without `ctrlc`. sha2 0.10 instead of 0.11: the same Digest API, and no second sha2 family
++# in Cargo.lock. See README-OWN-BACKUP.md.
++repository = "https://github.com/zenshay/ssd-refresh"
++publish = false
+ 
+ [lib]
+ name = "ssd_refresh"
+ path = "src/lib.rs"
+ 
+-[[bin]]
+-name = "ssd-refresh"
+-path = "src/main.rs"
+-
+-[[bin]]
+-name = "refresh-test"
+-path = "src/bin/refresh-test.rs"
+-
+ [dependencies]
+-sha2 = "0.11"
+-ctrlc = "3"
++sha2 = "0.10"
+ 
+ [target.'cfg(unix)'.dependencies]
+ libc = "0.2"
+-
+-[profile.release]
+-lto = "thin"
+-codegen-units = 16
+-strip = true
+-
+-[profile.dev]
+-opt-level = 0
+-debug = 1
+-codegen-units = 16
+-
+-[workspace]
+-members = [
+-    ".",
+-    "gui/src-tauri"
+-]
+diff --git a/src/control.rs b/src/control.rs
+index e001e99c4e5923e079d0b267e2e35c4bdc592571..336c2e0282c5308ac76d3a5e1f2542ed0e46e46b 100644
+--- a/src/control.rs
++++ b/src/control.rs
+@@ -5,9 +5,11 @@
+ //!   Press Ctrl+C again to quit at once (safe: every move is atomic in the file system).
+ //! - Create the file `<output>.pause`: pause until it is deleted (handy for scripts).
+ 
++use crate::common::Layout;
++use crate::reader::ExtentTiming;
+ use std::io;
+ use std::path::PathBuf;
+-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+ use std::sync::{Arc, Mutex};
+ use std::time::{Duration, Instant};
+ 
+@@ -74,6 +76,51 @@ pub struct ProgressUpdate {
+ 
+ pub type ProgressReporter = Arc<dyn Fn(ProgressUpdate) + Send + Sync>;
+ 
++/// Own Backup: where on the volume the tool reads and moves data, for a disk map. Places are
++/// `Extent::physical` / `ExtentTiming::physical`: bytes from the start of the volume. `stage` is
++/// the stage of the progress display that runs at that moment.
++#[derive(Clone, Copy, Debug)]
++pub enum DiskEvent<'a> {
++    /// A measured read of one file starts. `layout` holds the places it reads.
++    ReadStarted { stage: Stage, layout: &'a Layout },
++    /// A measured read of one file finished: each timed piece with its place and verdict.
++    Read {
++        stage: Stage,
++        extents: &'a [ExtentTiming],
++    },
++    /// Refresh moved data of one file, fully or in part: its places before and after the move.
++    Moved {
++        before: &'a Layout,
++        after: &'a Layout,
++    },
++}
++
++/// Own Backup: receives [`DiskEvent`]s. Called on the thread that reads or moves (scan reads
++/// with several threads at once); it must return promptly and must not panic.
++pub type DiskObserver = Arc<dyn Fn(&DiskEvent<'_>) + Send + Sync>;
++
++fn stage_code(stage: Stage) -> u8 {
++    match stage {
++        Stage::Find => 0,
++        Stage::Read => 1,
++        Stage::Settle => 2,
++        Stage::Recheck => 3,
++        Stage::Refresh => 4,
++        Stage::Verify => 5,
++    }
++}
++
++fn stage_of_code(code: u8) -> Stage {
++    match code {
++        1 => Stage::Read,
++        2 => Stage::Settle,
++        3 => Stage::Recheck,
++        4 => Stage::Refresh,
++        5 => Stage::Verify,
++        _ => Stage::Find,
++    }
++}
++
+ pub struct Control {
+     key_paused: AtomicBool,
+     stop: AtomicBool,
+@@ -85,6 +132,8 @@ pub struct Control {
+     reporter: Mutex<Option<ProgressReporter>>,
+     confirmer: Mutex<Option<Confirmer>>,
+     cli: AtomicBool,
++    disk: Mutex<Option<DiskObserver>>,
++    stage: AtomicU8,
+ }
+ 
+ impl Control {
+@@ -100,9 +149,38 @@ impl Control {
+             reporter: Mutex::new(None),
+             confirmer: Mutex::new(None),
+             cli: AtomicBool::new(false),
++            disk: Mutex::new(None),
++            stage: AtomicU8::new(stage_code(Stage::Find)),
+         })
+     }
+ 
++    /// Own Backup: where [`DiskEvent`]s go. Without an observer the tool does not make them.
++    pub fn set_disk_observer(&self, observer: DiskObserver) {
++        *self.disk.lock().unwrap() = Some(observer);
++    }
++
++    /// Own Backup: true when an observer wants [`DiskEvent`]s.
++    pub fn wants_disk_events(&self) -> bool {
++        self.disk.lock().unwrap().is_some()
++    }
++
++    /// Own Backup: gives the event to the observer, without holding the registration lock.
++    pub fn disk_event(&self, event: &DiskEvent<'_>) {
++        let receiver = self.disk.lock().unwrap().clone();
++        if let Some(receiver) = receiver {
++            receiver(event);
++        }
++    }
++
++    /// Own Backup: the stage that runs now. Each progress display sets it when it starts.
++    pub fn stage(&self) -> Stage {
++        stage_of_code(self.stage.load(Ordering::Relaxed))
++    }
++
++    pub(crate) fn set_stage(&self, stage: Stage) {
++        self.stage.store(stage_code(stage), Ordering::Relaxed);
++    }
++
+     /// The command line calls this. Then `cli_note` shows its text.
+     pub fn set_cli(&self) {
+         self.cli.store(true, Ordering::Relaxed);
+@@ -204,6 +282,53 @@ mod tests {
+         lines
+     }
+ 
++    #[test]
++    fn disk_events_reach_only_a_registered_observer_and_carry_the_stage() {
++        let ctl = Control::new(None);
++        assert!(!ctl.wants_disk_events());
++        assert_eq!(ctl.stage(), Stage::Find);
++        let layout = Layout::default();
++        // Without an observer the event goes nowhere and nothing fails.
++        ctl.disk_event(&DiskEvent::ReadStarted {
++            stage: ctl.stage(),
++            layout: &layout,
++        });
++        let seen = Arc::new(Mutex::new(Vec::new()));
++        let sink = seen.clone();
++        ctl.set_disk_observer(Arc::new(move |e| {
++            let what = match e {
++                DiskEvent::ReadStarted { stage, .. } => format!("start {}", stage.as_str()),
++                DiskEvent::Read { stage, extents } => {
++                    format!("read {} {}", stage.as_str(), extents.len())
++                }
++                DiskEvent::Moved { .. } => "moved".to_string(),
++            };
++            sink.lock().unwrap().push(what);
++        }));
++        assert!(ctl.wants_disk_events());
++        for stage in [
++            Stage::Find,
++            Stage::Read,
++            Stage::Settle,
++            Stage::Recheck,
++            Stage::Refresh,
++            Stage::Verify,
++        ] {
++            ctl.set_stage(stage);
++            assert_eq!(ctl.stage(), stage);
++        }
++        ctl.set_stage(Stage::Recheck);
++        ctl.disk_event(&DiskEvent::Read {
++            stage: ctl.stage(),
++            extents: &[ExtentTiming::default()],
++        });
++        ctl.disk_event(&DiskEvent::Moved {
++            before: &layout,
++            after: &layout,
++        });
++        assert_eq!(*seen.lock().unwrap(), vec!["read recheck 1", "moved"]);
++    }
++
+     #[test]
+     fn cli_notes_show_only_on_the_command_line() {
+         let gui = Control::new(None);
+diff --git a/src/csv.rs b/src/csv.rs
+index 92110838087c3f1d0aa596e6c6b1cbf3a34e4f56..38d3b818c59e8c90b8b3656343bb424c6f97195e 100644
+--- a/src/csv.rs
++++ b/src/csv.rs
+@@ -243,7 +243,21 @@ mod lock_tests {
+             let count =
+                 usize::from(cut >= header.len() + first.len()) + usize::from(cut == all.len());
+             assert_eq!(read_all(&path).unwrap().len(), count, "read cut {cut}");
+-            let mut writer = CsvWriter::create(&path, &["path", "detail"], true).unwrap();
++            // Own Backup: on Linux the flock of the previous writer outlives its close for a
++            // moment when a parallel test spawns a process (the child holds the open file
++            // description until exec). Retry briefly instead of failing at random.
++            let mut writer = {
++                let mut tries = 0;
++                loop {
++                    match CsvWriter::create(&path, &["path", "detail"], true) {
++                        Err(e) if e.kind() == io::ErrorKind::WouldBlock && tries < 50 => {
++                            tries += 1;
++                            std::thread::sleep(std::time::Duration::from_millis(20));
++                        }
++                        other => break other.unwrap(),
++                    }
++                }
++            };
+             writer.row(["appended".into(), "complete".into()]).unwrap();
+             drop(writer);
+             let text = std::fs::read_to_string(&path).unwrap();
+diff --git a/src/progress.rs b/src/progress.rs
+index 1d171683e64ee8df3d9f49f4afd533ec226ff272..d422fefd8acd6a4162facbe90f8b9b847038f598 100644
+--- a/src/progress.rs
++++ b/src/progress.rs
+@@ -20,6 +20,16 @@ pub enum Phase {
+     Verify,
+ }
+ 
++fn stage_of(phase: Phase) -> Stage {
++    match phase {
++        Phase::Find => Stage::Find,
++        Phase::Scan => Stage::Read,
++        Phase::Recheck(_) => Stage::Recheck,
++        Phase::Refresh { .. } => Stage::Refresh,
++        Phase::Verify => Stage::Verify,
++    }
++}
++
+ #[derive(Default)]
+ struct Counters {
+     files: AtomicU64,
+@@ -57,6 +67,8 @@ impl Progress {
+         &self.inner.c.bytes
+     }
+     pub fn new(phase: Phase, total_files: u64, total_bytes: u64, ctl: Arc<Control>) -> Progress {
++        // Own Backup: disk map events carry the stage that runs now.
++        ctl.set_stage(stage_of(phase));
+         let inner = Arc::new(Inner {
+             phase,
+             total_files,
+@@ -156,13 +168,7 @@ impl Inner {
+ 
+     fn report(&self, finished: bool) {
+         let s = self.snapshot();
+-        let stage = match self.phase {
+-            Phase::Find => Stage::Find,
+-            Phase::Scan => Stage::Read,
+-            Phase::Recheck(_) => Stage::Recheck,
+-            Phase::Refresh { .. } => Stage::Refresh,
+-            Phase::Verify => Stage::Verify,
+-        };
++        let stage = stage_of(self.phase);
+         self.ctl.report_progress(ProgressUpdate {
+             stage,
+             files_done: s.files,
+diff --git a/src/reader.rs b/src/reader.rs
+index 4609b4d01d742bfa4f688beacd09b7decd488e83..48771c3c3289fc29dda48382d1bea58daefd859e 100644
+--- a/src/reader.rs
++++ b/src/reader.rs
+@@ -2,7 +2,7 @@
+ //! Only uncached reads measure the read time of each extent.
+ 
+ use crate::common::{Layout, Priority};
+-use crate::control::Control;
++use crate::control::{Control, DiskEvent};
+ use crate::sys::IoQueue;
+ use crate::sys::ReadHandle;
+ use sha2::{Digest, Sha256};
+@@ -310,6 +310,13 @@ pub fn read_file(
+     };
+     let end = align_up(size);
+     let segs = build_segments(layout, end, measure, &mut res);
++    // Own Backup: the disk map shows where a measured read goes.
++    if measure && ctl.wants_disk_events() {
++        ctl.disk_event(&DiskEvent::ReadStarted {
++            stage: ctl.stage(),
++            layout,
++        });
++    }
+ 
+     let chunk = opt.chunk as u64;
+     let mut chunks = Vec::new();
+@@ -435,6 +442,13 @@ pub fn read_file(
+     }
+     if measure {
+         mark_slow(&mut res.extents, opt);
++        // Own Backup: each timed piece with its place on the volume and its verdict.
++        if ctl.wants_disk_events() {
++            ctl.disk_event(&DiskEvent::Read {
++                stage: ctl.stage(),
++                extents: &res.extents,
++            });
++        }
+     }
+     res.sha256 = hasher.map(|h| h.finalize().into());
+     Ok(res)
+@@ -563,6 +577,95 @@ mod tests {
+         std::fs::remove_file(path).unwrap();
+     }
+ 
++    #[test]
++    fn measured_reads_tell_the_disk_observer_where_they_read() {
++        use crate::common::Extent;
++        use crate::control::DiskEvent;
++        use std::io::Write;
++        use std::sync::{Arc, Mutex};
++        let path = std::env::temp_dir().join(format!(
++            "ssd-reader-observer-{}.dat",
++            std::process::id()
++        ));
++        let bytes = vec![3u8; 12288];
++        let mut writer = std::fs::File::create(&path).unwrap();
++        writer.write_all(&bytes).unwrap();
++        writer.sync_all().unwrap();
++        drop(writer);
++        let layout = Layout {
++            known: true,
++            extents: vec![
++                Extent {
++                    logical: 0,
++                    len: 8192,
++                    physical: Some(1 << 20),
++                },
++                Extent {
++                    logical: 8192,
++                    len: 4096,
++                    physical: Some(5 << 20),
++                },
++            ],
++            ..Default::default()
++        };
++        let opt = ReadOptions {
++            chunk: 4096,
++            qd: 2,
++            ..Default::default()
++        };
++        type Places = Vec<(Option<u64>, u64)>;
++        for cached in [false, true] {
++            let ctl = Control::new(None);
++            let seen: Arc<Mutex<Vec<(String, Places)>>> = Arc::default();
++            let sink = seen.clone();
++            ctl.set_disk_observer(Arc::new(move |e| {
++                let entry = match e {
++                    DiskEvent::ReadStarted { stage, layout } => (
++                        format!("start {}", stage.as_str()),
++                        layout.extents.iter().map(|x| (x.physical, x.len)).collect(),
++                    ),
++                    DiskEvent::Read { stage, extents } => (
++                        format!("read {}", stage.as_str()),
++                        extents.iter().map(|x| (x.physical, x.bytes)).collect(),
++                    ),
++                    DiskEvent::Moved { .. } => ("moved".into(), vec![]),
++                };
++                sink.lock().unwrap().push(entry);
++            }));
++            ctl.set_stage(crate::control::Stage::Read);
++            let mut file = crate::sys::open_direct(&path).unwrap();
++            file.cached |= cached;
++            let mut queue = IoQueue::new(opt.qd, opt.chunk);
++            let res = read_file(
++                &mut queue,
++                &file,
++                bytes.len() as u64,
++                &layout,
++                true,
++                false,
++                &opt,
++                &ctl,
++            )
++            .unwrap();
++            let seen = seen.lock().unwrap().clone();
++            if file.cached {
++                // An unmeasured read says nothing about places on the disk.
++                assert!(seen.is_empty(), "{seen:?}");
++                continue;
++            }
++            let places = vec![(Some(1 << 20), 8192), (Some(5 << 20), 4096)];
++            assert_eq!(
++                seen,
++                vec![
++                    ("start read".to_string(), places.clone()),
++                    ("read read".to_string(), places)
++                ]
++            );
++            assert_eq!(res.extents.len(), 2);
++        }
++        std::fs::remove_file(path).unwrap();
++    }
++
+     #[test]
+     fn file_byte_count_includes_holes_without_alignment_padding() {
+         use crate::common::Extent;
+diff --git a/src/refresh/file.rs b/src/refresh/file.rs
+index 39401f7d562eaf4d8223763c6d75a3b73bdab6c0..61ac5fc56f3e6363be7d12caadb722ae2167b841 100644
+--- a/src/refresh/file.rs
++++ b/src/refresh/file.rs
+@@ -1,7 +1,7 @@
+ //! Per-file checks and moves. Mocks use the same operation order as the system adapter.
+ use super::{in_control_group, RefreshOptions, Row, Run};
+ use crate::common::{hex, Kind, Layout, Meta};
+-use crate::control::Control;
++use crate::control::{Control, DiskEvent};
+ use crate::reader::{read_file_confirmed, ReadOptions, ReadResult};
+ use crate::sys::ReadHandle;
+ use crate::sys::{self, MoveStats, Relocator};
+@@ -355,7 +355,7 @@ fn process_file<O: FileOps>(
+             row.detail = e.to_string();
+         }
+     }
+-    if let Err(error) = finish_move(ops, path, row, &mf, &data, &m1, complete) {
++    if let Err(error) = finish_move(ops, path, row, &mf, &data, &m1, complete, &move_layout, ctl) {
+         row.status = "VERIFY_FAILED".into();
+         row.meta_key.clear();
+         row.detail +=
+@@ -364,6 +364,7 @@ fn process_file<O: FileOps>(
+     Ok(())
+ }
+ 
++#[allow(clippy::too_many_arguments)]
+ fn finish_move<O: FileOps>(
+     ops: &mut O,
+     path: &Path,
+@@ -372,9 +373,16 @@ fn finish_move<O: FileOps>(
+     data: &O::Handle,
+     m1: &Meta,
+     complete: bool,
++    before: &Layout,
++    ctl: &Control,
+ ) -> io::Result<()> {
+     let m2 = ops.meta(mf)?;
+     let l2 = ops.layout(mf, &m2)?;
++    // Own Backup: the disk map shows where the data left and where it went, also after a
++    // partial or failed move that moved some of it.
++    if row.st.moved_bytes > 0 {
++        ctl.disk_event(&DiskEvent::Moved { before, after: &l2 });
++    }
+     row.ext_after = l2.on_disk().count();
+     let (post, first_slow) = ops.read(data, &m2, &l2)?;
+     row.after_mbps = post.mbps();
+diff --git a/src/refresh/file_tests.rs b/src/refresh/file_tests.rs
+index 7de621401a2b347f5e283cbe4247f218fe552674..2fcc441e86f3fca2bdd971f4e5c9f64a8642f4e0 100644
+--- a/src/refresh/file_tests.rs
++++ b/src/refresh/file_tests.rs
+@@ -558,3 +558,40 @@ fn safety_skips_can_be_retried_with_resume() {
+         assert!(!crate::refresh::FINAL.contains(&status), "{status}");
+     }
+ }
++
++/// Own Backup: the disk map learns where moved data left and where it went, and nothing when
++/// no data moved.
++#[test]
++fn moves_tell_the_disk_observer_the_places_before_and_after() {
++    use crate::control::DiskEvent;
++    use std::sync::Mutex;
++    for (fault, fast, enabled, expected, events) in [
++        (Fault::None, false, true, "OK", 1),
++        (Fault::MoveError, false, true, "MOVE_FAILED", 1),
++        (Fault::PartialMove, false, true, "PARTIAL", 1),
++        (Fault::Busy, false, true, "SKIP_BUSY", 0),
++        (Fault::None, true, true, "SKIP_FAST", 0),
++        (Fault::None, false, false, "DRYRUN", 0),
++    ] {
++        type Places = Vec<Option<u64>>;
++        let ctl = Control::new(None);
++        let seen: Arc<Mutex<Vec<(Places, Places)>>> = Arc::default();
++        let sink = seen.clone();
++        ctl.set_disk_observer(Arc::new(move |e| {
++            if let DiskEvent::Moved { before, after } = e {
++                let places = |l: &Layout| l.extents.iter().map(|x| x.physical).collect();
++                sink.lock().unwrap().push((places(before), places(after)));
++            }
++        }));
++        let mut mock = Mock::new(fault, ctl);
++        mock.fast = fast;
++        mock.enabled = enabled;
++        let row = execute(&mut mock, &options());
++        assert_eq!(row.status, expected, "{fault:?}");
++        let seen = seen.lock().unwrap();
++        assert_eq!(seen.len(), events, "{fault:?} {expected}");
++        if events == 1 {
++            assert_eq!(seen[0], (vec![Some(16384)], vec![Some(16384)]));
++        }
++    }
++}
+diff --git a/src/sys/windows/access.rs b/src/sys/windows/access.rs
+index 60a021578b88530438ab1422e76b6a669a61e8dc..9c8e3b8e6b57edefe8ae5e89c4a9042a1ee43cfc 100644
+--- a/src/sys/windows/access.rs
++++ b/src/sys/windows/access.rs
+@@ -100,20 +100,9 @@ pub fn refresh_warnings(v: &VolumeInfo) -> Vec<String> {
+             warnings.push(format!("Drive: {model} (SMART status: Healthy)"));
+         }
+     }
+-    // The root path ends with a backslash, for drive letters ("C:\") and folder mount points alike.
+-    let out = std::process::Command::new("vssadmin")
+-        .args(["list", "shadows", &format!("/for={}", v.root.display())])
+-        .output();
+-    match out {
+-        Ok(o) => {
+-            let s = String::from_utf8_lossy(&o.stdout);
+-            let n = s.matches("HarddiskVolumeShadowCopy").count();
+-            if n > 0 {
+-                warnings.push(format!("{} has {n} shadow copies (restore points). When the tool moves clusters, the shadow copies need more space. Windows can delete old restore points to get space.", volume_label(v)));
+-            }
+-        }
+-        Err(_) => warnings.push("could not list shadow copies (vssadmin failed).".into()),
+-    }
++    // Own Backup: no `vssadmin list shadows` here. The program counts the shadow copies of the
++    // volume through VSS itself and shows them before the refresh; it does not read the text
++    // output of system tools.
+     warnings
+ }
+ 
+diff --git a/src/sys/windows/smart.rs b/src/sys/windows/smart.rs
+index ff4d3e344e0c4a2f67e64c50e497166eef266a8a..5e08a81244420e71db4831ed21b2c03ada7435e4 100644
+--- a/src/sys/windows/smart.rs
++++ b/src/sys/windows/smart.rs
+@@ -122,49 +122,47 @@ pub fn check_smart(device: &str) -> DiskHealth {
+         }
+     } else {
+         // Fallback: Query NVMe SMART / Health Log Page (Log ID 2) via IOCTL_STORAGE_QUERY_PROPERTY
+-        #[repr(C)]
+-        struct NVME_QUERY {
+-            property_id: u32,
+-            query_type: u32,
+-            protocol_type: u32,
+-            data_type: u32,
+-            request_value: u32,
+-            request_sub_value: u32,
+-            offset: u32,
+-            length: u32,
+-            fixed_return: u32,
+-            reserved: [u32; 3],
+-        }
+-        let nvme_q = NVME_QUERY {
+-            property_id: 50, // StorageDeviceProtocolSpecificProperty
+-            query_type: 0,
+-            protocol_type: 3, // ProtocolTypeNvme
+-            data_type: 2,     // NVMeDataTypeLogPage
+-            request_value: 2, // SMART / Health Information
+-            request_sub_value: 0,
+-            offset: std::mem::size_of::<NVME_QUERY>() as u32,
+-            length: 512,
+-            fixed_return: 0,
+-            reserved: [0; 3],
+-        };
+-        let mut nvme_buf = [0u8; 1024];
++        //
++        // Own Backup: built as in the Windows documentation. One buffer serves as input and
++        // output: STORAGE_PROPERTY_QUERY up to AdditionalParameters (8 bytes), then
++        // STORAGE_PROTOCOL_SPECIFIC_DATA (40 bytes), then room for the 512-byte log. The log
++        // follows the protocol data, so ProtocolDataOffset = 40, and in the answer
++        // (STORAGE_PROTOCOL_DATA_DESCRIPTOR: Version, Size, then the protocol data at byte 8)
++        // the log starts at 8 + ProtocolDataOffset. The upstream query sent 48 bytes with no
++        // room for the log (Windows answers ERROR_INVALID_FUNCTION, so the status stayed
++        // Unknown and a failing NVMe drive was not refused) and read the answer 8 bytes early
++        // (zeros, so it would always say Healthy).
++        const PROTOCOL_DATA: usize = 8;
++        const PROTOCOL_DATA_LEN: usize = 40;
++        const LOG_LEN: usize = 512;
++        let mut nvme_buf = [0u8; PROTOCOL_DATA + PROTOCOL_DATA_LEN + LOG_LEN];
++        let put = |b: &mut [u8], at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
++        put(&mut nvme_buf, 0, 50); // PropertyId: StorageDeviceProtocolSpecificProperty
++        put(&mut nvme_buf, 4, 0); // QueryType: PropertyStandardQuery
++        put(&mut nvme_buf, 8, 3); // ProtocolType: ProtocolTypeNvme
++        put(&mut nvme_buf, 12, 2); // DataType: NVMeDataTypeLogPage
++        put(&mut nvme_buf, 16, 2); // ProtocolDataRequestValue: SMART / Health Information
++        put(&mut nvme_buf, 20, 0); // ProtocolDataRequestSubValue
++        put(&mut nvme_buf, 24, PROTOCOL_DATA_LEN as u32); // ProtocolDataOffset
++        put(&mut nvme_buf, 28, LOG_LEN as u32); // ProtocolDataLength
+         let mut nvme_ret = 0u32;
+         let nvme_ok = unsafe {
+             DeviceIoControl(
+                 h_phys,
+                 IOCTL_STORAGE_QUERY_PROPERTY,
+-                (&nvme_q as *const NVME_QUERY).cast(),
+-                std::mem::size_of::<NVME_QUERY>() as u32,
++                nvme_buf.as_ptr().cast(),
++                nvme_buf.len() as u32,
+                 nvme_buf.as_mut_ptr().cast(),
+                 nvme_buf.len() as u32,
+                 &mut nvme_ret,
+                 std::ptr::null_mut(),
+             )
+         };
+-        if nvme_ok != 0 && nvme_ret >= 48 {
++        if nvme_ok != 0 && nvme_ret as usize >= PROTOCOL_DATA + PROTOCOL_DATA_LEN {
+             let offset = u32::from_le_bytes(nvme_buf[24..28].try_into().unwrap_or([0; 4])) as usize;
+-            if offset > 0 && offset < nvme_buf.len() {
+-                let critical_warning = nvme_buf[offset];
++            let at = PROTOCOL_DATA + offset;
++            if offset > 0 && at < nvme_buf.len() && at < nvme_ret as usize {
++                let critical_warning = nvme_buf[at];
+                 if critical_warning != 0 {
+                     health.status = SmartStatus::Failing(format!(
+                         "NVMe controller reports critical warning flag (0x{:02X})",

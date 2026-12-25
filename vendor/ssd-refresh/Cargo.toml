@@ -1,0 +1,26 @@
+[package]
+name = "ssd-refresh"
+version = "1.2.1"
+edition = "2021"
+rust-version = "1.85"
+description = "File-level SSD refresh: find files whose old data reads slowly and let the file system rewrite them safely"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+keywords = ["ssd", "defrag", "ntfs", "ext4", "storage"]
+categories = ["command-line-utilities", "filesystem"]
+# Own Backup: the library of ssd-refresh v1.2.1 (https://github.com/zenshay/ssd-refresh),
+# without its command line (src/main.rs, src/cli.rs, src/help.rs, src/bin/) and therefore
+# without `ctrlc`. sha2 0.10 instead of 0.11: the same Digest API, and no second sha2 family
+# in Cargo.lock. See README-OWN-BACKUP.md.
+repository = "https://github.com/zenshay/ssd-refresh"
+publish = false
+
+[lib]
+name = "ssd_refresh"
+path = "src/lib.rs"
+
+[dependencies]
+sha2 = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

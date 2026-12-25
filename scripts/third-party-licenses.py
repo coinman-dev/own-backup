@@ -159,7 +159,11 @@ def rust_packages(target, programs):
         for d in nodes[i]['deps']:
             if any(k['kind'] in (None, 'normal') for k in d['dep_kinds']):
                 stack.append(d['pkg'])
-    for i in sorted(seen - ws, key=lambda i: (pk[i]['name'], pk[i]['version'])):
+    # A third-party copy kept as a workspace member (vendor/ssd-refresh, so that
+    # its tests run) is still third-party: only our own members are left out.
+    vendor = (REPO / 'vendor').resolve()
+    own = {i for i in ws if not Path(pk[i]['manifest_path']).resolve().is_relative_to(vendor)}
+    for i in sorted(seen - own, key=lambda i: (pk[i]['name'], pk[i]['version'])):
         p = pk[i]
         yield {
             'name': p['name'], 'version': p['version'], 'license': p.get('license') or '',

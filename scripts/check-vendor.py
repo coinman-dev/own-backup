@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate local compatibility copies (GTK3, binrw) against their original crate files."""
+"""Validate local copies (GTK3, binrw, ssd-refresh) against their original files."""
 import hashlib
 import json
 import argparse
@@ -11,6 +11,8 @@ repo = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--audit", action="store_true", help="also audit the original registry versions for new advisories")
 parser.add_argument("--cargo-audit", default="cargo-audit")
+parser.add_argument("--ssd-refresh-clone", type=Path,
+                    help="a clone of github.com/zenshay/ssd-refresh: also check the upstream hashes against its git objects")
 args = parser.parse_args()
 manifests = []
 def sha(data):
@@ -75,6 +77,53 @@ for name, version in [("glib", "0.18.5"), ("glib-macros", "0.18.5"), ("gtk3-macr
         assert sha(text.encode()) == original_hash, f"{name}/{file}: change exceeds the documented patch"
     print(f"{name} {version}: {len(originals)} upstream files, {len(changed)} checked changes")
 
+# ssd-refresh is a git source, not a crates.io crate, and its changes are too large
+# for inline replacements: the recorded patch is applied in reverse instead.
+SSD_REFRESH_CHANGED = {"Cargo.toml", "src/control.rs", "src/csv.rs", "src/progress.rs", "src/reader.rs",
+                       "src/refresh/file.rs", "src/refresh/file_tests.rs", "src/sys/windows/access.rs",
+                       "src/sys/windows/smart.rs"}
+root = repo / "vendor" / "ssd-refresh"
+manifest = json.loads((root / "OWN-BACKUP-PATCH.json").read_text())
+assert manifest["crate"] == "ssd-refresh" and manifest["version"] == "1.2.1"
+assert manifest["upstream_tag"] == "v1.2.1"
+assert manifest["upstream_commit"] == "0a55cfa37aae5e123adb9b63a6eb509cb160ab14"
+originals, changed = manifest["upstream_files"], manifest["changed_files"]
+actual = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
+own = {"OWN-BACKUP-PATCH.json", "OWN-BACKUP.patch", "README-OWN-BACKUP.md"}
+assert actual == set(originals) | own, f"ssd-refresh: unexpected files {sorted(actual ^ (set(originals) | own))}"
+assert set(changed) == SSD_REFRESH_CHANGED, "ssd-refresh: unexpected set of changed files"
+patch = (root / "OWN-BACKUP.patch").read_bytes()
+assert b"\r" not in patch, "ssd-refresh: the patch has CR bytes"
+headers = [line for line in patch.decode().split("\n") if line.startswith("diff --git ")]
+assert headers == [f"diff --git a/{f} b/{f}" for f in sorted(changed)], "ssd-refresh: the patch touches other files"
+assert b"\nnew file mode" not in patch and b"\ndeleted file mode" not in patch and b"\nrename " not in patch
+for file, original_hash in originals.items():
+    data = (root / file).read_bytes()
+    if file not in changed:
+        assert sha(data) == original_hash, f"ssd-refresh/{file}: unrecorded change"
+    else:
+        change = changed[file]
+        assert change["before"] == original_hash and sha(data) == change["after"], f"ssd-refresh/{file}: hash mismatch"
+with tempfile.TemporaryDirectory(prefix="own-backup-vendor-patch-") as folder:
+    for file in changed:
+        (Path(folder) / file).parent.mkdir(parents=True, exist_ok=True)
+        (Path(folder) / file).write_bytes((root / file).read_bytes())
+    (Path(folder) / "OWN-BACKUP.patch").write_bytes(patch)
+    subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "-R", "--whitespace=nowarn", "OWN-BACKUP.patch"],
+                   cwd=folder, check=True)
+    for file, change in changed.items():
+        assert sha((Path(folder) / file).read_bytes()) == change["before"], \
+            f"ssd-refresh/{file}: the change exceeds the recorded patch"
+if args.ssd_refresh_clone:
+    clone = ["git", "-C", str(args.ssd_refresh_clone), "-c", "core.autocrlf=false"]
+    tag = subprocess.run(clone + ["rev-parse", "v1.2.1^{commit}"], check=True, capture_output=True, text=True)
+    assert tag.stdout.strip() == manifest["upstream_commit"], "ssd-refresh: the clone's v1.2.1 is another commit"
+    for file, original_hash in originals.items():
+        blob = subprocess.run(clone + ["show", f"{manifest['upstream_commit']}:{file}"], check=True, capture_output=True)
+        assert sha(blob.stdout) == original_hash, f"ssd-refresh/{file}: not the upstream file"
+    print("ssd-refresh: upstream hashes match the clone")
+print(f"ssd-refresh 1.2.1: {len(originals)} upstream files, {len(changed)} changes match the recorded patch")
+
 if args.audit:
     # cargo-audit excludes path packages. Audit their real upstream identities
     # separately so a future advisory cannot disappear behind the local patch.
@@ -100,3 +149,4 @@ if args.audit:
             print("RUSTSEC-2024-0429: upstream advisory covered by the verified local fix")
     assert result.returncode == 0, result.stderr
     print("Original vendor versions: no additional advisories")
+    print("ssd-refresh: a git source, not in the RustSec database; review upstream changes when updating")

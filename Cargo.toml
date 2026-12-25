@@ -15,6 +15,9 @@ members = [
     "crates/shell",
     "crates/tc-plugin",
     "crates/cleanup",
+    # ssd-refresh 1.2.1, the library only, with local changes; provenance is
+    # checked by scripts/check-vendor.py. A member so that its tests run.
+    "vendor/ssd-refresh",
 ]
 resolver = "2"
 exclude = ["vendor/glib", "vendor/glib-macros", "vendor/gtk3-macros"]

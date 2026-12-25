@@ -1,0 +1,90 @@
+{
+  "changed_files": {
+    "Cargo.toml": {
+      "after": "a877857c59ae260efa99fff4dcd9ee6aebfd52721fbe0d0221512839fef48627",
+      "before": "1ef2e236b1823e547b4fdf9feeb7afeab62037ee624c021fab4f15fafc77af3b"
+    },
+    "src/control.rs": {
+      "after": "80ebff40972dbe72470c53e2eb4e795194f709758bed23a8d32c025aa894872f",
+      "before": "bb746979f7f4e155622983b01be3a50f90953e8ba26aabba08288041bea262ea"
+    },
+    "src/csv.rs": {
+      "after": "7c1af9f324788a3a26f6e6adf1e45868afc7ad633bf1060ab3022e8465a29e6c",
+      "before": "fbbadca3b64d6ac6b9404a2e5e95508c72260027a6090e043c048883fd653c61"
+    },
+    "src/progress.rs": {
+      "after": "6849f787b9de63f36c7d2789740b3c60e683b41eef670612a1400bf4c02a906f",
+      "before": "68518b3d3278efe68c161ccc186772b7708ab562e81fcf4141ca0e27128b3f5b"
+    },
+    "src/reader.rs": {
+      "after": "d3719f94a107a6d84603318616fd5c8a75f68cb7e1b858cb2c11d8a7438b77ff",
+      "before": "bec54ec4c5bfa3ea62a18e5e802e22ec2ed4651d27d36103ef693b92a225b043"
+    },
+    "src/refresh/file.rs": {
+      "after": "6e44a0fc9ba289fd2ab8b928415ff4603425cff0e9b5714db1112dc2ae5a184f",
+      "before": "0a8d5cc93168a2a169999d67b1bda19970a314cf63d10a03fb7795c5019991a5"
+    },
+    "src/refresh/file_tests.rs": {
+      "after": "6e27b72688cd6f523fe783bc0b4670125354db3172006f80f7ac92af76cd0652",
+      "before": "632f8702b1e444da0fd2ab2ffb1f66fb018a69f8b044ab7cae8765f2616f67dd"
+    },
+    "src/sys/windows/access.rs": {
+      "after": "6c74b37008d0586cb198e534ea3906dec52f11210ff56d2f14a0098930f90165",
+      "before": "0b054b010c9df9c3779f9e4b71ea6415ca69c1aadac21450880b0b4456252e93"
+    },
+    "src/sys/windows/smart.rs": {
+      "after": "810fa81237b8b7f949c235d2b1349ea7ea0ca2c640f1f17433cf55222b664f6b",
+      "before": "8f09192efcef0d123ceb0038fee27f8eb2ca0fa9e46458e4da95b566bcf1f821"
+    }
+  },
+  "crate": "ssd-refresh",
+  "omitted_src_files": [
+    "src/bin/refresh-test.rs",
+    "src/cli.rs",
+    "src/help.rs",
+    "src/main.rs"
+  ],
+  "patch": "OWN-BACKUP.patch",
+  "reason": "The library of ssd-refresh for the SSD refresh part of Own Backup. Command line removed (with ctrlc); sha2 0.10; NVMe SMART query fixed (upstream got ERROR_INVALID_FUNCTION and read the answer 8 bytes early); no vssadmin output parsing; an optional observer of places on the volume for the disk map; a flaky Linux test retries a busy lock. See README-OWN-BACKUP.md.",
+  "upstream_commit": "0a55cfa37aae5e123adb9b63a6eb509cb160ab14",
+  "upstream_files": {
+    "Cargo.toml": "1ef2e236b1823e547b4fdf9feeb7afeab62037ee624c021fab4f15fafc77af3b",
+    "LICENSE-APACHE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "LICENSE-MIT": "4ecfa84f783774b3fb8846b77d185c50c2c8ec479fb57b488343f2c4eafc2f65",
+    "src/common.rs": "b0361c39e20938f277395442ac9e1630dccefb230bf5e01148028c8276076f3e",
+    "src/control.rs": "bb746979f7f4e155622983b01be3a50f90953e8ba26aabba08288041bea262ea",
+    "src/csv.rs": "fbbadca3b64d6ac6b9404a2e5e95508c72260027a6090e043c048883fd653c61",
+    "src/gui_messages_tests.rs": "7e8552cb9b25d9422b6846ed6afe4e335716093414f12ade9e33ba49ec521f44",
+    "src/lib.rs": "27e41f8a589760b750aaa1dd4abd16652c6a5ae63d2eaada5ff28acab79b3d61",
+    "src/lifecycle_tests.rs": "1fa8f8b0d57a96279584f3ea330830bd394dee833b499e01a26bce81d1402841",
+    "src/outcome.rs": "595e0b25c34e58806d61ba86b1ce546acd2a7e97ff1a9af45645001823bdf554",
+    "src/output_lock.rs": "6d6b0860d03b07d8528e1f814b1dce58b1c8fe7080c1330ac378a4eb11659a10",
+    "src/progress.rs": "68518b3d3278efe68c161ccc186772b7708ab562e81fcf4141ca0e27128b3f5b",
+    "src/reader.rs": "bec54ec4c5bfa3ea62a18e5e802e22ec2ed4651d27d36103ef693b92a225b043",
+    "src/refresh.rs": "67ade539726d7640c9073354dbe934b996ce2435e62cf0677d903ccaa86b2572",
+    "src/refresh/file.rs": "0a8d5cc93168a2a169999d67b1bda19970a314cf63d10a03fb7795c5019991a5",
+    "src/refresh/file_tests.rs": "632f8702b1e444da0fd2ab2ffb1f66fb018a69f8b044ab7cae8765f2616f67dd",
+    "src/report.rs": "90ac6948d22bcd1b2df7fe78f0c060780828ce59479aaf90ff4556e1184161d4",
+    "src/scan.rs": "83b6ac04c1d59fbf6c665c51364afd876862711ae28a85d73a53e267ba227459",
+    "src/sys/linux.rs": "56d060437361b48fb39181f5ef87d53ad557feb3cc295e58bda66bdfc4c9ad08",
+    "src/sys/macos.rs": "f3cfee30fa2e001685fe3df6da69157bee053adaf3f1ecc3120b5ab06c45914c",
+    "src/sys/mod.rs": "9d5ea0254865b1cc1fada050238a80f28f26f6dae7a2eb8896dc5fda78c9f96f",
+    "src/sys/unix.rs": "d8d30e5c1456029d43949607ce99c60ac5acd12fb24352ac57a91403b81d09d6",
+    "src/sys/windows.rs": "d32b64249c26a0ea20ac809212adf2c78577ae134ca0414c512710e63298d904",
+    "src/sys/windows/access.rs": "0b054b010c9df9c3779f9e4b71ea6415ca69c1aadac21450880b0b4456252e93",
+    "src/sys/windows/files.rs": "2818fc000cd8261fdab00eebb795c3c09dbeadf2e3ae159542f0b43085951ef5",
+    "src/sys/windows/priority.rs": "713a9ea1c10d675a3afb12d8c7b486a807e0933ca0f19d526d4a27d2d18231a6",
+    "src/sys/windows/read_queue.rs": "6899206ad9dc4a7f475d6c813de0a1b283083b05c88b56c71235c40b63d7cfc1",
+    "src/sys/windows/relocation.rs": "2d62289a499f9437adf8aa4c6903fd48f3e49bcbe8ee611b75238c988c439a75",
+    "src/sys/windows/smart.rs": "8f09192efcef0d123ceb0038fee27f8eb2ca0fa9e46458e4da95b566bcf1f821",
+    "src/sys/windows/terminal.rs": "d62cf2edd9d7ed0a404cf149736a262c89cde2a8f01fb0696e158514d62ad8f5",
+    "src/sys/windows/volume_label.rs": "90fa57ce8b2a5639aad898e09aa8865a09c5e7a2a4a7478779a483f394fbeac1",
+    "src/sys/windows/volumes.rs": "9454464c6694b6ca25501fd6b1d8ba8853838afa7d6b6cdba97ac5dc6c277ac0",
+    "src/text.rs": "09afce91e27b1f4a6d436027007f8b6348e920c4d2eede6d40d4d8478d31295e",
+    "src/verify.rs": "c7cba43dbb85b5e93d2b16760dbaab030fc29141c15a20dde5d45c4055d0b316",
+    "src/verify/summary.rs": "198310e2f19c4b74ae933de1a2d76c46abf75dbfb20ec5809b6dd0187474fda3"
+  },
+  "upstream_repo": "https://github.com/zenshay/ssd-refresh",
+  "upstream_tag": "v1.2.1",
+  "version": "1.2.1"
+}
