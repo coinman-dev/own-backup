@@ -62,6 +62,15 @@
   --seg-used: rgba(91, 75, 214, 0.16);
   --seg-sel: rgba(91, 75, 214, 0.13);
   --hatch: rgba(56, 56, 74, 0.07);
+  /* «Обновление SSD»: the volume map's cells (views/SsdRefresh.svelte). */
+  --map-free: var(--track);
+  --map-used: #c6c1ea;
+  --map-ok: var(--info);
+  --map-check: var(--warning);
+  --map-slow: var(--error);
+  --map-moved: var(--success);
+  --map-still-slow: #8c1d1d;
+  --map-current: #20203a;
   /* Added to the lightness of a mapped source↔target pair (DiskMap, hsl): the
      pairs start at a dark 28 % green, drawn on a light card. */
   --pair-lift: 0%;
@@ -128,6 +137,14 @@
   --seg-used: rgba(124, 110, 245, 0.24);
   --seg-sel: rgba(124, 110, 245, 0.2);
   --hatch: rgba(255, 255, 255, 0.05);
+  --map-free: var(--track);
+  --map-used: #4a4572;
+  --map-ok: var(--info);
+  --map-check: var(--warning);
+  --map-slow: var(--error);
+  --map-moved: var(--success);
+  --map-still-slow: #b23a3a;
+  --map-current: #ffffff;
   --pair-lift: 24%;
 
   --overlay: rgba(4, 3, 12, 0.65);

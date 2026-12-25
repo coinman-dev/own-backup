@@ -59,6 +59,8 @@
     /** Not on the boot medium: «Очистка» — there is nothing of the
      *  person's to clean there. */
     installedOnly?: boolean;
+    /** Windows only for now: «Обновление SSD» (Linux is stage 5 of §6в). */
+    windowsOnly?: boolean;
   }
 
   // Icons from the design (Own Backup.dc.html), its <rect>/<circle> spelled
@@ -108,6 +110,14 @@
       installedOnly: true,
     },
     {
+      id: 'ssd',
+      label: m.nav_ssd,
+      // Плата SSD с двумя микросхемами памяти и контактами разъёма.
+      icon: rect(3, 6, 18, 12, 2) + rect(6, 9, 4.5, 5, 0.8) + rect(13.5, 9, 4.5, 5, 0.8) + 'M7 18v2M10 18v2M14 18v2M17 18v2',
+      installedOnly: true,
+      windowsOnly: true,
+    },
+    {
       id: 'settings',
       label: m.nav_settings,
       icon:
@@ -135,7 +145,7 @@
   </div>
 
   <ul class="nav-list">
-    {#each navItems.filter((i) => !i.installedOnly || !media.active) as item}
+    {#each navItems.filter((i) => (!i.installedOnly || !media.active) && (!i.windowsOnly || isWindows())) as item}
       <li>
         <button
           class="nav-item"

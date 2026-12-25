@@ -13,6 +13,7 @@
   import Tools from './views/Tools.svelte';
   import Activity from './views/Activity.svelte';
   import Cleanup from './views/Cleanup.svelte';
+  import SsdRefresh from './views/SsdRefresh.svelte';
   import Settings from './views/Settings.svelte';
   import About from './views/About.svelte';
   import UpdateAvailableModal from './components/UpdateAvailableModal.svelte';
@@ -45,7 +46,7 @@
   api
     .platformInfo()
     .then((p) => {
-      if (p.start_view === 'cleanup') currentView = 'cleanup';
+      if (p.start_view === 'cleanup' || p.start_view === 'ssd') currentView = p.start_view;
     })
     .catch(() => {});
 
@@ -180,6 +181,8 @@
         <Activity />
       {:else if currentView === 'cleanup'}
         <Cleanup />
+      {:else if currentView === 'ssd'}
+        <SsdRefresh />
       {:else if currentView === 'settings'}
         <Settings />
       {:else if currentView === 'about'}

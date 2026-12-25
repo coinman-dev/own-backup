@@ -1,0 +1,433 @@
+<script lang="ts">
+  // «Обновление SSD» (PLAN §6в): the speed check. It reads every file of a
+  // volume on an internal SSD and finds those that read slowly — old data
+  // whose cells have weakened. This release only checks; moving the slow
+  // files to a new place comes in the next one.
+  import { onMount } from 'svelte';
+  import { api } from '../lib/api';
+  import { m } from '../lib/paraglide/messages';
+  import { formatBytes, formatDate, formatDuration } from '../lib/format';
+  import { ssd, ssdMap, listenSsd, loadLast, loadState, loadVolumes, startScan, stopScan } from '../lib/ssdStore.svelte';
+  import type { SsdLastBrief, SsdProgress, SsdVolumeRow } from '../lib/types';
+  import SsdVolumeMap from '../components/SsdVolumeMap.svelte';
+
+  const FS: Record<string, string> = {
+    ntfs: 'NTFS', fat32: 'FAT32', ex_fat: 'exFAT', ext4: 'ext4', xfs: 'XFS', btrfs: 'Btrfs', re_fs: 'ReFS',
+  };
+  const fsName = (fs: string) => FS[fs] ?? fs;
+
+  onMount(() => {
+    void listenSsd();
+    void loadState().then(async () => {
+      if (!ssd.admin) return;
+      await loadVolumes();
+      if (ssd.selected && !ssd.running && !ssd.last) void loadLast(ssd.selected);
+    });
+  });
+
+  const busy = $derived(!!ssd.running || !!ssd.waiting);
+  const selectedRow = $derived(ssd.volumes?.find((v) => v.volume === ssd.selected) ?? null);
+
+  function pick(v: SsdVolumeRow) {
+    if (busy || v.unsuitable || ssd.selected === v.volume) return;
+    ssd.selected = v.volume;
+    ssd.last = null;
+    ssd.error = '';
+    void loadLast(v.volume);
+  }
+
+  function why(v: SsdVolumeRow): string {
+    switch (v.unsuitable) {
+      case 'no_disk': return m.ssd_why_no_disk();
+      case 'virtual': return m.ssd_why_virtual();
+      case 'external': return m.ssd_why_external();
+      case 'hdd': return m.ssd_why_hdd();
+      case 'unknown_type': return m.ssd_why_unknown_type();
+      case 'file_system': return m.ssd_why_file_system({ fs: fsName(v.file_system) });
+      default: return '';
+    }
+  }
+
+  function lastText(l: SsdLastBrief | null): string {
+    if (!l) return m.ssd_never();
+    const date = formatDate(l.finished_at);
+    if (l.status === 'stopped') return m.ssd_last_stopped({ date });
+    if (l.slow_files === 0) return m.ssd_last_clean({ date });
+    return m.ssd_last_slow({ date, count: l.slow_files, size: formatBytes(l.slow_file_bytes) });
+  }
+
+  function stageText(p: SsdProgress | null): string {
+    if (!p) return m.ssd_stage_starting();
+    switch (p.stage) {
+      case 'find': return m.ssd_stage_find();
+      case 'read': return m.ssd_stage_read();
+      case 'settle': return m.ssd_stage_settle();
+      case 'recheck': return p.round >= 3 ? m.ssd_stage_after_wait() : m.ssd_stage_recheck({ round: p.round });
+      default: return p.stage;
+    }
+  }
+
+  /** The counts under the stage: files, bytes, speed, what is left. */
+  function countsText(p: SsdProgress | null): string {
+    if (!p) return '';
+    const parts: string[] = [];
+    if (p.total_files === 0) parts.push(m.ssd_files_found({ count: p.files_done }));
+    else parts.push(m.ssd_files_done({ done: p.files_done, total: p.total_files }));
+    if (p.total_bytes > 0) parts.push(m.ssd_bytes_done({ done: formatBytes(p.bytes_done), total: formatBytes(p.total_bytes) }));
+    if (p.mbps > 0) parts.push(m.ssd_speed({ speed: Math.round(p.mbps) }));
+    if (p.eta_secs != null && p.eta_secs > 0) parts.push(m.ssd_eta({ time: formatDuration(p.eta_secs) }));
+    return parts.join(' · ');
+  }
+
+  function findingsText(p: SsdProgress | null): string {
+    if (!p) return '';
+    const parts: string[] = [];
+    if (p.stage === 'read') parts.push(m.ssd_count_check({ count: p.check }));
+    if (p.stage === 'recheck' || p.stage === 'settle') parts.push(m.ssd_count_slow({ count: p.slow }));
+    if (p.errors > 0) parts.push(m.ssd_count_errors({ count: p.errors }));
+    return parts.join(' · ');
+  }
+
+  const percent = $derived.by(() => {
+    const p = ssd.running?.progress;
+    if (!p) return null;
+    if (p.total_bytes > 0) return Math.min(100, (p.bytes_done / p.total_bytes) * 100);
+    if (p.total_files > 0) return Math.min(100, (p.files_done / p.total_files) * 100);
+    return null;
+  });
+
+  function healthText(status: string): string {
+    if (status === 'healthy') return m.ssd_health_healthy();
+    if (status === 'failing') return m.ssd_health_failing();
+    return m.ssd_health_unknown();
+  }
+
+  async function elevate() {
+    try {
+      await api.relaunchElevated('ssd');
+    } catch (e) {
+      ssd.error = String(e);
+    }
+  }
+
+  function hint(): string {
+    if (ssd.running && ssd.running.volume !== ssd.selected) return m.ssd_other_running({ volume: ssd.running.volume });
+    if (ssd.waiting && !ssd.running) return m.ssd_stage_waiting();
+    if (ssd.running) return stageText(ssd.running.progress);
+    if (!selectedRow || selectedRow.unsuitable) return m.ssd_pick_hint();
+    return m.ssd_ready_hint({ volume: selectedRow.volume });
+  }
+
+  const LEGEND = [
+    { state: 0, token: '--map-free', label: m.ssd_legend_free, key: null },
+    { state: 1, token: '--map-used', label: m.ssd_legend_used, key: 'used' },
+    { state: 2, token: '--map-ok', label: m.ssd_legend_ok, key: 'ok' },
+    { state: 3, token: '--map-check', label: m.ssd_legend_check, key: 'check' },
+    { state: 4, token: '--map-slow', label: m.ssd_legend_slow, key: 'slow' },
+  ] as const;
+
+  // `ssdMap` is not reactive: `ssd.mapTick` says it changed.
+  const showMap = $derived.by(() => {
+    void ssd.mapTick;
+    return ssdMap.volume !== '' && ssdMap.volume === ssd.selected && ssdMap.cells.length > 0;
+  });
+  const totals = $derived.by(() => {
+    void ssd.mapTick;
+    return ssdMap.totals ? { ...ssdMap.totals } : null;
+  });
+  const mapVolume = $derived.by(() => {
+    void ssd.mapTick;
+    return ssdMap.volume;
+  });
+  const cellBytes = $derived.by(() => {
+    void ssd.mapTick;
+    return ssdMap.cellBytes;
+  });
+</script>
+
+<div class="page">
+  <div class="scroll">
+    <div class="title-row">
+      <h1>{m.ssd_title()}</h1>
+      <span class="grow"></span>
+      {#if ssd.admin}
+        <button class="btn outline" disabled={ssd.loading || busy} onclick={() => loadVolumes()}>{m.ssd_refresh_list()}</button>
+      {/if}
+    </div>
+    <p class="lead">{m.ssd_lead()}</p>
+    <p class="lead later">{m.ssd_later()}</p>
+
+    {#if ssd.admin === false}
+      <div class="elevate">
+        <span>{m.ssd_elevate_hint()}</span>
+        <button class="files-btn" onclick={elevate}>{m.cl_elevate()}</button>
+      </div>
+    {/if}
+
+    {#if ssd.admin}
+      <div class="card table-card">
+        {#if !ssd.volumes}
+          <p class="muted pad">{m.ssd_loading()}</p>
+        {:else if ssd.volumes.length === 0}
+          <p class="muted pad">{m.ssd_no_volumes()}</p>
+        {:else}
+          <table class="vols">
+            <thead>
+              <tr>
+                <th class="radio"></th>
+                <th>{m.ssd_col_volume()}</th>
+                <th>{m.ssd_col_disk()}</th>
+                <th>{m.ssd_col_used()}</th>
+                <th>{m.ssd_col_last()}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each ssd.volumes as v (v.volume)}
+                <tr
+                  class:off={!!v.unsuitable}
+                  class:sel={ssd.selected === v.volume}
+                  onclick={() => pick(v)}
+                >
+                  <td class="radio">
+                    <input
+                      type="radio"
+                      name="ssd-volume"
+                      checked={ssd.selected === v.volume}
+                      disabled={!!v.unsuitable || busy}
+                      onchange={() => pick(v)}
+                    />
+                  </td>
+                  <td>
+                    <div class="vname">
+                      {v.volume}
+                      {#if v.label}<span class="label">{v.label}</span>{/if}
+                      {#if v.is_system}<span class="chip">{m.ssd_system()}</span>{/if}
+                    </div>
+                    <div class="sub">{fsName(v.file_system)}</div>
+                  </td>
+                  <td>
+                    {#each v.disks as d, i (i)}
+                      <div class="disk">{d.model || '—'}{#if d.media_type}<span class="sub"> · {d.media_type}</span>{/if}</div>
+                    {/each}
+                    {#if v.unsuitable}<div class="why">{why(v)}</div>{/if}
+                  </td>
+                  <td class="num">
+                    {m.ssd_used_of({ used: formatBytes(v.used_bytes), size: formatBytes(v.size_bytes) })}
+                  </td>
+                  <td class="last">{v.unsuitable ? '' : lastText(v.last)}</td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        {/if}
+      </div>
+
+      {#if !busy && selectedRow && !selectedRow.unsuitable && !ssd.last}
+        <div class="card warn">
+          <div class="cap">{m.ssd_warn_title()}</div>
+          <ul>
+            <li>{m.ssd_warn_readonly()}</li>
+            <li>{m.ssd_warn_time()}</li>
+            <li>{m.ssd_warn_exclusive()}</li>
+          </ul>
+        </div>
+      {/if}
+
+      {#if ssd.running && ssd.running.volume === ssd.selected}
+        {@const p = ssd.running.progress}
+        <div class="card progress">
+          <div class="stage">{stageText(p)}</div>
+          <div class="bar"><div style:width={percent == null ? '0%' : `${percent}%`}></div></div>
+          {#if countsText(p)}<div class="counts">{countsText(p)}</div>{/if}
+          {#if findingsText(p)}<div class="counts">{findingsText(p)}</div>{/if}
+        </div>
+      {/if}
+
+      {#if showMap}
+        <div class="card map-card">
+          <div class="map-head">
+            <span class="cap">{m.ssd_map_title({ volume: mapVolume })}</span>
+            <span class="grow"></span>
+            <span class="muted small">{m.ssd_map_cell({ size: formatBytes(cellBytes) })}</span>
+          </div>
+          <SsdVolumeMap tick={ssd.mapTick} live={!!ssd.running && ssd.running.volume === mapVolume} />
+          <div class="legend">
+            {#each LEGEND as l (l.state)}
+              <span class="item">
+                <i style:background={`var(${l.token})`}></i>
+                {l.label()}
+                {#if l.key && totals}<span class="muted">{formatBytes(totals[l.key])}</span>{/if}
+              </span>
+            {/each}
+            {#if ssd.running}
+              <span class="item"><i class="cur"></i>{m.ssd_legend_current()}</span>
+            {/if}
+          </div>
+          <p class="muted small note">{m.ssd_map_note()}</p>
+        </div>
+      {/if}
+
+      {#if ssd.last && ssd.last.volume === ssd.selected && !ssd.running}
+        {@const l = ssd.last}
+        {@const s = l.summary}
+        <div class="card result">
+          <div class="cap">{m.ssd_result_title({ volume: l.volume })}</div>
+          <div class="when">{m.ssd_result_when({ date: formatDate(l.finished_at), duration: formatDuration(l.duration_secs) })}</div>
+          {#if s.status === 'stopped'}<div class="banner warn">{m.ssd_result_stopped()}</div>{/if}
+          {#if s.health.status === 'failing'}
+            <div class="banner err">{m.ssd_failing_warn({ detail: s.health.detail })}</div>
+          {/if}
+          <div class="stats">
+            <div><span class="k">{m.ssd_res_files()}</span><span class="v">{s.total_files}</span></div>
+            <div><span class="k">{m.ssd_res_measured()}</span><span class="v">{s.measured_files}</span></div>
+            {#if s.skipped_files > 0}<div><span class="k">{m.ssd_res_skipped()}</span><span class="v">{s.skipped_files}</span></div>{/if}
+            {#if s.in_use_files > 0}<div><span class="k">{m.ssd_res_in_use()}</span><span class="v">{s.in_use_files}</span></div>{/if}
+            {#if s.error_files > 0}<div><span class="k">{m.ssd_res_errors()}</span><span class="v">{s.error_files}</span></div>{/if}
+            <div><span class="k">{m.ssd_res_slow()}</span><span class="v" class:bad={s.slow_files > 0}>{s.slow_files}</span></div>
+            {#if s.slow_files > 0}<div><span class="k">{m.ssd_res_slow_size()}</span><span class="v">{formatBytes(s.slow_file_bytes)}</span></div>{/if}
+            <div><span class="k">{m.ssd_res_read()}</span><span class="v">{formatBytes(s.read_bytes)}</span></div>
+            <div><span class="k">{m.ssd_res_threshold()}</span><span class="v">{m.ssd_speed({ speed: Math.round(s.threshold_mbps) })}</span></div>
+            <div>
+              <span class="k">{m.ssd_res_health()}</span>
+              <span class="v" class:bad={s.health.status === 'failing'} title={s.health.detail}>{healthText(s.health.status)}</span>
+            </div>
+          </div>
+          {#if s.fast_after_wait > 0}<p class="muted small">{m.ssd_fast_after_wait({ count: s.fast_after_wait })}</p>{/if}
+          {#if s.slow_files === 0 && s.status !== 'stopped'}
+            <p class="good">{m.ssd_none_slow()}</p>
+          {/if}
+          {#if s.slowest.length > 0}
+            <div class="cap top">{m.ssd_slowest()}</div>
+            <table class="slow">
+              <thead>
+                <tr>
+                  <th>{m.ssd_col_file()}</th>
+                  <th class="num">{m.ssd_col_size()}</th>
+                  <th class="num">{m.ssd_col_speed()}</th>
+                  <th class="num">{m.ssd_col_worst()}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each s.slowest as f, i (i)}
+                  <tr>
+                    <td class="path" title={f.path}>{f.path}</td>
+                    <td class="num">{formatBytes(f.size)}</td>
+                    <td class="num">{m.ssd_speed({ speed: f.mbps.toFixed(1) })}</td>
+                    <td class="num">{f.min_mbps != null ? m.ssd_speed({ speed: f.min_mbps.toFixed(1) }) : '—'}</td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          {/if}
+        </div>
+      {/if}
+    {/if}
+
+    {#if ssd.error}
+      <div class="banner err">{ssd.error}</div>
+    {/if}
+  </div>
+
+  <div class="footer">
+    <div class="hint">
+      {hint()}
+      {#if busy && ssd.running?.volume === ssd.selected && countsText(ssd.running?.progress ?? null)}
+        <div class="now">{countsText(ssd.running?.progress ?? null)}</div>
+      {/if}
+    </div>
+    {#if busy}
+      <button class="btn danger" disabled={ssd.cancelling} onclick={stopScan}>
+        {ssd.cancelling ? m.ssd_stopping() : m.ssd_stop()}
+      </button>
+    {:else if ssd.admin}
+      <button
+        class="btn green"
+        disabled={!selectedRow || !!selectedRow.unsuitable}
+        onclick={() => selectedRow && startScan(selectedRow.volume)}>{m.ssd_check()}</button
+      >
+    {/if}
+  </div>
+</div>
+
+<style>
+  .page { height: 100%; display: flex; flex-direction: column; }
+  .scroll { flex: 1; overflow: auto; padding: 30px 44px; display: flex; flex-direction: column; gap: 16px; }
+  .scroll > * { max-width: 1100px; }
+  .title-row { display: flex; align-items: center; gap: 16px; }
+  .title-row h1 { margin: 0; }
+  .grow { flex: 1; }
+  h1 { font-size: 24px; font-weight: 300; color: var(--head); }
+  .lead { font-size: 13px; color: var(--text-secondary); margin: 0; max-width: 900px; line-height: 1.5; }
+  .lead.later { margin-top: -8px; color: var(--text-muted); }
+  .elevate { display: flex; align-items: center; gap: 12px; padding: 8px 14px; font-size: 13px; color: var(--text); background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; max-width: 900px; }
+  .elevate span { flex: 1; }
+  .files-btn { background: transparent; border: 1px solid var(--border-strong); border-radius: 5px; padding: 2px 9px; font-size: 12px; color: var(--accent-text); cursor: pointer; font-family: var(--font); }
+  .files-btn:hover { background: var(--accent-soft); }
+  .card { border: 1px solid var(--border); border-radius: 8px; background: var(--card-bg); padding: 14px 18px; }
+  .table-card { padding: 4px 0; }
+  .pad { padding: 10px 18px; margin: 0; }
+  .muted { color: var(--text-muted); }
+  .small { font-size: 12px; }
+  .cap { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--text-muted); }
+  .cap.top { margin-top: 14px; margin-bottom: 6px; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; color: var(--text); }
+  th { text-align: left; font-weight: 600; font-size: 12px; color: var(--text-muted); padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  td { padding: 8px 10px; vertical-align: top; border-bottom: 1px solid var(--border); }
+  tbody tr:last-child td { border-bottom: none; }
+  .vols th:first-child, .vols td:first-child { padding-left: 18px; }
+  .vols tbody tr { cursor: pointer; }
+  .vols tbody tr:hover:not(.off) { background: var(--panel2); }
+  .vols tbody tr.sel { background: var(--accent-soft); }
+  .vols tbody tr.off { cursor: default; color: var(--text-muted); }
+  .radio { width: 28px; }
+  .radio input { margin: 2px 0 0; width: auto; }
+  .vname { font-weight: 600; color: var(--head); display: flex; align-items: center; gap: 8px; }
+  tr.off .vname { color: var(--text-muted); }
+  .label { font-weight: 400; color: var(--text); }
+  .chip { font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 10px; background: var(--info-soft); color: var(--info-text); border: 1px solid var(--info-line); }
+  .sub { font-size: 12px; color: var(--text-muted); }
+  .why { font-size: 12px; color: var(--warning-text); margin-top: 2px; }
+  .num { white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; }
+  th.num { text-align: right; }
+  .last { color: var(--text-secondary); }
+
+  .warn ul { margin: 8px 0 0; padding-left: 20px; font-size: 13px; line-height: 1.5; color: var(--text); display: flex; flex-direction: column; gap: 4px; }
+
+  .progress .stage { font-size: 14px; font-weight: 600; color: var(--head); }
+  .progress .bar { margin: 10px 0 8px; height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; }
+  .progress .bar > div { height: 100%; background: var(--primary); border-radius: 3px; transition: width .25s linear; }
+  .counts { font-size: 13px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+
+  .map-head { display: flex; align-items: center; margin-bottom: 10px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 12px; color: var(--text); margin-top: 6px; }
+  .legend .item { display: inline-flex; align-items: center; gap: 6px; }
+  .legend i { width: 11px; height: 11px; border-radius: 2px; display: inline-block; }
+  .legend i.cur { background: var(--map-current); animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0.2; } }
+  .note { margin: 8px 0 0; }
+
+  .when { font-size: 13px; color: var(--text-secondary); margin: 4px 0 10px; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px 18px; font-size: 13px; }
+  .stats > div { display: flex; flex-direction: column; gap: 2px; }
+  .stats .k { color: var(--text-muted); font-size: 12px; }
+  .stats .v { color: var(--head); font-weight: 600; }
+  .stats .v.bad { color: var(--error-text); }
+  .good { font-size: 13px; color: var(--success-text); margin: 12px 0 0; }
+  .slow .path { max-width: 0; width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+  .slow th:first-child, .slow td:first-child { padding-left: 0; }
+  .banner { padding: 10px 14px; font-size: 13px; border-radius: 8px; overflow-wrap: anywhere; margin-bottom: 10px; }
+  .banner.err { color: var(--error-text); background: var(--error-soft); border: 1px solid var(--error-line); }
+  .banner.warn { color: var(--warning-text); background: var(--warning-soft); border: 1px solid var(--warning-line); }
+
+  .hint { flex: 1; min-width: 0; font-size: 13px; color: var(--text-secondary); }
+  .hint .now { margin-top: 3px; font-size: 12px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .btn { border-radius: 6px; padding: 10px 24px; font-size: 14px; font-weight: 600; font-family: var(--font); cursor: pointer; border: 1px solid transparent; transition: background-color .15s ease; }
+  .btn:disabled { opacity: .45; cursor: default; }
+  .btn.outline { background: transparent; border-color: var(--primary); color: var(--accent-text); padding: 7px 18px; }
+  .btn.outline:hover:not(:disabled) { background: var(--accent-soft); }
+  .btn.green { background: var(--green); color: #fff; }
+  .btn.green:hover:not(:disabled) { background: var(--green-hover); }
+  .btn.danger { background: transparent; border-color: var(--error); color: var(--error-text); }
+  .btn.danger:hover:not(:disabled) { background: var(--error-soft); }
+</style>

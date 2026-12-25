@@ -350,6 +350,7 @@ export type ViewName =
   | 'tools'
   | 'activity'
   | 'cleanup'
+  | 'ssd'
   | 'settings'
   | 'about';
 
@@ -528,6 +529,8 @@ export interface JobRun {
   verification?: JobVerifySummary | null;
   /** What a disk cleanup removed (`operation: 'cleanup'`). */
   cleanup?: CleanupSummary | null;
+  /** What an SSD check found (`operation: 'ssd_refresh'`). */
+  ssd_refresh?: SsdRefreshSummary | null;
   id: string;
   job_id: string;
   job_name: string;
@@ -1523,4 +1526,169 @@ export interface UpdateCheckResult {
   current_version: string;
   latest_version?: string;
   release_url?: string;
+}
+
+// --- «Обновление SSD» (service/src/ssd_refresh.rs, crates/refresh) ---------
+
+/** Why a volume is not offered; checked in this order. */
+export type SsdUnsuitable = 'no_disk' | 'virtual' | 'external' | 'hdd' | 'unknown_type' | 'file_system';
+
+export interface SsdDiskRow {
+  number: number | null;
+  model: string;
+  /** "NVMe SSD", "SATA HDD" — for showing. */
+  media_type: string;
+}
+
+export interface SsdLastBrief {
+  finished_at: string;
+  /** `completed` | `stopped`. */
+  status: string;
+  total_files: number;
+  slow_files: number;
+  slow_file_bytes: number;
+}
+
+export interface SsdVolumeRow {
+  /** `C:`. */
+  volume: string;
+  label: string;
+  file_system: string;
+  size_bytes: number;
+  used_bytes: number;
+  is_system: boolean;
+  disks: SsdDiskRow[];
+  unsuitable: SsdUnsuitable | null;
+  last: SsdLastBrief | null;
+}
+
+/** `find`, `read`, `settle` (the wait between rounds), `recheck`. */
+export type SsdStage = 'find' | 'read' | 'settle' | 'recheck' | string;
+
+export interface SsdProgress {
+  stage: SsdStage;
+  /** Step 3's round: 1, 2, or 3 after the wait; 0 elsewhere. */
+  round: number;
+  files_done: number;
+  /** 0 while the files are still being found. */
+  total_files: number;
+  bytes_done: number;
+  total_bytes: number;
+  mbps: number;
+  eta_secs: number | null;
+  /** Step 2: files on the check list so far. Step 3: slow so far. */
+  check: number;
+  slow: number;
+  errors: number;
+}
+
+/** Bytes of the volume in each state of the map. */
+export interface SsdMapTotals {
+  used: number;
+  ok: number;
+  check: number;
+  slow: number;
+  moved: number;
+  still_slow: number;
+}
+
+/** The whole map: one digit per cell, 0 free … 6 still slow. */
+export interface SsdMapSnapshot {
+  cells: string;
+  cell_bytes: number;
+  volume_bytes: number;
+  /** Cells being read now. */
+  current: number[];
+  totals: SsdMapTotals;
+  /** The last changes it already shows: those up to it are dropped. */
+  seq: number;
+}
+
+/** The cells changed since the last report: `[cell, state]`. */
+export interface SsdMapChanges {
+  changes: [number, number][];
+  current: number[];
+  totals: SsdMapTotals;
+  /** 1, 2, 3… in order. */
+  seq: number;
+}
+
+export interface SsdSlowFile {
+  path: string;
+  size: number;
+  mbps: number;
+  min_mbps: number | null;
+  slow_bytes: number;
+  /** Round 3: `false` — fast again after the wait. */
+  after_wait_slow: boolean | null;
+}
+
+export interface SsdHealth {
+  /** `healthy`, `failing`, `unknown`. */
+  status: string;
+  /** The drive's or the system's words, English. */
+  detail: string;
+  model: string;
+}
+
+export interface SsdScanSummary {
+  status: string;
+  total_files: number;
+  measured_files: number;
+  skipped_files: number;
+  error_files: number;
+  in_use_files: number;
+  gone_files: number;
+  slow_files: number;
+  slow_file_bytes: number;
+  slow_bytes: number;
+  fast_after_wait: number;
+  still_slow_after_wait: number;
+  read_bytes: number;
+  slowest: SsdSlowFile[];
+  threshold_mbps: number;
+  health: SsdHealth;
+}
+
+export interface SsdLastScan {
+  volume: string;
+  volume_id: number;
+  started_at: string;
+  finished_at: string;
+  duration_secs: number;
+  report: string;
+  summary: SsdScanSummary;
+}
+
+export interface SsdRunning {
+  volume: string;
+  started_at: string;
+  progress: SsdProgress;
+  map: SsdMapSnapshot;
+}
+
+export interface SsdState {
+  /** An administrator's window: only one may check. */
+  admin: boolean;
+  running: SsdRunning | null;
+}
+
+/** `ssd-refresh-progress`. */
+export type SsdEvent =
+  | { phase: 'started'; volume: string; started_at: string; map: SsdMapSnapshot }
+  | { phase: 'progress'; volume: string; progress: SsdProgress; map: SsdMapChanges }
+  | { phase: 'finished'; volume: string; last: SsdLastBrief | null; error: string };
+
+/** What an SSD check found, in «Активность» (`operation: 'ssd_refresh'`). */
+export interface SsdRefreshSummary {
+  /** `scan` — the speed check. */
+  mode: string;
+  volume: string;
+  files: number;
+  measured: number;
+  errors: number;
+  slow_files: number;
+  slow_file_bytes: number;
+  slow_bytes: number;
+  read_bytes: number;
 }

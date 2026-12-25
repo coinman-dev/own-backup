@@ -1,0 +1,169 @@
+// «Обновление SSD»: the volumes, the check under way with its map, the last
+// result — kept while the window is open, so going to another section and
+// back loses nothing. A check outlives the window: one that opens in the
+// middle of it asks the service for the whole map (`state`).
+import { listen } from '@tauri-apps/api/event';
+import { api } from './api';
+import type { SsdEvent, SsdLastScan, SsdMapSnapshot, SsdMapTotals, SsdProgress, SsdVolumeRow } from './types';
+
+export const ssd = $state({
+  /** The window is an administrator's; `null` until the service said. */
+  admin: null as boolean | null,
+  volumes: null as SsdVolumeRow[] | null,
+  loading: false,
+  /** The volume whose check or result is shown. */
+  selected: null as string | null,
+  /** The check under way, this window's or not. */
+  running: null as { volume: string; started_at: string; progress: SsdProgress | null } | null,
+  /** «Проверить» was pressed here and the check has not started yet: it
+   *  waits for the machine's slot. */
+  waiting: null as string | null,
+  cancelling: false,
+  /** The last check of `selected`, with its slowest files. */
+  last: null as SsdLastScan | null,
+  error: '',
+  /** Bumped when `ssdMap` changed: the map is not reactive cell by cell. */
+  mapTick: 0,
+});
+
+/** The map: up to 16384 cells, one state each (0 free … 6 still slow).
+ *  Kept after the check ends, until another starts. */
+export const ssdMap = {
+  volume: '',
+  cells: new Uint8Array(0),
+  cellBytes: 0,
+  volumeBytes: 0,
+  current: [] as number[],
+  totals: null as SsdMapTotals | null,
+  /** The last changes applied. */
+  seq: 0,
+};
+
+function setMap(volume: string, snap: SsdMapSnapshot): void {
+  const cells = new Uint8Array(snap.cells.length);
+  for (let i = 0; i < cells.length; i++) cells[i] = snap.cells.charCodeAt(i) - 48;
+  Object.assign(ssdMap, {
+    volume,
+    cells,
+    cellBytes: snap.cell_bytes,
+    volumeBytes: snap.volume_bytes,
+    current: snap.current,
+    totals: snap.totals,
+    seq: snap.seq,
+  });
+  ssd.mapTick++;
+}
+
+export async function loadVolumes(): Promise<void> {
+  ssd.loading = true;
+  try {
+    ssd.volumes = await api.ssdVolumes();
+    if (!ssd.selected || !ssd.volumes.some((v) => v.volume === ssd.selected)) {
+      ssd.selected = ssd.volumes.find((v) => !v.unsuitable)?.volume ?? null;
+    }
+  } catch (e) {
+    ssd.error = String(e);
+  } finally {
+    ssd.loading = false;
+  }
+}
+
+export async function loadLast(volume: string): Promise<void> {
+  try {
+    const last = await api.ssdLast(volume);
+    if (ssd.selected === volume) ssd.last = last;
+  } catch (e) {
+    ssd.error = String(e);
+  }
+}
+
+let asking: Promise<void> | null = null;
+
+/** The check under way, with its whole map. */
+export function loadState(): Promise<void> {
+  asking ??= api
+    .ssdState()
+    .then((s) => {
+      ssd.admin = s.admin;
+      if (s.running) {
+        ssd.running = { volume: s.running.volume, started_at: s.running.started_at, progress: s.running.progress };
+        ssd.selected = s.running.volume;
+        setMap(s.running.volume, s.running.map);
+      } else {
+        ssd.running = null;
+      }
+    })
+    .catch((e) => {
+      ssd.error = String(e);
+    })
+    .finally(() => {
+      asking = null;
+    });
+  return asking;
+}
+
+/** Check `volume`; returns when the check ends. */
+export async function startScan(volume: string): Promise<void> {
+  ssd.error = '';
+  ssd.selected = volume;
+  ssd.waiting = volume;
+  ssd.cancelling = false;
+  try {
+    const last = await api.ssdScan(volume);
+    if (ssd.selected === volume) ssd.last = last;
+  } catch (e) {
+    ssd.error = String(e);
+  } finally {
+    ssd.waiting = null;
+  }
+}
+
+export async function stopScan(): Promise<void> {
+  ssd.cancelling = true;
+  // Still waiting for its turn: only the slot's own stop reaches it.
+  if (!ssd.running) await api.cancelEngineOp().catch(() => {});
+  else await api.ssdCancel().catch((e) => (ssd.error = String(e)));
+}
+
+let listening = false;
+
+/** Heard for the whole life of the window, not only while the page is open:
+ *  a check that ends while another section is shown must still end here. */
+export async function listenSsd(): Promise<void> {
+  if (listening) return;
+  listening = true;
+  await listen<SsdEvent>('ssd-refresh-progress', (e) => {
+    const ev = e.payload;
+    if (ev.phase === 'started') {
+      ssd.waiting = null;
+      ssd.running = { volume: ev.volume, started_at: ev.started_at, progress: null };
+      ssd.selected = ev.volume;
+      ssd.last = null;
+      setMap(ev.volume, ev.map);
+    } else if (ev.phase === 'progress') {
+      if (!ssd.running || ssd.running.volume !== ev.volume || ssdMap.volume !== ev.volume) {
+        // Opened in the middle of a check this window did not see start.
+        void loadState();
+        return;
+      }
+      ssd.running.progress = ev.progress;
+      // Changes the map already shows (it came from `state` after them).
+      if (ev.map.seq <= ssdMap.seq) return;
+      for (const [cell, state] of ev.map.changes) {
+        if (cell < ssdMap.cells.length) ssdMap.cells[cell] = state;
+      }
+      ssdMap.current = ev.map.current;
+      ssdMap.totals = ev.map.totals;
+      ssdMap.seq = ev.map.seq;
+      ssd.mapTick++;
+    } else if (ev.phase === 'finished') {
+      ssd.running = null;
+      ssd.cancelling = false;
+      ssdMap.current = [];
+      ssd.mapTick++;
+      if (ev.error) ssd.error = ev.error;
+      void loadVolumes();
+      if (ssd.selected === ev.volume) void loadLast(ev.volume);
+    }
+  });
+}
