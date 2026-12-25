@@ -1536,7 +1536,7 @@
   "ssd_failing_warn": "The disk reports a failure ({detail}). Make a backup first: refreshing the data will not help such a disk.",
   "ssd_none_slow": "No slow files found — the volume needs no refresh.",
   "ssd_none_slow_read": "None of the files read is slow.",
-  "ssd_fast_after_wait": "Files that read fast after the pause: {count}. Their slow reads may have been chance; they are not counted as slow.",
+  "ssd_fast_after_wait": "Of the slow files, read fast after the pause: {count}. Their slow reads may have been chance — another program using the disk, for example.",
   "ssd_slowest": "The slowest files",
   "ssd_col_file": "File",
   "ssd_col_size": "Size",

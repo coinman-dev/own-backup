@@ -58,9 +58,9 @@ Changes (2026-12-25):
   the small ones, so that the speed of the disk without other reads is known.
   `ScanOptions::mixed_order` reads the files of step 2 in a mixed order instead
   of folder after folder: the time per file differs a hundred times between
-  folders (measured on a system volume: an antivirus program checks files when
-  they are opened), and only a fair sample tells the time left. Zero and false
-  are the upstream behaviour. What is read, and the verdicts, are not changed.
+  folders (measured on a system volume; most likely an antivirus program checks
+  files when they are opened), and only a fair sample tells the time left. Zero
+  and false are the upstream behaviour. What is read, and the verdicts, are not changed.
 - `src/sys/windows/relocation.rs`: `volume_usage` and `VolumeBitmap` — the
   volume bitmap that `Relocator` already reads, made public for the disk map
   (which clusters are in use before the scan reads anything).

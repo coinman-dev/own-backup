@@ -13,9 +13,9 @@
 //! the pace they go at once the small ones are done). What is left of each is
 //! multiplied by its price, with the lanes working side by side as in the
 //! library. A price holds for the files ahead only because the library reads
-//! them in a mixed order: folder after folder, files an antivirus program
-//! checks when they are opened (60 ms each in System32) came in one row, and
-//! foretold ten minutes for the one that was left.
+//! them in a mixed order: folder after folder, files that took 60 ms each to
+//! open came in one row (System32; most likely an antivirus program checks
+//! them), and foretold ten minutes for the one that was left.
 //!
 //! Step 3 is counted in before it starts, from the files already on
 //! its list. The number shown then follows the estimate smoothly.
