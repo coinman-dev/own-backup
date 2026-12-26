@@ -310,10 +310,11 @@
                   <td>
                     <div class="vname">
                       {v.volume}
-                      {#if v.label}<span class="label">{v.label}</span>{/if}
+                      {#if v.label && isWindows()}<span class="label">{v.label}</span>{/if}
                       {#if v.is_system}<span class="chip">{m.ssd_system()}</span>{/if}
                     </div>
-                    <div class="sub">{fsName(v)}{#if v.also.length}{` · ${m.ssd_also_mounted({ places: v.also.join(', ') })}`}{/if}</div>
+                    <!-- A mount point is long and often ends with the label: it has a line of its own. -->
+                    <div class="sub">{#if v.label && !isWindows()}<span class="label">{v.label}</span>{' '}{/if}{fsName(v)}{#if v.also.length}{` · ${m.ssd_also_mounted({ places: v.also.join(', ') })}`}{/if}</div>
                   </td>
                   <td>
                     {#each v.disks as d, i (i)}

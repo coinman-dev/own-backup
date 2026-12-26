@@ -126,7 +126,8 @@ Changes (2026-12-25, 2026-12-26):
 - `src/sys/linux.rs`, `src/sys/unix.rs` (2026-12-26, NTFS on Linux): the
   attributes that the driver `ntfs3` gives of a file (`ntfs_attributes`) — it
   does not tell the places of packed files, and warns in the kernel log for
-  each one asked. The lease of `has_other_writers` signals with SIGURG: the
+  each one asked. Data inside the record of a file gets no place on the disk
+  (`layout`; the driver gives 0). The lease of `has_other_writers` signals with SIGURG: the
   usual SIGIO ends the process when another program opens the file in that
   moment. Own Backup writes such files anew itself
   (`crates/refresh/src/in_place.rs`).

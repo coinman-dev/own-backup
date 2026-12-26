@@ -253,8 +253,12 @@ pub fn layout(f: &File, m: &Meta, _block: u64) -> io::Result<Layout> {
             if flags & FIEMAP_EXTENT_DATA_ENCRYPTED != 0 {
                 l.encrypted = true;
             }
+            // Own Backup: data inside the record of the file has no place of its own; ntfs3 gives 0.
             let no_phys = flags
-                & (FIEMAP_EXTENT_UNKNOWN | FIEMAP_EXTENT_DELALLOC | FIEMAP_EXTENT_UNWRITTEN)
+                & (FIEMAP_EXTENT_UNKNOWN
+                    | FIEMAP_EXTENT_DELALLOC
+                    | FIEMAP_EXTENT_UNWRITTEN
+                    | FIEMAP_EXTENT_DATA_INLINE)
                 != 0;
             l.extents.push(Extent {
                 logical,

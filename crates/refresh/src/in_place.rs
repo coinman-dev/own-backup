@@ -1072,8 +1072,11 @@ mod tests {
         let mut noise = Noise(11);
         let mut model = fill(&root.join("data"), &mut noise);
         let report = work_dir.path().join("scan.csv");
-        let found = scan::run(&root, &report, &Settings::default(), &|| false, None, Arc::new(|_| {})).unwrap();
+        let map = Arc::new(Mutex::new(scan::volume_map(&root).unwrap()));
+        let found = scan::run(&root, &report, &Settings::default(), &|| false, Some(map.clone()), Arc::new(|_| {})).unwrap();
         println!("SCAN {found:?}");
+        // The tiny file inside its record is not shown as a packed one.
+        assert_eq!(map.lock().unwrap().snapshot().totals.skipped, 0);
         assert_eq!((found.error_files, found.total_files), (0, model.len()));
         println!("SERIAL {:x?}", crate::linux::serial(&root).unwrap());
         let u = crate::linux::usage(&root).unwrap();

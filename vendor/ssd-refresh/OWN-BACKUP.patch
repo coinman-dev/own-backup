@@ -2557,7 +2557,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..bf2e30b2b38bd43d2ac06a98b32dba91
 +    }
  }
 diff --git a/src/sys/linux.rs b/src/sys/linux.rs
-index c7283a2b616da8fe790271355c3d6105b3727c1b..f3708965ba406824fcbf38cce1cf5db2c0d9c454 100644
+index c7283a2b616da8fe790271355c3d6105b3727c1b..6f824292bb718bb521d05e4a09006baed7429894 100644
 --- a/src/sys/linux.rs
 +++ b/src/sys/linux.rs
 @@ -4,10 +4,10 @@ use super::{MoveStats, RelocOptions};
@@ -2747,7 +2747,21 @@ index c7283a2b616da8fe790271355c3d6105b3727c1b..f3708965ba406824fcbf38cce1cf5db2
      let mut l = Layout {
          known: true,
          ..Default::default()
-@@ -199,6 +318,7 @@ fn fs_name(t: i64) -> String {
+@@ -134,8 +253,12 @@ pub fn layout(f: &File, m: &Meta, _block: u64) -> io::Result<Layout> {
+             if flags & FIEMAP_EXTENT_DATA_ENCRYPTED != 0 {
+                 l.encrypted = true;
+             }
++            // Own Backup: data inside the record of the file has no place of its own; ntfs3 gives 0.
+             let no_phys = flags
+-                & (FIEMAP_EXTENT_UNKNOWN | FIEMAP_EXTENT_DELALLOC | FIEMAP_EXTENT_UNWRITTEN)
++                & (FIEMAP_EXTENT_UNKNOWN
++                    | FIEMAP_EXTENT_DELALLOC
++                    | FIEMAP_EXTENT_UNWRITTEN
++                    | FIEMAP_EXTENT_DATA_INLINE)
+                 != 0;
+             l.extents.push(Extent {
+                 logical,
+@@ -199,6 +322,7 @@ fn fs_name(t: i64) -> String {
          0x4d44 => "vfat".into(),
          0x2011_BAB0 => "exfat".into(),
          0x5346_544e => "ntfs".into(),
@@ -2755,7 +2769,7 @@ index c7283a2b616da8fe790271355c3d6105b3727c1b..f3708965ba406824fcbf38cce1cf5db2
          x => format!("0x{x:x}"),
      }
  }
-@@ -314,7 +434,7 @@ impl Relocator {
+@@ -314,7 +438,7 @@ impl Relocator {
      ) -> io::Result<bool> {
          let bs = self.block;
          // MOVE_EXT requires the original to be open for reading and writing; nothing is written here
@@ -2764,7 +2778,7 @@ index c7283a2b616da8fe790271355c3d6105b3727c1b..f3708965ba406824fcbf38cce1cf5db2
          let checked = file.metadata()?;
          let reopened = orig.metadata()?;
          check_move_identity(
-@@ -343,6 +463,7 @@ impl Relocator {
+@@ -343,6 +467,7 @@ impl Relocator {
                      return Ok(false);
                  }
                  let len = (end - start).min(max);
@@ -2772,7 +2786,7 @@ index c7283a2b616da8fe790271355c3d6105b3727c1b..f3708965ba406824fcbf38cce1cf5db2
                  if unsafe {
                      libc::fallocate(
                          donor.as_raw_fd(),
-@@ -367,11 +488,23 @@ impl Relocator {
+@@ -367,11 +492,23 @@ impl Relocator {
                  let error = (result != 0).then(io::Error::last_os_error);
                  if error.is_none() && me.moved_len > 0 {
                      st.moved_bytes += me.moved_len * bs;
@@ -2796,7 +2810,7 @@ index c7283a2b616da8fe790271355c3d6105b3727c1b..f3708965ba406824fcbf38cce1cf5db2
                      failures += 1;
                      st.failures += 1;
                      if failures > 10
-@@ -395,6 +528,28 @@ impl Relocator {
+@@ -395,6 +532,28 @@ impl Relocator {
      }
  }
  
@@ -2825,7 +2839,7 @@ index c7283a2b616da8fe790271355c3d6105b3727c1b..f3708965ba406824fcbf38cce1cf5db2
  fn release_donor_range(donor: &File, offset: u64, len: u64) -> io::Result<()> {
      if unsafe {
          libc::fallocate(
-@@ -432,6 +587,42 @@ mod tests {
+@@ -432,6 +591,42 @@ mod tests {
          assert!(handle.cached);
      }
  
