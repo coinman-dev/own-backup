@@ -1,6 +1,7 @@
 //! «Обновление SSD» on a disposable Windows (`tmp`/lab, PLAN §6в): the installed
 //! service checks a slow disk, refreshes it, is stopped and goes on, with a
-//! copy due meanwhile; then the copies of before and after are restored and
+//! copy due meanwhile and a copy of another disk running beside it; then the
+//! copies of before and after are restored and
 //! every file is compared. `V:` — the slow disk with the files, `W:` — an
 //! empty volume of the same size, `C:\Lab\img` — for the images.
 #[cfg(windows)]
@@ -95,6 +96,22 @@ mod lab {
         let job = c.save_job(&job).await?;
         let full = copy(&mut c, &job.id).await?;
         let quiet = copy(&mut c, &job.id).await?;
+        // A copy that has nothing to do with the slow disk. It asks for the
+        // computer to be switched off: beside a refresh it must not be.
+        let mut beside = Job {
+            name: "Beside".into(),
+            source: "W:".into(),
+            source_label: "W:".into(),
+            sources: vec!["W:".into()],
+            dest_folder: r"C:\Lab\img-beside".into(),
+            ..job.clone()
+        };
+        beside.id.clear();
+        beside.last_run = None;
+        beside.advanced.after_backup = "shutdown".into();
+        std::fs::create_dir_all(&beside.dest_folder)?;
+        let beside = c.save_job(&beside).await?;
+        assert_ne!(beside.id, job.id);
 
         let rows = c.ssd_refresh(&json!({"op": "volumes"})).await?;
         let of = |v: &str| rows.as_array().unwrap().iter().find(|r| r["volume"] == v).unwrap().clone();
@@ -142,6 +159,12 @@ mod lab {
                 let queue = c.get_queue().await?;
                 println!("QUEUE {queue:?}");
                 assert!(queue.current.is_none() && queue.pending == [job.id.clone()] && queue.machine.is_some());
+                assert_eq!(queue.behind_machine, queue.pending);
+                copy(&mut c, &beside.id).await?;
+                let state = c.ssd_refresh(&json!({"op": "state"})).await?;
+                let queue = c.get_queue().await?;
+                println!("BESIDE refresh still runs: {} moved {} QUEUE {queue:?}", !state["running"].is_null(), state["running"]["progress"]["moved"]);
+                assert!(!state["running"].is_null() && queue.pending == [job.id.clone()]);
                 c.ssd_refresh(&json!({"op": "cancel"})).await?;
                 asked = true;
             }
