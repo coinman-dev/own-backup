@@ -9,6 +9,7 @@
   import { formatBytes, formatDate, formatDuration, formatTimeLeft } from '../lib/format';
   import { ssd, ssdMap, listenSsd, loadLast, loadState, loadVolumes, askRefresh, startRefresh, startScan, stopScan } from '../lib/ssdStore.svelte';
   import type { SsdLastBrief, SsdPreflight, SsdProgress, SsdVolumeRow } from '../lib/types';
+  import Modal from '../components/Modal.svelte';
   import SsdFilesModal from '../components/SsdFilesModal.svelte';
   import SsdVolumeMap from '../components/SsdVolumeMap.svelte';
 
@@ -135,7 +136,6 @@
   function hint(): string {
     if (!ssd.admin && !ssd.running) return '';
     if (ssd.running && ssd.running.volume !== ssd.selected) return m.ssd_other_running({ volume: ssd.running.volume });
-    if (ssd.preflight && !ssd.running) return m.ssd_pre_hint();
     if (ssd.waiting && !ssd.running) return m.ssd_stage_waiting();
     if (ssd.running) return stageText(ssd.running.progress);
     if (!selectedRow || selectedRow.unsuitable) return m.ssd_pick_hint();
@@ -153,6 +153,8 @@
   const canRefresh = $derived(!!toRefresh && toRefresh.slow_files > 0 && (!shownLast?.refresh || unfinished));
 
   let agreed = $state(false);
+  /** Focus goes into the window with the warnings, so that Escape closes it. */
+  const focus = (node: HTMLElement) => node.focus({ preventScroll: true });
   function ask() {
     agreed = false;
     if (ssd.selected) void askRefresh(ssd.selected);
@@ -363,21 +365,6 @@
     {/if}
 
     {#if ssd.admin}
-      {#if ssd.preflight && ssd.preflight.volume === ssd.selected && !busy}
-        {@const p = ssd.preflight}
-        <div class="card warn">
-          <div class="cap">{p.resumes ? m.ssd_pre_title_resume({ volume: p.volume }) : m.ssd_pre_title({ volume: p.volume })}</div>
-          {#if p.health.status === 'failing'}
-            <div class="banner err">{m.ssd_failing_warn({ detail: p.health.detail })}</div>
-          {:else}
-            <ul>
-              {#each warnings(p) as w (w.text)}<li class:strong={w.strong}>{w.text}</li>{/each}
-            </ul>
-            <label class="agree"><input type="checkbox" bind:checked={agreed} />{m.ssd_pre_agree()}</label>
-          {/if}
-        </div>
-      {/if}
-
       {#if shownLast?.refresh}
         {@const r = shownLast.refresh}
         {@const s = r.summary}
@@ -472,13 +459,6 @@
       <button class="btn danger" disabled={ssd.cancelling} onclick={stopScan}>
         {ssd.cancelling ? m.ssd_stopping() : m.ssd_stop()}
       </button>
-    {:else if ssd.admin && ssd.preflight && !ssd.waiting}
-      <button class="btn outline" onclick={() => (ssd.preflight = null)}>{m.common_cancel()}</button>
-      <button
-        class="btn green"
-        disabled={!agreed || ssd.preflight.health.status === 'failing'}
-        onclick={() => ssd.preflight && startRefresh(ssd.preflight.volume)}>{ssd.preflight.resumes ? m.ssd_resume() : m.ssd_refresh_start()}</button
-      >
     {:else if ssd.admin && canRefresh && !ssd.waiting}
       <button class="btn outline" onclick={() => selectedRow && startScan(selectedRow.volume)}>{m.ssd_check_again()}</button>
       <button class="btn green" disabled={ssd.asking} onclick={ask}>{unfinished ? m.ssd_resume_ask() : m.ssd_refresh_ask()}</button>
@@ -491,6 +471,30 @@
     {/if}
   </div>
 </div>
+
+{#if ssd.preflight && ssd.preflight.volume === ssd.selected && !busy}
+  {@const p = ssd.preflight}
+  {@const failing = p.health.status === 'failing'}
+  <Modal
+    open
+    wide
+    title={p.resumes ? m.ssd_pre_title_resume({ volume: p.volume }) : m.ssd_pre_title({ volume: p.volume })}
+    onClose={() => (ssd.preflight = null)}
+    onConfirm={failing ? undefined : () => startRefresh(p.volume)}
+    confirmLabel={p.resumes ? m.ssd_resume() : m.ssd_refresh_start()}
+    confirmDisabled={!agreed}
+    cancelLabel={failing ? m.common_close() : undefined}
+  >
+    {#if failing}
+      <div class="banner err">{m.ssd_failing_warn({ detail: p.health.detail })}</div>
+    {:else}
+      <ul class="warnings">
+        {#each warnings(p) as w (w.text)}<li class:strong={w.strong}>{w.text}</li>{/each}
+      </ul>
+      <label class="agree"><input type="checkbox" bind:checked={agreed} use:focus />{m.ssd_pre_agree()}</label>
+    {/if}
+  </Modal>
+{/if}
 
 {#if openList && shownLast}
   <SsdFilesModal volume={shownLast.volume} list={openList} reason={reasonText(openList)} onClose={() => (openList = null)} />
@@ -539,8 +543,9 @@
 
   .warn ul { margin: 8px 0 0; padding-left: 20px; font-size: 13px; line-height: 1.5; color: var(--text); display: flex; flex-direction: column; gap: 4px; }
 
-  .warn li.strong { color: var(--warning-text); font-weight: 600; }
-  .agree { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 13px; color: var(--head); font-weight: 600; cursor: pointer; }
+  .warnings { margin: 0; padding-left: 20px; font-size: 13px; line-height: 1.5; color: var(--text); display: flex; flex-direction: column; gap: 8px; }
+  .warnings li.strong { color: var(--warning-text); font-weight: 600; }
+  .agree { display: flex; align-items: center; gap: 8px; margin-top: 18px; font-size: 13px; color: var(--head); font-weight: 600; cursor: pointer; }
   .agree input { width: auto; margin: 0; }
 
   .progress .stage { font-size: 14px; font-weight: 600; color: var(--head); }

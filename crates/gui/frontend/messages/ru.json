@@ -1548,7 +1548,6 @@
   "ssd_ready_hint": "Будет проверен том {volume}.",
   "ssd_refresh_ready": "На томе {volume} медленных файлов: {count}. Их можно обновить.",
   "ssd_resume_hint": "Обновление тома {volume} остановлено. Его можно продолжить с того же места.",
-  "ssd_pre_hint": "Прочитайте предупреждения и поставьте галочку.",
   "ssd_other_running": "Идёт проверка тома {volume}.",
   "ssd_stage_waiting": "Ждёт своей очереди…",
   "ssd_stage_starting": "Начинается…",

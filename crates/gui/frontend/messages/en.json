@@ -1516,7 +1516,6 @@
   "ssd_ready_hint": "Volume {volume} will be checked.",
   "ssd_refresh_ready": "Slow files on volume {volume}: {count}. They can be refreshed.",
   "ssd_resume_hint": "The refresh of volume {volume} was stopped. It can go on from the same place.",
-  "ssd_pre_hint": "Read the warnings and tick the box.",
   "ssd_other_running": "Volume {volume} is being checked.",
   "ssd_stage_waiting": "Waiting for its turn…",
   "ssd_stage_starting": "Starting…",
