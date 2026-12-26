@@ -846,9 +846,10 @@ export interface QueueSnapshot {
   pending: string[];
   /** The job whose run ends with the computer switched off (this run only). */
   shutdown_after?: string | null;
-  /** What has the whole machine now (a restore, a check of an SSD), in words:
-   *  the jobs in `pending` wait for its end. */
+  /** What has the whole machine now (a restore, a check of an SSD), in words. */
   machine?: string | null;
+  /** The jobs in `pending` that wait for its end. */
+  behind_machine?: string[];
 }
 
 export interface JobProgress {

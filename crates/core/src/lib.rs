@@ -32,6 +32,7 @@ pub fn run_outline_for_probe(job: &Job) -> String {
     format!("{:?}", run_progress::Outline::of(job, None))
 }
 mod disk_numbers;
+pub mod job_disks;
 pub mod source_refresh;
 pub mod verification;
 
@@ -1756,6 +1757,8 @@ pub struct RunQueue {
 struct QueueState {
     pending: VecDeque<String>,
     current: Option<String>,
+    /// Those of `pending` that what has the machine is in the way of.
+    behind_machine: Vec<String>,
     background_operations: usize,
     /// The job whose run, when it ends, switches the computer off — asked for
     /// on the job's page for this run only, the job's own setting untouched.
@@ -1796,16 +1799,25 @@ impl RunQueue {
             pending: q.pending.iter().cloned().collect(),
             shutdown_after: q.shutdown_after.clone(),
             machine: None,
+            behind_machine: Vec::new(),
         }
     }
 
     /// [`Self::snapshot`], and what has the whole machine now, if anything:
     /// the jobs that wait then wait for its end.
     pub fn snapshot_beside(&self, busy: &crate::busy::Busy) -> QueueSnapshot {
-        QueueSnapshot {
-            machine: busy.machine_holder().map(|d| d.named()),
-            ..self.snapshot()
+        let machine = busy.machine_holder().map(|d| d.named());
+        let mut now = self.snapshot();
+        if machine.is_some() {
+            let q = self.state.lock().unwrap();
+            now.behind_machine = q.behind_machine.clone();
+            now.behind_machine.retain(|id| now.pending.contains(id));
         }
+        QueueSnapshot { machine, ..now }
+    }
+
+    fn set_behind_machine(&self, jobs: Vec<String>) {
+        self.state.lock().unwrap().behind_machine = jobs;
     }
 
     /// Switch the computer off when `id`'s run ends — or not any more. Only
@@ -1864,6 +1876,14 @@ impl RunQueue {
         true
     }
 
+    /// The job that was to run waits after all, first in the queue as it was.
+    fn put_back(&self) {
+        let mut q = self.state.lock().unwrap();
+        if let Some(id) = q.current.take() {
+            q.pending.push_front(id);
+        }
+    }
+
     /// Nothing is running any more.
     pub fn finish(&self) {
         self.state.lock().unwrap().current = None;
@@ -1895,10 +1915,13 @@ pub struct QueueSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shutdown_after: Option<String>,
     /// What has the whole machine now — a restore, a check of an SSD — in the
-    /// service's language. No copy starts until it ends; those that are due
-    /// wait in `pending`.
+    /// service's language. The copies it is in the way of are in
+    /// `behind_machine`; others may run beside the work on an SSD.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
+    /// Those of `pending` that wait for the end of `machine`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub behind_machine: Vec<String>,
 }
 
 /// Progress payload for a running backup.
@@ -2515,36 +2538,144 @@ async fn refresh_job_sources(_store: &JobStore, job: Job) -> (Job, Localized, Op
     (job, Localized::default(), None)
 }
 
-/// Leave `job_id` in the queue while one operation has the whole machine (a
-/// restore, a check of an SSD): the window shows it as waiting and for what,
-/// and it can still be taken out of the queue. Started first and waiting
-/// after, a copy looked like one that stands at 0 % for as long as that took.
-/// Ends early when the job was taken out, or the service stops.
-async fn wait_for_the_machine(
-    job_id: &str,
-    sink: &dyn EventSink,
-    queue: &RunQueue,
-    busy: &crate::busy::Busy,
-    stop: &mut tokio::sync::watch::Receiver<bool>,
-) {
-    let mut told: Option<Vec<String>> = None;
-    loop {
-        let now = queue.snapshot_beside(busy);
-        if now.machine.is_none() || !now.pending.iter().any(|j| j == job_id) || *stop.borrow() {
-            break;
+/// Tells which physical disks a job touches ([`job_disks::disks_of`]).
+type DisksOf = Arc<dyn Fn(&Job) -> Option<Vec<u32>> + Send + Sync>;
+
+async fn disks_of(job: &Job, disks: &DisksOf) -> Option<Vec<u32>> {
+    let (job, disks) = (job.clone(), disks.clone());
+    tokio::task::spawn_blocking(move || disks(&job))
+        .await
+        .unwrap_or_default()
+}
+
+/// What a copy of `job` holds while it runs.
+fn copying(job: &Job, disks: Option<Vec<u32>>) -> crate::busy::Doing {
+    crate::busy::Doing::new(tr!("lib.doing_backup"), job.name.clone())
+        // Its destination folder, and the archive keys a copy may write;
+        // everything else may go on beside it — a verification of another
+        // job, a boot medium.
+        .shared(
+            [
+                crate::busy::chain_resource(std::path::Path::new(&job.dest_folder)),
+                "archive-keys".to_string(),
+            ]
+            .into_iter()
+            // The disks it reads: a drive letter may change on any other
+            // disk meanwhile.
+            .chain(crate::busy::backup_disk_resources(job)),
+        )
+        .on_disks(disks)
+        .backup()
+}
+
+/// The jobs whose turn is to come, in the order they were asked for.
+#[derive(Default)]
+struct Line {
+    jobs: VecDeque<String>,
+    /// Nobody is left to send another.
+    closed: bool,
+}
+
+impl Line {
+    /// The next job that may start; `None` when the worker is to end.
+    ///
+    /// A job stays in the queue while an operation that has the machine (a
+    /// restore, a check of an SSD) is in its way: the window shows it as
+    /// waiting and for what, and it can still be taken out. Started first and
+    /// waiting after, a copy looked like one that stands at 0 % for as long
+    /// as that took. The jobs behind it that have nothing to do with the SSD
+    /// under work go ahead of it.
+    #[allow(clippy::too_many_arguments)]
+    async fn next(
+        &mut self,
+        rx: &mut UnboundedReceiver<String>,
+        sink: &dyn EventSink,
+        store: &JobStore,
+        queue: &RunQueue,
+        busy: &crate::busy::Busy,
+        disks: &DisksOf,
+        stop: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Option<String> {
+        // Asked once for each job as it is, and again each minute while the
+        // answer is "not known": a destination may be plugged in meanwhile.
+        type Known = (String, tokio::time::Instant, Option<Vec<u32>>);
+        let mut known: std::collections::HashMap<String, Known> = Default::default();
+        let mut told: Option<QueueSnapshot> = None;
+        loop {
+            if *stop.borrow() {
+                return None;
+            }
+            while let Ok(id) = rx.try_recv() {
+                self.jobs.push_back(id);
+            }
+            let pending = queue.snapshot().pending;
+            // Taken out of the queue while it waited.
+            self.jobs.retain(|id| pending.contains(id));
+
+            let mut behind = Vec::new();
+            let mut next = None;
+            for (at, id) in self.jobs.iter().enumerate() {
+                let waits = match (busy.machine_holder(), store.get(id)) {
+                    (None, _) | (_, None) => false,
+                    (Some(m), Some(_)) if !m.leaves_disks() => true,
+                    (Some(_), Some(job)) => {
+                        let fresh = known.get(id).is_some_and(|(of, at, disks)| {
+                            *of == job.updated_at
+                                && (disks.is_some()
+                                    || at.elapsed() < std::time::Duration::from_secs(60))
+                        });
+                        if !fresh {
+                            let found = disks_of(&job, disks).await;
+                            known.insert(
+                                id.clone(),
+                                (job.updated_at.clone(), tokio::time::Instant::now(), found),
+                            );
+                        }
+                        let of = known.get(id).and_then(|k| k.2.clone());
+                        busy.machine_in_way(&copying(&job, of)).is_some()
+                    }
+                };
+                if waits {
+                    behind.push(id.clone());
+                } else if next.is_none() {
+                    next = Some(at);
+                }
+            }
+            queue.set_behind_machine(behind);
+            if let Some(at) = next {
+                return self.jobs.remove(at);
+            }
+            if self.jobs.is_empty() && self.closed {
+                return None;
+            }
+            if !self.jobs.is_empty() {
+                let now = queue.snapshot_beside(busy);
+                let same = |t: &QueueSnapshot| {
+                    t.pending == now.pending && t.behind_machine == now.behind_machine
+                };
+                if !told.as_ref().is_some_and(same) {
+                    info!(jobs = ?now.behind_machine, behind = ?now.machine, "copies are due and wait");
+                    told = Some(now.clone());
+                    sink.queue_changed(now);
+                }
+            }
+            tokio::select! {
+                more = rx.recv(), if !self.closed => match more {
+                    Some(id) => self.jobs.push_back(id),
+                    None => self.closed = true,
+                },
+                _ = tokio::time::sleep(std::time::Duration::from_millis(500)), if !self.jobs.is_empty() => {}
+                gone = stop.changed() => if gone.is_err() { return None },
+            }
         }
-        if told.is_none() {
-            info!(job = job_id, behind = ?now.machine, "a copy is due and waits");
-        }
-        // Again when another job joins the queue meanwhile.
-        if told.as_ref() != Some(&now.pending) {
-            told = Some(now.pending.clone());
-            sink.queue_changed(now);
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
-            gone = stop.changed() => if gone.is_err() { break },
-        }
+    }
+}
+
+/// Resolves once something that has the machine is in `doing`'s way, unless
+/// the run is being stopped.
+async fn machine_taken(busy: &crate::busy::Busy, doing: &crate::busy::Doing, cancel: &AtomicBool) {
+    while busy.machine_in_way(doing).is_none() || cancel.load(Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
 }
 
@@ -2561,25 +2692,46 @@ pub async fn run_queue_worker(
     busy: Arc<crate::busy::Busy>,
     cancel: Arc<AtomicBool>,
     passwords: Arc<dyn PasswordResolver>,
+    rx: UnboundedReceiver<String>,
+    retry_tx: tokio::sync::mpsc::WeakUnboundedSender<String>,
+    stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let disks: DisksOf = Arc::new(job_disks::disks_of);
+    queue_worker(
+        sink, store, queue, busy, cancel, passwords, rx, retry_tx, stop, disks,
+    )
+    .await
+}
+
+/// [`run_queue_worker`] with the question of a job's disks handed in.
+#[allow(clippy::too_many_arguments)]
+async fn queue_worker(
+    sink: Arc<dyn EventSink>,
+    store: Arc<JobStore>,
+    queue: RunQueue,
+    busy: Arc<crate::busy::Busy>,
+    cancel: Arc<AtomicBool>,
+    passwords: Arc<dyn PasswordResolver>,
     mut rx: UnboundedReceiver<String>,
     retry_tx: tokio::sync::mpsc::WeakUnboundedSender<String>,
     mut stop: tokio::sync::watch::Receiver<bool>,
+    disks: DisksOf,
 ) {
+    let mut line = Line::default();
     // Retries used by each job's current run of failures. In memory: a
     // service restart forgets them, and the schedule carries on as usual.
     let mut retries_used: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     loop {
-        let job_id = tokio::select! {
-            next = rx.recv() => match next { Some(id) => id, None => break },
-            changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow() { break; }
-                continue;
-            }
-        };
-        wait_for_the_machine(&job_id, sink.as_ref(), &queue, &busy, &mut stop).await;
-        if *stop.borrow() {
-            break;
-        }
+        let next = line.next(
+            &mut rx,
+            sink.as_ref(),
+            &store,
+            &queue,
+            &busy,
+            &disks,
+            &mut stop,
+        );
+        let Some(job_id) = next.await else { break };
         // Retire a stop request aimed at the previous run before a NEW run
         // becomes visible as current. Once it is visible, never reset its flag.
         cancel.store(false, Ordering::SeqCst);
@@ -2596,7 +2748,7 @@ pub async fn run_queue_worker(
             }
         };
 
-        sink.queue_changed(queue.snapshot());
+        sink.queue_changed(queue.snapshot_beside(&busy));
         info!(job = %job.name, "Starting queued backup");
 
         // A copy is a destructive operation on the destination folder: it
@@ -2606,33 +2758,30 @@ pub async fn run_queue_worker(
         // with a restore should run afterwards, not be dropped (audit
         // AUD-02). Released by Drop at the end of the iteration, including
         // if the engine panics.
-        let _slot = tokio::select! {
-            slot = busy.acquire(
-                crate::busy::Doing::new(tr!("lib.doing_backup"), job.name.clone())
-                    // Its destination folder, and the archive keys a copy
-                    // may write; everything else may go on beside it — a
-                    // verification of another job, a boot medium.
-                    .shared(
-                        [
-                            crate::busy::chain_resource(std::path::Path::new(&job.dest_folder)),
-                            "archive-keys".to_string(),
-                        ]
-                        .into_iter()
-                        // The disks it reads: a drive letter may change on
-                        // any other disk meanwhile.
-                        .chain(crate::busy::backup_disk_resources(&job)),
-                    )
-                    .backup(),
-            ) => slot,
+        let doing = copying(&job, disks_of(&job, &disks).await);
+        let slot = tokio::select! {
+            slot = busy.acquire(doing.clone()) => Some(slot),
+            // Taken since this job was chosen: back to the queue, or the
+            // jobs that may run beside it would wait behind this one.
+            _ = machine_taken(&busy, &doing, &cancel) => None,
             _ = stop.changed() => {
                 queue.finish();
-                sink.queue_changed(queue.snapshot());
+                sink.queue_changed(queue.snapshot_beside(&busy));
                 break;
             }
         };
+        let Some(_slot) = slot else {
+            queue.put_back();
+            if cancel.load(Ordering::SeqCst) {
+                queue.cancel_pending(&job_id);
+            } else {
+                line.jobs.push_front(job_id);
+            }
+            continue;
+        };
         if *stop.borrow() {
             queue.finish();
-            sink.queue_changed(queue.snapshot());
+            sink.queue_changed(queue.snapshot_beside(&busy));
             break;
         }
 
@@ -2647,7 +2796,7 @@ pub async fn run_queue_worker(
         }
         let Some(job) = store.get(&job_id) else {
             queue.finish();
-            sink.queue_changed(queue.snapshot());
+            sink.queue_changed(queue.snapshot_beside(&busy));
             continue;
         };
         // The partitions as they are NOW, not as they were when the job was
@@ -2739,7 +2888,7 @@ pub async fn run_queue_worker(
         // run's end, so it never carries over to a later one.
         let shutdown_once = queue.take_shutdown_after(&job.id);
         queue.finish();
-        sink.queue_changed(queue.snapshot());
+        sink.queue_changed(queue.snapshot_beside(&busy));
 
         // A failure is tried again, a set number of times; anything else ends
         // the streak.
@@ -6047,6 +6196,84 @@ mod tests {
         let ran: Vec<String> = store.activity().iter().map(|r| r.job_id.clone()).collect();
         assert_eq!(ran, ["second"]);
         assert_eq!(told().unwrap().machine, None);
+        worker.abort();
+    }
+
+    /// While an SSD is refreshed, a copy that has nothing to do with it runs,
+    /// even when one that has was due first; that one waits and says so.
+    #[tokio::test]
+    async fn a_copy_of_other_disks_runs_beside_the_work_on_an_ssd() {
+        struct Told(Mutex<Vec<QueueSnapshot>>);
+        impl EventSink for Told {
+            fn job_progress(&self, _: JobProgress) {}
+            fn queue_changed(&self, s: QueueSnapshot) {
+                self.0.lock().unwrap().push(s);
+            }
+            fn job_finished(&self, _: JobRun) {}
+        }
+        async fn until(what: impl Fn() -> bool) {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !what() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = JobStore::load(dir.path());
+        for id in ["of-ssd", "unknown", "other"] {
+            let mut job = Job {
+                id: id.into(),
+                name: id.into(),
+                ..Default::default()
+            };
+            job.advanced.retry_attempts = 0;
+            store.upsert(job).unwrap();
+        }
+        let queue = RunQueue::new();
+        let busy = crate::busy::Busy::new();
+        let refresh = busy
+            .reserve(crate::busy::Doing::new("SSD refresh", "H:").on_disks(Some(vec![4])))
+            .unwrap();
+        let sink = Arc::new(Told(Mutex::default()));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        for id in ["of-ssd", "unknown", "other"] {
+            queue.enqueue(id);
+            tx.send(id.into()).unwrap();
+        }
+        let worker = tokio::spawn(queue_worker(
+            sink.clone(),
+            store.clone(),
+            queue.clone(),
+            busy.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(NoPasswords),
+            rx,
+            tx.downgrade(),
+            stop_rx,
+            Arc::new(|job: &Job| match job.id.as_str() {
+                "of-ssd" => Some(vec![1, 4]),
+                "other" => Some(vec![1, 2]),
+                _ => None,
+            }),
+        ));
+        let ran = || -> Vec<String> { store.activity().iter().map(|r| r.job_id.clone()).collect() };
+        until(|| !ran().is_empty() && queue.snapshot().current.is_none()).await;
+        assert_eq!(ran(), ["other"]);
+        until(|| {
+            sink.0.lock().unwrap().last().is_some_and(|s| {
+                s.current.is_none()
+                    && s.machine.as_deref() == Some("SSD refresh (H:)")
+                    && s.pending == ["of-ssd", "unknown"]
+                    && s.behind_machine == s.pending
+            })
+        })
+        .await;
+        drop(refresh);
+        until(|| ran().len() == 3 && queue.is_idle()).await;
+        assert!(queue.snapshot_beside(&busy).behind_machine.is_empty());
         worker.abort();
     }
 

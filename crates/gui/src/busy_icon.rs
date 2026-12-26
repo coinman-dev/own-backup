@@ -264,6 +264,7 @@ mod tests {
             pending: vec!["due".into()],
             shutdown_after: None,
             machine,
+            behind_machine: Vec::new(),
         };
         assert!(is_working(&queue(job("a"), None)));
         assert!(is_working(&queue(None, Some("SSD check (E:)".into()))));

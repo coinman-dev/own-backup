@@ -571,7 +571,7 @@
   <div class="footer">
     <div class="hint">
       {#if status === 'queued'}
-        {jobs.queue.machine ? m.dash_queued_behind({ what: jobs.queue.machine }) : m.dash_queued()}
+        {jobs.queue.machine && jobs.queue.behind_machine?.includes(job.id) ? m.dash_queued_behind({ what: jobs.queue.machine }) : m.dash_queued()}
       {:else}
         {m.dash_schedule({ schedule: job.schedule.kind === 'none' ? m.dash_sched_none() : (SCHED_LABELS[job.schedule.kind]?.() ?? job.schedule.kind) })}
       {/if}

@@ -30,6 +30,12 @@
 //!   aside: an operation a person started that needs what it holds cancels it
 //!   ([`Busy::reserve_soon`]), and it runs again later.
 //!
+//! And one kind of exclusive operation leaves room: a check or a refresh of an
+//! SSD takes hours and works on one disk, so it names that disk
+//! ([`Doing::on_disks`]). A shared operation that names its disks too, and
+//! has none in common with it, runs beside it (owner, 26.12); everything else
+//! finds the machine taken, as before.
+//!
 //! What keeps it atomic is unchanged: the check and the taking happen under one
 //! lock, so there is no window between "is anyone in the way?" and "I hold it
 //! now". Nothing ever waits while holding anything, so there is no order of
@@ -66,6 +72,8 @@ pub struct Doing {
     /// Takes the machine together with other shared operations, and these
     /// resources alone. `None`: the whole machine.
     shared: Option<Vec<String>>,
+    /// The physical disks it touches and no others ([`Doing::on_disks`]).
+    disks: Option<Arc<Vec<u32>>>,
     /// Steps aside for an operation a person started ([`Busy::reserve_soon`]).
     yields: bool,
     /// A backup run: stopped by its queue's own cancel, not by the engine's
@@ -229,7 +237,7 @@ impl Busy {
                 Err(Refused::Yielding) => {}
                 Err(Refused::Busy(behind)) => {
                     if in_line.is_none() {
-                        if let Some(machine) = self.machine_holder() {
+                        if let Some(machine) = self.machine_in_way(&doing) {
                             return Err(Some(machine));
                         }
                         self.waiting
@@ -257,6 +265,11 @@ impl Busy {
             .iter()
             .find(|h| h.doing.shared.is_none())
             .map(|h| h.doing.clone())
+    }
+
+    /// What holds the whole machine and `doing` may not run beside.
+    pub fn machine_in_way(&self, doing: &Doing) -> Option<Doing> {
+        self.machine_holder().filter(|m| conflicts(m, doing))
     }
 
     /// What waits its turn now, each with what it is behind.
@@ -359,7 +372,9 @@ impl Busy {
     }
 
     /// Cancel what the engine's stop button means: every operation running
-    /// that is not a backup (a backup is stopped by its queue's own cancel).
+    /// that is not a backup (a backup is stopped by its queue's own cancel)
+    /// nor the work on an SSD, which has its own button too and may go on
+    /// beside what this one is meant for.
     pub fn cancel_whatever_is_running(&self) -> bool {
         // What waits its turn is what the person sees as running too.
         let mut any = false;
@@ -370,7 +385,10 @@ impl Busy {
             }
         }
         let held = self.held.lock().unwrap();
-        for h in held.iter().filter(|h| !h.doing.backup) {
+        for h in held
+            .iter()
+            .filter(|h| !h.doing.backup && !h.doing.leaves_disks())
+        {
             h.doing.cancel.cancel();
             any = true;
         }
@@ -395,11 +413,15 @@ impl Busy {
 }
 
 /// Do these two need anything in common? Either taking the whole machine is
-/// enough; two shared ones meet only over a resource both name.
+/// enough, unless both say which disks they touch and share none; two shared ones meet only over a resource both name.
 fn conflicts(a: &Doing, b: &Doing) -> bool {
     match (&a.shared, &b.shared) {
         (Some(x), Some(y)) => x.iter().any(|k| y.contains(k)),
-        _ => true,
+        (None, None) => true,
+        _ => match (&a.disks, &b.disks) {
+            (Some(x), Some(y)) => x.iter().any(|d| y.contains(d)),
+            _ => true,
+        },
     }
 }
 
@@ -443,6 +465,7 @@ impl Doing {
             which: which.into(),
             cancel: CancelToken::new(uuid::Uuid::new_v4()),
             shared: None,
+            disks: None,
             yields: false,
             backup: false,
             stepped_aside: Arc::new(AtomicBool::new(false)),
@@ -467,6 +490,19 @@ impl Doing {
     {
         self.shared = Some(resources.into_iter().map(Into::into).collect());
         self
+    }
+
+    /// It touches these physical disks and no others; `None`: not known. On an
+    /// operation that takes the whole machine it means that shared ones on
+    /// other disks may run beside it.
+    pub fn on_disks(mut self, disks: Option<Vec<u32>>) -> Self {
+        self.disks = disks.map(Arc::new);
+        self
+    }
+
+    /// Takes the machine but leaves what is on other disks alone.
+    pub fn leaves_disks(&self) -> bool {
+        self.shared.is_none() && self.disks.is_some()
     }
 
     /// Step aside for an operation a person started ([`Busy::reserve_soon`]).
@@ -659,6 +695,46 @@ mod tests {
             "cancelled while waiting: never started"
         );
         assert!(busy.waiting().is_empty());
+    }
+
+    /// A refresh of an SSD and copies: beside it on other disks, after it on
+    /// its own disk or when the disks are not known; and neither its end nor
+    /// theirs is the other's stop button.
+    #[tokio::test]
+    async fn work_on_one_disk_leaves_room_for_copies_of_others() {
+        let busy = Busy::new();
+        let ssd = |d| Doing::new("обновление SSD", "H:").on_disks(Some(vec![d]));
+        let copy = |d: Option<Vec<u32>>| {
+            Doing::new("копия", "job")
+                .shared(["chain:F"])
+                .on_disks(d)
+                .backup()
+        };
+        let refresh = busy.reserve(ssd(4)).unwrap();
+        assert!(busy.reserve(copy(Some(vec![4, 7]))).is_err());
+        assert!(busy.reserve(copy(None)).is_err());
+        assert!(busy
+            .reserve(Doing::new("удаление", "F").shared(["chain:F"]))
+            .is_err());
+        assert!(busy
+            .reserve(Doing::new("восстановление", "диск 1"))
+            .is_err());
+        assert!(busy.reserve(ssd(5)).is_err(), "one SSD at a time");
+        let beside = busy.reserve(copy(Some(vec![1, 7]))).expect("another disk");
+        assert_eq!(busy.machine_holder().unwrap().what, "обновление SSD");
+
+        assert!(
+            !busy.cancel_whatever_is_running(),
+            "both have their own stop"
+        );
+        assert!(!refresh.cancel().is_cancelled() && !beside.cancel().is_cancelled());
+        assert!(busy.cancel_for_stop());
+        assert!(refresh.cancel().is_cancelled() && beside.cancel().is_cancelled());
+
+        // The other way round: a refresh asked for while a copy runs.
+        drop(refresh);
+        assert!(busy.reserve(ssd(7)).is_err());
+        assert!(busy.reserve(ssd(4)).is_ok());
     }
 
     #[tokio::test]

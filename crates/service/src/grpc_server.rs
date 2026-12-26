@@ -5009,7 +5009,20 @@ impl BackupService for BackupServiceImpl {
             true => tr!("grpc_server.busy_ssd_refresh").into_owned(),
             false => tr!("grpc_server.busy_ssd_check").into_owned(),
         };
-        let slot = self.reserve(&what, &volume).await?;
+        // Copies that have nothing to do with this disk go on beside it.
+        let of = volume.clone();
+        let disks = tokio::task::spawn_blocking(move || {
+            own_backup_core::job_disks::disks_of_volume(&of)
+        })
+        .await
+        .map_err(blocking)?;
+        if disks.is_none() {
+            tracing::warn!(%volume, "the volume's disk could not be told: every copy waits");
+        }
+        let doing = own_backup_core::busy::Doing::new(&what, &volume).on_disks(disks);
+        let slot = self.take(doing).await?;
+        // A copy beside it must not switch the computer off at its end.
+        let at_work = self.state.queue.register_background_operation();
         info!(%volume, refresh, "gRPC: SsdRefresh");
         // A task of its own, not this call's: the check takes hours, and a
         // window closed meanwhile drops the call — the check must still end
@@ -5022,7 +5035,7 @@ impl BackupService for BackupServiceImpl {
             let outcome = {
                 let (volume, token) = (volume.clone(), token.clone());
                 tokio::task::spawn_blocking(move || {
-                    let _slot = slot;
+                    let (_slot, _at_work) = (slot, at_work);
                     let _awake = keep_awake(&what);
                     let cancelled = || token.is_cancelled();
                     let emit = |e: &EventDto| emit_engine(&events, "ssd_refresh", e);
