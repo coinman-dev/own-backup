@@ -1549,6 +1549,7 @@
   "ssd_legend_ok": "Скорость в норме",
   "ssd_legend_check": "Медленно, будет прочитано снова",
   "ssd_legend_slow": "Медленно при каждом чтении",
+  "ssd_legend_slow_later": "Станет известно на шаге 3",
   "ssd_legend_moved": "Перенесено",
   "ssd_legend_still_slow": "Медленно и после переноса",
   "ssd_legend_current": "Читается сейчас",

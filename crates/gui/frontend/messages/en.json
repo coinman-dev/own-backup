@@ -1517,6 +1517,7 @@
   "ssd_legend_ok": "Normal speed",
   "ssd_legend_check": "Slow, to be read again",
   "ssd_legend_slow": "Slow on every read",
+  "ssd_legend_slow_later": "Known in step 3",
   "ssd_legend_moved": "Moved",
   "ssd_legend_still_slow": "Slow after the move too",
   "ssd_legend_current": "Being read now",
