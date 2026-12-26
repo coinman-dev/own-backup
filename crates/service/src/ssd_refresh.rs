@@ -566,12 +566,28 @@ impl Refresher {
         let checked = self.checked.lock().unwrap().clone();
         let map = match checked.filter(|(v, _)| *v == volume) {
             Some((_, map)) => map,
-            None => match own_backup_refresh::scan::volume_map(&root(&volume)) {
+            // The service was restarted since the check.
+            None => match self.recalled(&last) {
                 Ok(m) => Arc::new(Mutex::new(m)),
                 Err(e) => return Ok(Err(e)),
             },
         };
+        *self.checked.lock().unwrap() = Some((volume.clone(), map.clone()));
         self.with_events("refresh", &volume, map, cancelled, emit, |w| self.refresh_with(w, last))
+    }
+
+    /// The map as the last check and its refresh left it; without what they
+    /// found if their files cannot be read.
+    fn recalled(&self, last: &LastScan) -> io::Result<DiskMap> {
+        own_backup_refresh::refresh::prepare();
+        let root = root(&last.volume);
+        let log = last.refresh.as_ref().map(|r| self.dir.join(&r.log));
+        let report = self.dir.join(&last.report);
+        let within = std::time::Duration::from_secs(15);
+        own_backup_refresh::refresh::recall(&root, &report, log.as_deref(), within).or_else(|e| {
+            tracing::warn!(volume = %last.volume, error = %e, "the map starts without what the last check found");
+            own_backup_refresh::scan::volume_map(&root)
+        })
     }
 
     fn refresh_with(&self, w: &Run<'_>, mut last: LastScan) -> io::Result<LastScan> {

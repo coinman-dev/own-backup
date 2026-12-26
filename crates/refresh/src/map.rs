@@ -288,6 +288,21 @@ impl DiskMap {
         }
     }
 
+    /// What an earlier run found out about the file that lies at `layout`.
+    pub fn known(&mut self, layout: &Layout, state: Cell) {
+        let pieces: Vec<Piece> = layout
+            .on_disk()
+            .filter_map(|e| {
+                e.physical.map(|start| Piece {
+                    start,
+                    len: e.len,
+                    state,
+                })
+            })
+            .collect();
+        self.apply(&pieces, true);
+    }
+
     /// The run ended: nothing is being read any more.
     pub fn finish(&mut self) {
         self.current.clear();

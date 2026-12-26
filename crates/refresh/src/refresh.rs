@@ -29,7 +29,7 @@ use ssd_refresh::refresh::RefreshOptions;
 use ssd_refresh::report::{read_refresh, read_scan};
 
 use crate::estimate::RefreshEstimator;
-use crate::map::DiskMap;
+use crate::map::{Cell, DiskMap};
 use crate::scan::{Progress, SAMPLE};
 
 /// The slow files of a report: what a refresh would move.
@@ -209,6 +209,71 @@ fn summary(report: &Path, log: &Path, status: RunStatus) -> io::Result<RefreshSu
     Ok(s)
 }
 
+/// What the check with this `report` and the refresh with this `log` found
+/// out about each file: path, size, and what the map shows for it. The slow
+/// and the moved ones first, then the large ones. A file whose move was cut
+/// short and whose rest then read fast is taken for moved as a whole: the log
+/// does not say which part stayed.
+fn found(report: &Path, log: Option<&Path>) -> io::Result<Vec<(String, u64, Cell)>> {
+    let mut moved: std::collections::HashMap<String, Cell> = match log {
+        Some(log) if log.exists() => read_refresh(log)?
+            .into_iter()
+            .filter_map(|mut r| {
+                let state = match r["status"].as_str() {
+                    "OK" | "CHANGED" if r["after_slow"] == "1" => Cell::StillSlow,
+                    "OK" | "CHANGED" => Cell::Moved,
+                    "SKIP_FAST" => Cell::Ok,
+                    _ => return None,
+                };
+                Some((r.remove("path")?, state))
+            })
+            .collect(),
+        _ => Default::default(),
+    };
+    let mut files: Vec<(String, u64, Cell)> = read_scan(report)?
+        .into_iter()
+        .filter(|r| r.status == "OK")
+        .map(|r| {
+            let checked = if r.slow { Cell::Slow } else { Cell::Ok };
+            let state = moved.remove(&r.path).unwrap_or(checked);
+            (r.path, r.size, state)
+        })
+        .collect();
+    files.sort_by_key(|(_, size, state)| (*state == Cell::Ok, std::cmp::Reverse(*size)));
+    Ok(files)
+}
+
+/// The map of the volume at `root` as an earlier check and the refresh made
+/// from it left it, for a service that was restarted since: from the bitmap,
+/// their files, and where each file lies now. A system volume has hundreds of
+/// thousands of files; what is not looked up `within` that time stays as not
+/// read, and that is the small ones.
+pub fn recall(root: &Path, report: &Path, log: Option<&Path>, within: Duration) -> io::Result<DiskMap> {
+    use ssd_refresh::sys;
+    let mut map = crate::scan::volume_map(root)?;
+    let block = sys::volume(root)?.block;
+    let start = Instant::now();
+    let files = found(report, log)?;
+    let mut drawn = 0usize;
+    for (path, size, state) in &files {
+        if start.elapsed() > within {
+            break;
+        }
+        // Gone, or not the file that was read.
+        let Ok(file) = sys::open_meta(Path::new(path)) else { continue };
+        let Ok(meta) = sys::meta(&file) else { continue };
+        if meta.size != *size {
+            continue;
+        }
+        if let Ok(layout) = sys::layout(&file, &meta, block) {
+            map.known(&layout, *state);
+            drawn += 1;
+        }
+    }
+    tracing::info!(files = files.len(), drawn, secs = start.elapsed().as_secs_f64(), "the map is drawn from the last check");
+    Ok(map)
+}
+
 /// Turns on the rights the library asks for, for the whole process. The
 /// caller then takes `SeRestorePrivilege` away from the thread that calls
 /// [`run`]: with it, files that nobody may write are opened for writing past
@@ -386,6 +451,13 @@ mod tests {
         let s = summary(&report, &log, RunStatus::Stopped).unwrap();
         assert_eq!((s.status.as_str(), s.done_files, s.total_files), ("stopped", 1, 3));
         assert_eq!(cut_short(&report, &log).unwrap(), s);
+        // The map of a restarted service: `a` moved, `b` cut short, `c` waits.
+        let states = |log| -> BTreeMap<String, Cell> {
+            found(&report, log).unwrap().into_iter().map(|(path, _, state)| (path, state)).collect()
+        };
+        let now = states(Some(&log));
+        assert_eq!((now["a"], now["b"], now["c"]), (Cell::Moved, Cell::Slow, Cell::Slow));
+        assert_eq!(states(None)["a"], Cell::Slow);
         assert_eq!(cut_short(&report, &dir.path().join("none.csv")).unwrap().total_files, 3);
 
         // Continued: `b` moved, `c` in use.
@@ -566,5 +638,14 @@ mod tests {
         // The rest of the large file read fast after the stop and stayed.
         assert!(t.moved > 80 << 20);
         assert!((t.used + t.moved + t.still_slow).abs_diff(used) < 4 << 20, "nothing is lost or counted twice");
+        // The same map for a service restarted since, from the files alone.
+        let again = recall(&data, &report, Some(&log), Duration::from_secs(60)).unwrap().snapshot().totals;
+        println!("RECALLED {again:?}");
+        let sum = |t: crate::map::Totals| t.moved + t.still_slow;
+        // The rest of the large file, when it read fast after the stop, stayed
+        // where it was; here it counts as moved.
+        let extra = sum(again).checked_sub(sum(t)).unwrap();
+        assert!(extra < 100 << 20, "{again:?}");
+        assert!((again.used + again.ok + sum(again)).abs_diff(used) < 4 << 20);
     }
 }
