@@ -11,10 +11,9 @@
 //! The log is that of the library (`REFRESH_HEADER`), so the summary, the list
 //! of files left and the map after a restart are made as on other volumes.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,15 +21,15 @@ use std::time::{Duration, Instant};
 
 use ssd_refresh::common::{Extent, Kind, Layout, Meta};
 use ssd_refresh::control::Control;
-use ssd_refresh::csv::CsvWriter;
 use ssd_refresh::outcome::RunStatus;
 use ssd_refresh::reader::{read_file, ReadOptions, ReadResult, Sample};
-use ssd_refresh::report::{read_refresh, read_scan, REFRESH_HEADER};
+use ssd_refresh::report::read_refresh;
 use ssd_refresh::sys;
 
 use crate::btrfs::{self, Moved};
 use crate::map::DiskMap;
-use crate::refresh::{summary, unfinished, RefreshSummary, Work, NEW_DATA_MBPS};
+use crate::refresh::{summary, RefreshSummary, Work, NEW_DATA_MBPS};
+use crate::run_log::{name, waiting, Log, Row};
 use crate::scan::{Progress, SAMPLE};
 
 /// The first row of the log: the chunks there were when the refresh began. A
@@ -76,26 +75,9 @@ struct Plan {
     left: Vec<(PathBuf, u64, &'static str, String)>,
 }
 
-/// The files of `report` that wait: slow, of a kind that has places, and not
-/// done in `log`.
-fn waiting(report: &Path, log: &Path, force: bool) -> io::Result<Vec<(PathBuf, u64, f64)>> {
-    let done: HashSet<String> = match log.exists() {
-        true => read_refresh(log)?
-            .into_iter()
-            .filter(|r| !unfinished(&r["status"]))
-            .map(|mut r| r.remove("path").unwrap_or_default())
-            .collect(),
-        false => HashSet::new(),
-    };
-    Ok(read_scan(report)?
-        .into_iter()
-        .filter(|r| {
-            let kind = Kind::parse(&r.kind);
-            let moves = kind.is_some_and(|k| k.movable() || k == Kind::Compressed);
-            r.status == "OK" && moves && (r.slow || force) && !done.contains(&r.path)
-        })
-        .map(|r| (r.path.into(), r.size, r.mbps))
-        .collect())
+/// Files btrfs packed are moved as well.
+fn has_places(kind: Kind) -> bool {
+    kind.movable() || kind == Kind::Compressed
 }
 
 /// The first address after the chunks there were when this refresh began.
@@ -170,7 +152,7 @@ fn plan(volume: &File, files: Vec<(PathBuf, u64, f64)>, before: u64, within: Dur
 pub(crate) fn work(root: &Path, report: &Path, log: Option<&Path>, mut work: Work) -> io::Result<Work> {
     let volume = btrfs::open(root)?;
     let log = log.unwrap_or(Path::new(""));
-    let files = waiting(report, log, false)?;
+    let files = waiting(report, log, false, has_places)?;
     let before = began(log)?.unwrap_or(u64::MAX);
     let (p, all) = plan(&volume, files, before, Duration::from_secs(10))?;
     if all {
@@ -224,46 +206,25 @@ impl Clock {
     }
 }
 
-struct Log {
-    rows: CsvWriter,
-    file: File,
-}
-
-impl Log {
-    #[allow(clippy::too_many_arguments)]
-    fn row(&mut self, path: &str, size: u64, status: &str, before: f64, after: Option<&ReadResult>, f: Option<&Slow>, detail: &str) -> io::Result<()> {
-        let hex = |h: Option<[u8; 32]>| h.map(|h| h.iter().map(|b| format!("{b:02x}")).collect::<String>()).unwrap_or_default();
-        let moved = if after.is_some() { size } else { 0 };
-        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let slow = after.is_some_and(|r| r.is_slow());
-        let flag = |v: bool| u8::from(v).to_string();
-        let extents = f.map_or(0, |f| f.extents).to_string();
-        self.rows.row([
-            path.to_string(),
-            size.to_string(),
-            status.to_string(),
-            format!("{before:.1}"),
-            format!("{:.1}", after.map_or(0.0, |r| r.mbps())),
-            "1".into(),
-            flag(slow),
-            moved.to_string(),
-            f.map_or(0, |f| f.chunks.len()).to_string(),
-            "0".into(),
-            extents.clone(),
-            extents,
-            "0".into(),
-            flag(status == "CHANGED"),
-            hex(f.and_then(|f| f.hash.flatten())),
-            hex(after.and_then(|r| r.sha256)),
-            detail.to_string(),
-            at.to_string(),
-            f.map(|f| f.meta.key()).unwrap_or_default(),
-            "1".into(),
-            flag(slow),
-        ])?;
-        // A run that is cut short goes on from here.
-        self.file.sync_data()
-    }
+/// The row of a file: `f`, if it was looked up, and what reading it after the
+/// move came to.
+#[allow(clippy::too_many_arguments)]
+fn write(out: &mut Log, path: &str, size: u64, status: &str, before: f64, after: Option<&ReadResult>, f: Option<&Slow>, detail: &str) -> io::Result<()> {
+    out.write(Row {
+        path,
+        size,
+        status,
+        before_mbps: before,
+        after_mbps: after.map_or(0.0, |r| r.mbps()),
+        after_slow: after.is_some_and(|r| r.is_slow()),
+        moved_bytes: if after.is_some() { size } else { 0 },
+        moves: f.map_or(0, |f| f.chunks.len()),
+        extents: f.map_or(0, |f| f.extents),
+        sha_before: f.and_then(|f| f.hash.flatten()),
+        sha_after: after.and_then(|r| r.sha256),
+        detail,
+        meta_key: f.map(|f| f.meta.key()).unwrap_or_default(),
+    })
 }
 
 /// What reading a file after its move came to.
@@ -356,14 +317,14 @@ pub(crate) fn run(
     let volume = btrfs::open(root)?;
     let vol = sys::volume(root)?;
     btrfs::sync(&volume);
-    let files = waiting(report, log, force)?;
+    let files = waiting(report, log, force, has_places)?;
     let earlier = if resume { began(log)? } else { None };
-    let mut out = Log { rows: CsvWriter::create(log, &REFRESH_HEADER, resume)?, file: File::open(log)? };
+    let mut out = Log::open(log, resume)?;
     let before = match earlier {
         Some(b) => b,
         None => {
             let end = btrfs::chunks(&volume)?.last().map_or(0, |c| c.end());
-            out.row(BEGAN, 0, "PARTIAL", 0.0, None, None, &end.to_string())?;
+            write(&mut out, BEGAN, 0, "PARTIAL", 0.0, None, None, &end.to_string())?;
             end
         }
     };
@@ -373,7 +334,6 @@ pub(crate) fn run(
         files = plan.files.len(), chunks = plan.chunks.len(), mib = total_bytes >> 20,
         "btrfs: the slow files are moved with their chunks"
     );
-    let name = |p: &Path| String::from_utf8_lossy(p.as_os_str().as_bytes()).into_owned();
     let mut clock = Clock {
         start: Instant::now(),
         total: plan.chunks.values().map(Todo::secs).sum(),
@@ -390,7 +350,7 @@ pub(crate) fn run(
         },
     };
     for (path, size, status, why) in std::mem::take(&mut plan.left) {
-        out.row(&name(&path), size, status, 0.0, None, None, &why)?;
+        write(&mut out, &name(&path), size, status, 0.0, None, None, &why)?;
         clock.p.kept += 1;
         clock.p.files_done += 1;
     }
@@ -456,15 +416,15 @@ pub(crate) fn run(
                 match &found {
                     Check::Fine(read, changed) => {
                         let status = if *changed { "CHANGED" } else { "OK" };
-                        out.row(&path, f.size, status, f.mbps, Some(read), Some(f), "")?;
+                        write(out, &path, f.size, status, f.mbps, Some(read), Some(f), "")?;
                         if read.is_slow() {
                             if let (Some(map), Some(l)) = (&map, read.source.as_ref().map(|s| &s.layout)) {
                                 map.lock().unwrap().still_slow(l);
                             }
                         }
                     }
-                    Check::Damaged(status, why) => out.row(&path, f.size, status, f.mbps, None, Some(f), why)?,
-                    Check::Gone => out.row(&path, f.size, "SKIP_CHANGED", f.mbps, None, Some(f), "")?,
+                    Check::Damaged(status, why) => write(out, &path, f.size, status, f.mbps, None, Some(f), why)?,
+                    Check::Gone => write(out, &path, f.size, "SKIP_CHANGED", f.mbps, None, Some(f), "")?,
                 }
                 let mut c = clock.lock().unwrap();
                 c.p.files_done += 1;
@@ -553,7 +513,7 @@ pub(crate) fn run(
                 for i in files {
                     let f = &mut plan.files[i];
                     f.chunks.clear();
-                    out.row(&name(&f.path), f.size, status, f.mbps, None, Some(f), &why)?;
+                    write(&mut out, &name(&f.path), f.size, status, f.mbps, None, Some(f), &why)?;
                     let mut c = clock.lock().unwrap();
                     c.p.files_done += 1;
                     if status == "MOVE_FAILED" { c.p.failed += 1 } else { c.p.kept += 1 }
@@ -697,7 +657,7 @@ mod tests {
         let log = report.with_extension("log.csv");
         let found = scan::run(&root, &report, &Settings::default(), &|| false, None, Arc::new(|_| {})).unwrap();
         println!("SCAN {found:?}");
-        let rows = read_scan(&report).unwrap();
+        let rows = ssd_refresh::report::read_scan(&report).unwrap();
         let row = |p: &Path| rows.iter().find(|r| Path::new(&r.path) == p);
         assert_eq!((found.error_files, found.compressed_files), (0, 0));
         assert_eq!(row(&data.join("packed/half.bin")).unwrap().status, "OK", "a packed file is measured");
@@ -717,7 +677,7 @@ mod tests {
         // What the map shows is what the system counts.
         let places = btrfs::used_places(&volume, &btrfs::chunks(&volume).unwrap()).unwrap();
         println!("IN USE {} MiB of data, {} MiB of the drive", in_use() >> 20, places.iter().map(|p| p.1).sum::<u64>() >> 20);
-        let waits = waiting(&report, Path::new(""), true).unwrap();
+        let waits = waiting(&report, Path::new(""), true, has_places).unwrap();
         let (p, _) = plan(&volume, waits, u64::MAX, Duration::MAX).unwrap();
         println!("PLAN {} files in {} chunks, {} MiB", p.files.len(), p.chunks.len(), p.chunks.values().map(|t| t.used).sum::<u64>() >> 20);
         let old: BTreeMap<PathBuf, Vec<u64>> = rows

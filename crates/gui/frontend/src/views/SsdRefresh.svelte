@@ -1,7 +1,7 @@
 <script lang="ts">
   // «Обновление SSD» (PLAN §6в): the speed check. It reads every file of a
   // volume on an internal SSD and finds those that read slowly — old data
-  // whose cells have weakened — and moves the slow ones to a new place.
+  // whose cells have weakened — and has the slow ones written anew.
   import { onMount } from 'svelte';
   import { api } from '../lib/api';
   import { m } from '../lib/paraglide/messages';
@@ -47,6 +47,7 @@
       case 'unknown_type': return m.ssd_why_unknown_type();
       case 'file_system': return isWindows() ? m.ssd_why_file_system({ fs: fsName(v) }) : m.ssd_why_file_system_linux({ fs: fsName(v) });
       case 'btrfs_layout': return m.ssd_why_btrfs_layout();
+      case 'ntfs_driver': return m.ssd_why_ntfs_driver();
       default: return '';
     }
   }
@@ -83,6 +84,7 @@
       case 'read': return m.ssd_stage_read();
       case 'recheck': return m.ssd_stage_recheck();
       case 'refresh':
+        if (p.step === 'rewrite') return m.ssd_stage_rewrite();
         return p.step === 'move' ? m.ssd_stage_move() : p.step === 'check' ? m.ssd_stage_compare() : m.ssd_stage_hash();
       default: return p.stage;
     }
@@ -176,6 +178,7 @@
     const write = formatBytes(p.write_bytes);
     const w: { text: string; strong?: boolean }[] = [];
     if (btrfs) w.push({ text: m.ssd_pre_what_btrfs({ count: p.files, size, write }) }, { text: m.ssd_pre_verify_btrfs() });
+    else if (p.in_place) w.push({ text: m.ssd_pre_what_in_place({ count: p.files, size }) });
     else w.push({ text: isWindows() ? m.ssd_pre_what({ count: p.files, size }) : m.ssd_pre_what_linux({ count: p.files, size }) });
     w.push({ text: m.ssd_pre_time({ time: roughTime(p.secs) }) });
     const fresh = p.jobs.filter((j) => j.last_copy && Date.now() - Date.parse(j.last_copy) < 14 * DAY);
@@ -184,6 +187,7 @@
     else w.push({ text: m.ssd_pre_copy({ jobs: jobList(p) }) });
     const grows = p.jobs.filter((j) => j.grows);
     if (grows.length > 0) w.push({ text: m.ssd_pre_grows({ jobs: grows.map((j) => `«${j.name}»`).join(', '), size: write }) });
+    else if (p.in_place && p.jobs.length > 0) w.push({ text: m.ssd_pre_same() });
     if (p.shadow_copies) {
       // Windows makes room for its own; a snapshot of LVM that is full is lost.
       if (isWindows()) w.push({ text: m.ssd_pre_shadow({ count: p.shadow_copies }) });
@@ -193,7 +197,7 @@
     if (selectedRow && p.bytes > selectedRow.used_bytes / 2) w.push({ text: m.ssd_pre_most({ percent: Math.min(100, Math.round((100 * p.bytes) / selectedRow.used_bytes)) }), strong: true });
     if (p.on_battery) w.push({ text: m.ssd_pre_battery(), strong: true });
     w.push({ text: m.ssd_pre_exclusive() });
-    w.push({ text: btrfs ? m.ssd_pre_left_btrfs() : m.ssd_pre_left() });
+    w.push({ text: btrfs ? m.ssd_pre_left_btrfs() : p.in_place ? m.ssd_pre_left_in_place() : m.ssd_pre_left() });
     return w;
   }
   const jobList = (p: SsdPreflight) =>

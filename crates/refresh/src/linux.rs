@@ -57,6 +57,9 @@ const FMR_OWN_FREE: u64 = 1;
 /// What is in use on the volume at `root`: ext4 keeps no bitmap to read, but
 /// answers for its whole device with a list of what each place is.
 pub(crate) fn usage(root: &Path) -> io::Result<Usage> {
+    if let Some(usage) = crate::in_place::usage(root) {
+        return usage;
+    }
     let folder = File::open(root)?;
     if crate::btrfs::is_btrfs(&folder) {
         let (_, total) = crate::btrfs::device(root).ok_or(io::ErrorKind::Unsupported)?;
@@ -127,10 +130,14 @@ fn usage_of(records: &[FsMap], device_bytes: u64) -> Usage {
     Usage { total: device_bytes.max(at), used }
 }
 
-/// The identity of the file system at `root`: ext4 makes it from its UUID.
+/// The identity of the file system at `root`: ext4 makes it from its UUID,
+/// NTFS has a number of its own.
 /// Its device number, which the library goes by, belongs to another volume
 /// after a restart.
 pub(crate) fn serial(root: &Path) -> io::Result<u64> {
+    if let Some(serial) = crate::in_place::serial(root) {
+        return serial;
+    }
     let path = std::ffi::CString::new(root.as_os_str().as_bytes())?;
     // SAFETY: plain data, filled by the call.
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };

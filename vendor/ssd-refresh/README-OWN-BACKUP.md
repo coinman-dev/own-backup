@@ -123,6 +123,13 @@ Changes (2026-12-25, 2026-12-26):
   of a packed file not its length). Packed files are then measured on the
   device (`open_volume_direct`). Own Backup moves the data itself
   (`crates/refresh/src/btrfs*.rs`); `refresh` here still refuses btrfs.
+- `src/sys/linux.rs`, `src/sys/unix.rs` (2026-12-26, NTFS on Linux): the
+  attributes that the driver `ntfs3` gives of a file (`ntfs_attributes`) — it
+  does not tell the places of packed files, and warns in the kernel log for
+  each one asked. The lease of `has_other_writers` signals with SIGURG: the
+  usual SIGIO ends the process when another program opens the file in that
+  moment. Own Backup writes such files anew itself
+  (`crates/refresh/src/in_place.rs`).
 - Tests for the observer in `src/control.rs`, `src/progress.rs`,
   `src/reader.rs` and `src/refresh/file_tests.rs`; the new fields in
   `src/gui_messages_tests.rs` and in a test of `src/verify.rs`.

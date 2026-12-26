@@ -3,22 +3,30 @@
 # a stand guest with the package installed and its service running:
 #
 #   linux-vm.py up --disks 3 --size 4 --bus nvme,sata-ssd,sata-hdd
-#   sudo scripts/lab/linux-ssd-refresh-scenario.sh LAB [ext4|btrfs]
+#   sudo scripts/lab/linux-ssd-refresh-scenario.sh LAB [ext4|btrfs|ntfs|exfat]
 #
 # LAB is `cargo build --release -p own-backup-service --example ssd_refresh_lab`.
 # The three disks are wiped. On the NVMe disk lies a logical volume with ext4;
 # under it a device-mapper `delay` makes the places of its files, and only
 # those, answer reads after 0.1 s: old data that reads slowly. A file that is
 # moved is fast (on btrfs often not: a chunk that was emptied is used again,
-# and the delay stays with the place). The btrfs has the subvolumes @ and
-# @home and a snapshot. LAB then drives the service: copies, check, refresh, stop,
+# and the delay stays with the place). NTFS and exFAT are written anew where they
+# lie: over the slow disk lies a device-mapper `snapshot`, which gives what was
+# written since from another place, fast, as an SSD does. The btrfs has the
+# subvolumes @ and @home and a snapshot. LAB then drives the service: copies, check, refresh, stop,
 # the service stopped and killed in the middle, restore of both copies.
 # Each check prints `CHECK <id> PASS|FAIL <text>`; the exit code is the number
 # of FAILs. Evidence: /var/tmp/obk-ssd-evidence.
 set -uo pipefail
 LAB=$(readlink -f "${1:?the ssd_refresh_lab program}")
 FS=${2:-ext4}
-case $FS in ext4) DELAY=100 ;; btrfs) DELAY=80; export OB_LAB_SUBVOL=@ ;; *) echo "ext4 or btrfs" >&2; exit 2 ;; esac
+IN_PLACE=
+case $FS in
+ext4) DELAY=100 ;;
+btrfs) DELAY=80; export OB_LAB_SUBVOL=@ ;;
+ntfs | exfat) DELAY=100 IN_PLACE=1 ;;
+*) echo "ext4, btrfs, ntfs or exfat" >&2; exit 2 ;;
+esac
 [[ $(id -u) -eq 0 ]] || { echo "run as root" >&2; exit 2; }
 systemctl is-active -q own-backup || { echo "the service is not running" >&2; exit 2; }
 disk() { lsblk -dnpo NAME,SERIAL | awk -v s="ob-data-$1" '$2==s {print $1}'; }
@@ -53,15 +61,20 @@ for line in sys.stdin:
 }
 
 # LVM must see the physical volume through the delay only.
-printf 'devices { global_filter = [ "r|^/dev/nvme.*|" ] }\n' >/etc/lvm/lvmlocal.conf
+printf 'devices { global_filter = [ "a|^/dev/mapper/obpv$|", "r|.*|" ] }\n' >/etc/lvm/lvmlocal.conf
 for m in "$S" /mnt/ob-other /mnt/ob-img /mnt/ob-hdd; do mountpoint -q "$m" && umount -R "$m"; done
 dmsetup ls | awk '/^obslow-/ {print $1}' | xargs -r dmsetup remove --force >/dev/null 2>&1
-dmsetup remove obpv >/dev/null 2>&1
+dmsetup remove --retry obpv >/dev/null 2>&1
+dmsetup remove --retry obold >/dev/null 2>&1
 wipefs -a -q "$NVME"* "$SSD"* "$HDD"* 2>/dev/null
 (
     set -e
     modprobe dm-delay
-    parted -s "$NVME" mklabel gpt mkpart ob-pv 1MiB 100%
+    if [[ $IN_PLACE ]]; then
+        parted -s "$NVME" mklabel gpt mkpart ob-pv 1MiB 2400MiB mkpart ob-new 2400MiB 100%
+    else
+        parted -s "$NVME" mklabel gpt mkpart ob-pv 1MiB 100%
+    fi
     parted -s "$SSD" mklabel gpt mkpart ob-other ext4 1MiB 1537MiB mkpart ob-img ext4 1537MiB 100%
     parted -s "$HDD" mklabel gpt mkpart ob-hdd ext4 1MiB 100%
     udevadm settle
@@ -79,6 +92,12 @@ wipefs -a -q "$NVME"* "$SSD"* "$HDD"* 2>/dev/null
         mount -o subvol=@ /dev/obslow/slow "$S"
         mkdir "$S/home" && mount -o subvol=@home /dev/obslow/slow "$S/home"
         echo person >"$S/home/person"
+    elif [[ $FS == ntfs ]]; then
+        mkfs.ntfs -q -Q -F -L Films /dev/obslow/slow
+        mount -t ntfs3 /dev/obslow/slow "$S"
+    elif [[ $FS == exfat ]]; then
+        mkfs.exfat -L Films /dev/obslow/slow
+        mount -t exfat /dev/obslow/slow "$S"
     else
         mkfs.ext4 -q -F /dev/obslow/slow
         mount /dev/obslow/slow "$S"
@@ -116,7 +135,12 @@ wipefs -a -q "$NVME"* "$SSD"* "$HDD"* 2>/dev/null
               if (a == to) { to = b; next }
               out(from, to, 1); out(to, a, 0); from = a; to = b }
             END { out(from, to, 1); out(to, n, 0) }' >"$EV/table"
-    dmsetup reload obpv "$EV/table"
+    if [[ $IN_PLACE ]]; then
+        dmsetup create obold "$EV/table"
+        dmsetup reload obpv --table "0 $N snapshot /dev/mapper/obold /dev/disk/by-partlabel/ob-new N 128"
+    else
+        dmsetup reload obpv "$EV/table"
+    fi
     dmsetup resume obpv
 ) >"$EV/setup.out" 2>&1
 check setup "$(verdict $?)" "$(grep -c delay "$EV/table") slow places of $(wc -l <"$EV/table")"
@@ -148,6 +172,19 @@ grep -q '^LAB-OK' "$EV/lab.out"
 check service "$(verdict $?)" "$(grep -E '^(DONE|LAB-|thread)' "$EV/lab.out" | cut -c1-400 | tr '\n' ' ')"
 grep '^PREFLIGHT ' "$EV/lab.out" | grep -q '"shadow_copies":1'
 check lvm-snapshot "$(verdict $?)" "an LVM snapshot is counted before a refresh"
+if [[ $IN_PLACE ]]; then
+    python3 - "$EV/lab.out" <<'PY'
+import json, re, sys
+text = open(sys.argv[1]).read()
+facts = json.loads(re.search(r"^PREFLIGHT (.*)$", text, re.M)[1])
+assert facts["in_place"] and not facts["jobs"][0]["grows"] and facts["write_bytes"] == facts["bytes"]
+copies = [int(n) for n in re.findall(r"^COPY(?:-AFTER-STOP)? success .*?(\d+) MiB", text, re.M)]
+print(copies)
+# The first is the full one; then nothing changed, whatever was written anew.
+assert copies[0] > 200 and copies[1] < 20 and copies[-1] < 20
+PY
+    check in-place "$(verdict $?)" "incremental copies after the refresh do not grow"
+fi
 python3 - "$EV/lab.out" "$FS" <<'PY'
 import json, sys
 s = json.loads(next(l for l in open(sys.argv[1]) if l.startswith("DONE "))[5:])
@@ -169,6 +206,10 @@ if [[ $FS == btrfs ]]; then
     check scrub "$(verdict $?)" "$(tail -1 "$EV/scrub.out")"
     umount -R "$S" && btrfs check /dev/obslow/slow >"$EV/fsck.out" 2>&1
     check fsck "$(verdict $?)" "$(grep 'error' "$EV/fsck.out")"
+elif [[ $IN_PLACE ]]; then
+    umount "$S"
+    if [[ $FS == ntfs ]]; then ntfsfix -n /dev/obslow/slow; else fsck.exfat -n /dev/obslow/slow; fi >"$EV/fsck.out" 2>&1
+    check fsck "$(verdict $?)" "$(tail -1 "$EV/fsck.out")"
 else
     umount "$S" && e2fsck -fn /dev/obslow/slow >"$EV/fsck.out" 2>&1
     check fsck "$(verdict $?)" "$(tail -1 "$EV/fsck.out")"

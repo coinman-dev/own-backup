@@ -100,10 +100,17 @@ pub fn open_direct(p: &Path) -> io::Result<super::ReadHandle> {
     }
 }
 
+/// Own Backup: which signal tells the holder of a lease that another program waits for it.
+pub const F_SETSIG: libc::c_int = 10;
+
 /// Uses a read lease to detect writers: F_SETLEASE(F_RDLCK) fails with EAGAIN while anyone has the
 /// file open for writing. The lease is released at once.
 pub fn has_other_writers(p: &Path) -> Option<bool> {
     let f = open_plain(p, 0).ok()?;
+    // Own Backup: a program that opens the file for writing in this moment makes the kernel send
+    // SIGIO to the holder of the lease, which ends a process that does not expect it. SIGURG is
+    // ignored by default.
+    unsafe { libc::fcntl(f.as_raw_fd(), F_SETSIG, libc::SIGURG) };
     let r = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) };
     if r == 0 {
         unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK) };
@@ -115,8 +122,8 @@ pub fn has_other_writers(p: &Path) -> Option<bool> {
     }
 }
 
-/// Own Backup: a file system whose files FIEMAP does not place on the disk, and that has a device
-/// number for each subvolume (btrfs). The program that knows it answers.
+/// Own Backup: a file system whose files FIEMAP does not place on the disk (btrfs, exFAT, FAT), or
+/// that has a device number for each subvolume (btrfs). The program that knows it answers.
 pub struct Subvolumes {
     /// More folders to walk, when the whole volume at `root` is scanned.
     pub roots: fn(root: &Path) -> Vec<PathBuf>,
@@ -152,7 +159,39 @@ pub fn open_volume_direct(vol: &VolumeInfo) -> io::Result<super::ReadHandle> {
     })
 }
 
+/// Own Backup: what NTFS says of a file (the driver ntfs3 gives its attributes as four bytes).
+/// Other file systems have no such attribute.
+pub fn ntfs_attributes(f: &File, m: &mut Meta) {
+    let mut bytes = [0u8; 4];
+    // SAFETY: the name ends with NUL, the length is that of the buffer.
+    let got = unsafe {
+        libc::fgetxattr(
+            f.as_raw_fd(),
+            c"system.ntfs_attrib".as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+        )
+    };
+    if got != 4 {
+        return;
+    }
+    let has = |bit: u32| u32::from_le_bytes(bytes) & bit != 0;
+    m.sparse = has(0x200);
+    // A regular file with a reparse point: packed by Windows itself (WOF), or in a cloud.
+    m.reparse = has(0x400);
+    m.compressed = has(0x800);
+    m.encrypted = has(0x4000);
+}
+
 pub fn layout(f: &File, m: &Meta, _block: u64) -> io::Result<Layout> {
+    // Own Backup: ntfs3 does not tell the places of these, and writes a warning to the kernel log
+    // for each one that is asked.
+    if m.compressed || m.reparse {
+        return Ok(Layout {
+            compressed: m.compressed,
+            ..Default::default()
+        });
+    }
     if let Some(l) = SUBVOLUMES.get().and_then(|s| (s.layout)(f, m)) {
         return l;
     }
@@ -279,6 +318,7 @@ fn fs_name(t: i64) -> String {
         0x4d44 => "vfat".into(),
         0x2011_BAB0 => "exfat".into(),
         0x5346_544e => "ntfs".into(),
+        0x7366_746e => "ntfs3".into(), // Own Backup
         x => format!("0x{x:x}"),
     }
 }

@@ -707,12 +707,16 @@
     "ru": "На этом томе Btrfs уже идёт другая служебная операция (balance, добавление или удаление диска). Дождитесь её конца и повторите.",
     "en": "Another maintenance operation is already running on this Btrfs volume (a balance, a device being added or removed). Wait for it to end and try again."
   },
+  "grpc_server.ssd_refresh_no_write": {
+    "ru": "Записать на том нельзя: он подключён только для чтения, или ядро не разрешает запись на подключённый том (%{error}).",
+    "en": "The volume cannot be written to: it is mounted read-only, or the kernel does not allow writing to a mounted volume (%{error})."
+  },
   "grpc_server.ssd_refresh_failing_disk": {
     "ru": "Диск сообщает о неисправности (%{detail}). Обновлять его данные нельзя: сделайте копию и замените диск.",
     "en": "The disk reports a failure (%{detail}). Its data must not be refreshed: make a copy and replace the disk."
   },
   "grpc_server.ssd_refresh_mismatch": {
-    "ru": "После переноса содержимое не удалось подтвердить: %{files}. Восстановите эти файлы из резервной копии.",
-    "en": "The data could not be confirmed after the move: %{files}. Restore these files from a backup."
+    "ru": "Содержимое не удалось подтвердить: %{files}. Восстановите эти файлы из резервной копии.",
+    "en": "The data could not be confirmed: %{files}. Restore these files from a backup."
   }
 }

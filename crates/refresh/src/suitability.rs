@@ -1,7 +1,8 @@
 //! Which volumes are offered (owner, 25.12): those on internal solid-state
 //! disks only, with a file system that moves files for us — NTFS on Windows
 //! (`FSCTL_MOVE_FILE`), ext4 (`EXT4_IOC_MOVE_EXT`) and btrfs (balance; owner,
-//! 26.12) on Linux. A disk that
+//! 26.12) on Linux; there also NTFS, exFAT and FAT32 (owner, 26.12), whose
+//! files are written anew where they lie. A disk that
 //! spins gains nothing, one attached from outside may sit behind a slow
 //! bridge (USB 2.0 makes every file "slow"), and of a virtual disk nobody
 //! knows what it is made of. Volumes on spinning disks are not listed at all
@@ -31,6 +32,9 @@ pub enum Unsuitable {
     /// A btrfs on several drives, or with chunks laid out in a way that is
     /// not known here.
     BtrfsLayout,
+    /// Linux: an NTFS mounted by `ntfs-3g`, a program, and not by the driver
+    /// `ntfs3` of the kernel, which tells where a file lies.
+    NtfsDriver,
 }
 
 /// The file systems this platform's refresh works with.
@@ -38,7 +42,7 @@ pub fn file_system_supported(fs: FileSystem) -> bool {
     if cfg!(windows) {
         fs == FileSystem::Ntfs
     } else {
-        matches!(fs, FileSystem::Ext4 | FileSystem::Btrfs)
+        matches!(fs, FileSystem::Ext4 | FileSystem::Btrfs | FileSystem::Ntfs | FileSystem::ExFat | FileSystem::Fat32)
     }
 }
 
@@ -128,8 +132,9 @@ mod tests {
 
     #[test]
     fn the_platform_decides_the_file_system() {
-        assert_eq!(file_system_supported(FileSystem::Ntfs), cfg!(windows));
+        assert!(file_system_supported(FileSystem::Ntfs));
         assert_eq!(file_system_supported(FileSystem::Ext4), !cfg!(windows));
-        assert!(!file_system_supported(FileSystem::ExFat));
+        assert_eq!(file_system_supported(FileSystem::ExFat), !cfg!(windows));
+        assert!(!file_system_supported(FileSystem::ReFs));
     }
 }

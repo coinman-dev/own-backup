@@ -24,7 +24,8 @@ fn open_read(p: &Path) -> io::Result<File> {
 
 pub fn meta(f: &File) -> io::Result<Meta> {
     let m = f.metadata()?;
-    Ok(Meta {
+    #[allow(unused_mut)]
+    let mut meta = Meta {
         size: m.len(),
         id: (m.dev(), m.ino()),
         links: m.nlink(),
@@ -33,7 +34,10 @@ pub fn meta(f: &File) -> io::Result<Meta> {
         seq: 0,
         sparse: m.blocks() * 512 < m.len(),
         ..Default::default()
-    })
+    };
+    #[cfg(target_os = "linux")]
+    super::ntfs_attributes(f, &mut meta);
+    Ok(meta)
 }
 
 /// Width of the terminal in columns, if stdout is a terminal.

@@ -4984,7 +4984,7 @@ impl BackupService for BackupServiceImpl {
                 tr!(
                     "grpc_server.ssd_refresh_unsuitable",
                     volume = volume,
-                    fs = if cfg!(windows) { "NTFS" } else { "ext4, Btrfs" }
+                    fs = if cfg!(windows) { "NTFS" } else { "ext4, Btrfs, NTFS, exFAT, FAT32" }
                 )
                 .into_owned(),
             ));
@@ -5056,6 +5056,10 @@ impl BackupService for BackupServiceImpl {
                     // btrfs does one such thing at a time.
                     std::io::ErrorKind::ResourceBusy if refresh => {
                         tr!("grpc_server.ssd_refresh_btrfs_busy").into_owned()
+                    }
+                    // Files that may not be read are left out one by one.
+                    std::io::ErrorKind::PermissionDenied if refresh && cfg!(target_os = "linux") => {
+                        tr!("grpc_server.ssd_refresh_no_write", error = e).into_owned()
                     }
                     _ => e.to_string(),
                 }),
@@ -5139,13 +5143,16 @@ impl BackupServiceImpl {
             let facts = own_backup_refresh::scan::volume_facts(&root(&volume))?;
             let same = on_same_place(&volume);
             let last_copy = |id: &str| store.last_success(id).map(|r| r.finished_at);
+            let mut jobs = jobs_of_volume(&volume, &store.list(), &last_copy, &same);
+            // What is written anew in its place is nothing new to a copy.
+            jobs.iter_mut().for_each(|j| j.grows &= !work.in_place);
             Ok(Preflight {
                 work,
                 resumes: last.refresh.as_ref().is_some_and(|r| r.unfinished()),
                 is_system: facts.is_system,
                 free_bytes: facts.free_bytes,
                 health: facts.health,
-                jobs: jobs_of_volume(&volume, &store.list(), &last_copy, &same),
+                jobs,
                 shadow_copies: crate::ssd_refresh::shadow_copies(&volume),
                 on_battery: on_battery(),
                 volume,

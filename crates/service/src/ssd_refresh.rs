@@ -12,7 +12,8 @@
 //! another program's reads and writes would spoil the timing. Scheduled
 //! copies wait for it.
 //!
-//! On Linux a volume is a mount point and the file system is ext4 or btrfs:
+//! On Linux a volume is a mount point and the file system is ext4, btrfs,
+//! NTFS, exFAT or FAT32:
 //! what is different there is in [`linux`].
 
 #[cfg(target_os = "linux")]
@@ -1131,15 +1132,14 @@ mod tests {
             disk(5, "NVMe SSD", &[('-', FileSystem::Fat32, 100), ('C', FileSystem::Ntfs, 500), ('D', FileSystem::Ntfs, 400)]),
             disk(2, "SATA HDD", &[('F', FileSystem::Ntfs, 2000)]),
             disk(7, "USB SSD", &[('G', FileSystem::ExFat, 64)]),
-            disk(3, "SATA SSD", &[('H', FileSystem::ExFat, 960)]),
+            disk(3, "SATA SSD", &[('H', FileSystem::ReFs, 960)]),
             disk(9, "iSCSI SSD", &[('Z', FileSystem::Ntfs, 50)]),
         ];
         let rows = volume_rows(&disks, &kind);
         let names: Vec<&str> = rows.iter().map(|r| r.volume.as_str()).collect();
         assert_eq!(names, ["C:", "D:", "F:", "G:", "H:", "Z:"]);
         let why: Vec<Option<Unsuitable>> = rows.iter().map(|r| r.unsuitable).collect();
-        let fs_ok = cfg!(windows);
-        assert_eq!(why[0], (!fs_ok).then_some(Unsuitable::FileSystem));
+        assert_eq!(why[0], None);
         assert_eq!(why[2], Some(Unsuitable::Hdd));
         assert_eq!(why[3], Some(Unsuitable::External));
         assert_eq!(why[4], Some(Unsuitable::FileSystem));

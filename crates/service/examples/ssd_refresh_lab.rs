@@ -125,6 +125,9 @@ mod lab {
 
     async fn copy(c: &mut BackupClient, job: &str) -> Result<JobRun> {
         let old = last_run(c, job).await?.map(|r| r.id).unwrap_or_default();
+        // A copy is in the activity a moment before it leaves the queue, and
+        // the same job is not queued twice.
+        tokio::time::sleep(Duration::from_secs(2)).await;
         c.run_job(job).await?;
         let run = finished(c, job, &old).await?;
         let size = std::fs::metadata(&run.image_path).map(|m| m.len() >> 20).unwrap_or(0);

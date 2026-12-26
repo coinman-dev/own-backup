@@ -15,8 +15,12 @@ pub mod btrfs;
 mod btrfs_refresh;
 pub mod estimate;
 #[cfg(target_os = "linux")]
+mod in_place;
+#[cfg(target_os = "linux")]
 pub mod linux;
 pub mod map;
 pub mod refresh;
+#[cfg(target_os = "linux")]
+mod run_log;
 pub mod scan;
 pub mod suitability;

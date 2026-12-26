@@ -4,7 +4,9 @@
 //! system to move its data to free places (NTFS: `FSCTL_MOVE_FILE`, what the
 //! Windows defragmenter uses; ext4: `EXT4_IOC_MOVE_EXT`, what e4defrag uses),
 //! and reads it again: the same hash, or the run stops. On btrfs the files
-//! are moved in another way ([`crate::btrfs`]).
+//! are moved in another way ([`crate::btrfs`]), and on the file systems of
+//! Windows on Linux they are written anew where they lie
+//! ([`crate::in_place`]).
 //! It leaves alone what another program may be writing. Nothing but the place
 //! of the data changes: no content, no times, no names.
 //!
@@ -48,6 +50,9 @@ pub struct Work {
     /// What is written: the files; on btrfs all that lies in one chunk with
     /// them.
     pub write_bytes: u64,
+    /// The files are written anew where they lie (Linux: NTFS, exFAT, FAT):
+    /// for an incremental copy nothing changes.
+    pub in_place: bool,
 }
 
 /// New data on a SATA SSD, for the first estimate.
@@ -95,7 +100,9 @@ pub fn work(report: &Path, log: Option<&Path>) -> io::Result<Work> {
 pub fn work_on(root: &Path, report: &Path, log: Option<&Path>) -> io::Result<Work> {
     let work = work(report, log)?;
     #[cfg(target_os = "linux")]
-    if work.files > 0 && crate::btrfs::device(root).is_some() {
+    if crate::in_place::is_here(root) {
+        return Ok(crate::in_place::work(work));
+    } else if work.files > 0 && crate::btrfs::device(root).is_some() {
         return crate::btrfs_refresh::work(root, report, log, work);
     }
     let _ = root;
@@ -354,6 +361,9 @@ pub fn run(
         crate::btrfs::install();
         if crate::btrfs::open(root).is_ok_and(|f| crate::btrfs::is_btrfs(&f)) {
             return crate::btrfs_refresh::run(root, report, log, resume, force, stop, map, on_progress);
+        }
+        if crate::in_place::is_here(root) {
+            return crate::in_place::run(root, report, log, resume, force, stop, map, on_progress);
         }
     }
     let ctl = Control::new(None);

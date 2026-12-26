@@ -428,6 +428,10 @@ pub fn run(
         let e = estimate.lock().unwrap();
         (e.read_bytes(), e.compressed())
     };
+    // There a folder does not tell which of its files NTFS packed: the report
+    // does, after the run.
+    #[cfg(target_os = "linux")]
+    let compressed = packed(report).unwrap_or(compressed);
     match outcome.status {
         RunStatus::Completed | RunStatus::Stopped => Ok(ScanSummary::from_outcome(
             &outcome,
@@ -438,6 +442,18 @@ pub fn run(
         )),
         other => Err(io::Error::other(format!("the check could not run: {other:?}"))),
     }
+}
+
+/// The files that were left out because NTFS, or Windows itself, packed them:
+/// their number and size.
+#[cfg(target_os = "linux")]
+fn packed(report: &Path) -> io::Result<(u64, u64)> {
+    use ssd_refresh::common::Kind;
+    let rows = ssd_refresh::report::read_scan(report)?;
+    let left = |r: &&ssd_refresh::report::ScanRecord| {
+        r.status == "SKIP" && matches!(Kind::parse(&r.kind), Some(Kind::Compressed | Kind::Reparse))
+    };
+    Ok(rows.iter().filter(left).fold((0, 0), |(n, size), r| (n + 1, size + r.size)))
 }
 
 #[cfg(test)]

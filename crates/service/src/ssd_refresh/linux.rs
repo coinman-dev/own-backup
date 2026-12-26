@@ -115,7 +115,7 @@ fn rows_of(mounts: &[MountEntry], disks: &[DiskInfo], machine: &Machine<'_>) -> 
     let mut rows: Vec<VolumeRow> = volumes
         .into_iter()
         .filter_map(|(name, mut at)| {
-            let offered = matches!(at[0].fstype.as_str(), "ext4" | "btrfs");
+            let offered = matches!(at[0].fstype.as_str(), "ext4" | "btrfs" | "ntfs3" | "exfat" | "vfat");
             // Of the places it is mounted at: the whole file system before a
             // folder of it, the shortest path before the others.
             let whole = |m: &MountEntry| m.fs_root == "/" || m.fstype == "btrfs";
@@ -166,6 +166,11 @@ fn rows_of(mounts: &[MountEntry], disks: &[DiskInfo], machine: &Machine<'_>) -> 
                     &kinds,
                 )
                 .err()
+                .map(|why| match (why, file_system) {
+                    // ntfs-3g, or the kernel's driver before and after ntfs3.
+                    (Unsuitable::FileSystem, FileSystem::Ntfs) => Unsuitable::NtfsDriver,
+                    (why, _) => why,
+                })
                 .or_else(|| {
                     let refused = m.fstype == "btrfs" && !(machine.btrfs)(&m.mount_point);
                     refused.then_some(Unsuitable::BtrfsLayout)
@@ -314,6 +319,9 @@ mod tests {
 41 26 0:55 / /tmp rw - tmpfs tmpfs rw
 42 26 8:33 / /mnt/disk rw - ext4 /dev/sdc1 rw
 43 26 0:61 / /mnt/two rw - btrfs /dev/mapper/two rw
+44 26 252:5 / /mnt/films rw - ntfs3 /dev/dm-5 rw
+45 26 8:21 / /mnt/share rw - exfat /dev/sdb5 rw
+46 26 8:22 / /mnt/xfs rw - xfs /dev/sdb6 rw
 ";
 
     #[test]
@@ -350,7 +358,7 @@ mod tests {
         let rows = rows_of(&linux_block::parse_mountinfo(MOUNTS), &[inventory], &machine);
         let of = |v: &str| rows.iter().find(|r| r.volume == v).unwrap_or_else(|| panic!("{v}"));
         let names: Vec<&str> = rows.iter().map(|r| r.volume.as_str()).collect();
-        assert_eq!(names, ["/", "/home", "/mnt/disk", "/mnt/old", "/mnt/over", "/mnt/seen", "/mnt/two", "/mnt/usb", "/mnt/win"]);
+        assert_eq!(names, ["/", "/home", "/mnt/disk", "/mnt/films", "/mnt/old", "/mnt/over", "/mnt/seen", "/mnt/share", "/mnt/two", "/mnt/usb", "/mnt/win", "/mnt/xfs"]);
         assert_eq!(of("/").unsuitable, None);
         assert!(of("/").is_system && !of("/mnt/seen").is_system);
         assert_eq!((of("/").size_bytes, of("/").used_bytes), (100, 40));
@@ -363,6 +371,10 @@ mod tests {
         assert_eq!(of("/mnt/usb").unsuitable, Some(Unsuitable::External));
         assert_eq!(of("/mnt/disk").unsuitable, Some(Unsuitable::Hdd));
         assert_eq!((of("/mnt/win").file_system, of("/mnt/win").label.as_str()), (FileSystem::Ntfs, "Work"));
+        assert_eq!(of("/mnt/win").unsuitable, Some(Unsuitable::NtfsDriver));
+        assert_eq!((of("/mnt/films").file_system, of("/mnt/films").unsuitable), (FileSystem::Ntfs, None));
+        assert_eq!((of("/mnt/share").file_system, of("/mnt/share").unsuitable), (FileSystem::ExFat, None));
+        assert_eq!(of("/mnt/xfs").unsuitable, Some(Unsuitable::FileSystem));
     }
 
     #[test]

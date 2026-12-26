@@ -404,7 +404,7 @@ pub fn mounts(root: &Path) -> Vec<PathBuf> {
     all.into_iter().map(|m| m.mount_point.into()).collect()
 }
 
-/// The library asks here about btrfs from now on.
+/// The library asks here about btrfs, and about exFAT and FAT, from now on.
 pub(crate) fn install() {
     let _ = sys::SUBVOLUMES.set(sys::Subvolumes {
         roots: mounts,
@@ -413,7 +413,7 @@ pub(crate) fn install() {
             anonymous
                 && matches!((open(root), open(folder)), (Ok(a), Ok(b)) if same_volume(&a, &b) && !is_snapshot(&b))
         },
-        layout,
+        layout: |file, m| layout(file, m).or_else(|| crate::in_place::layout(file, m)),
     });
 }
 
