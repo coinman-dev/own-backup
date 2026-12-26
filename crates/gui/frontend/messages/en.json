@@ -1530,7 +1530,7 @@
   "ssd_res_slow_size": "Their size",
   "ssd_res_read": "Read",
   "ssd_res_threshold": "Speed threshold",
-  "ssd_res_health": "Disk health",
+  "ssd_res_health": "Disk health (SMART)",
   "ssd_health_healthy": "healthy",
   "ssd_health_failing": "the disk reports a failure",
   "ssd_health_unknown": "unknown",

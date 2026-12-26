@@ -1562,7 +1562,7 @@
   "ssd_res_slow_size": "Их размер",
   "ssd_res_read": "Прочитано",
   "ssd_res_threshold": "Порог скорости",
-  "ssd_res_health": "Состояние диска",
+  "ssd_res_health": "Состояние диска (SMART)",
   "ssd_health_healthy": "в норме",
   "ssd_health_failing": "диск сообщает о неисправности",
   "ssd_health_unknown": "неизвестно",
