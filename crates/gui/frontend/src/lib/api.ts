@@ -49,7 +49,7 @@ import type {
   CleanupNamedProfile,
   CleanupReport,
   SsdVolumeRow,
-  SsdLastScan, SsdPreflight,
+  SsdFilesPage, SsdLastScan, SsdPreflight,
   SsdState,
   LinuxMediaDownload,
   ServiceStatus,
@@ -110,6 +110,9 @@ export const api = {
   ssdVolumes: () => invoke<SsdVolumeRow[]>('ssd_refresh', { op: { op: 'volumes' } }),
   ssdLast: (volume: string) => invoke<SsdLastScan | null>('ssd_refresh', { op: { op: 'last', volume } }),
   ssdScan: (volume: string) => invoke<SsdLastScan>('ssd_refresh', { op: { op: 'scan', volume } }),
+  /** `kept`: only the files left for `reason`. */
+  ssdFiles: <T>(volume: string, list: 'slow' | 'kept', reason: string | null, offset: number, limit: number) =>
+    invoke<SsdFilesPage<T>>('ssd_refresh', { op: { op: 'files', volume, list, reason, offset, limit } }),
   ssdPreflight: (volume: string) => invoke<SsdPreflight>('ssd_refresh', { op: { op: 'preflight', volume } }),
   ssdRefresh: (volume: string) => invoke<SsdLastScan>('ssd_refresh', { op: { op: 'refresh', volume } }),
   ssdCancel: () => invoke<unknown>('ssd_refresh', { op: { op: 'cancel' } }),

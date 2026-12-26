@@ -9,6 +9,7 @@
   import { formatBytes, formatDate, formatDuration, formatTimeLeft } from '../lib/format';
   import { ssd, ssdMap, listenSsd, loadLast, loadState, loadVolumes, askRefresh, startRefresh, startScan, stopScan } from '../lib/ssdStore.svelte';
   import type { SsdLastBrief, SsdPreflight, SsdProgress, SsdVolumeRow } from '../lib/types';
+  import SsdFilesModal from '../components/SsdFilesModal.svelte';
   import SsdVolumeMap from '../components/SsdVolumeMap.svelte';
 
   const FS: Record<string, string> = {
@@ -42,7 +43,6 @@
       case 'no_disk': return m.ssd_why_no_disk();
       case 'virtual': return m.ssd_why_virtual();
       case 'external': return m.ssd_why_external();
-      case 'hdd': return m.ssd_why_hdd();
       case 'unknown_type': return m.ssd_why_unknown_type();
       case 'file_system': return m.ssd_why_file_system({ fs: fsName(v.file_system) });
       default: return '';
@@ -184,6 +184,10 @@
     kind: m.ssd_kept_kind,
     failed: m.ssd_kept_failed,
   };
+  const reasonText = (code: string) => (REASONS[code] ?? m.ssd_kept_failed)();
+
+  /** The list of files shown in its own window: `slow`, or a reason. */
+  let openList = $state<string | null>(null);
 
   const LEGEND = [
     { state: 0, token: '--map-free', label: m.ssd_legend_free, key: null },
@@ -381,25 +385,17 @@
             {/if}
             {#if s.still_slow > 0}<div><span class="k">{m.ssd_done_still_slow()}</span><span class="v bad">{s.still_slow}</span></div>{/if}
             {#each Object.entries(s.kept) as [why, count] (why)}
-              <div><span class="k">{(REASONS[why] ?? m.ssd_kept_failed)()}</span><span class="v">{count}</span></div>
+              <div>
+                <span class="k">{reasonText(why)}</span>
+                {#if why === 'fast'}
+                  <span class="v">{count}</span>
+                {:else}
+                  <button class="open-list" title={m.ssd_show_list()} onclick={() => (openList = why)}>{count}<span>{m.ssd_show_list()}</span></button>
+                {/if}
+              </div>
             {/each}
           </div>
           {#if s.status === 'completed' && s.moved_files > 0}<p class="muted small note">{m.ssd_done_again()}</p>{/if}
-          {#if s.kept_files.length > 0}
-            <div class="cap top">{m.ssd_kept_title()}</div>
-            <table class="slow">
-              <thead><tr><th>{m.ssd_col_file()}</th><th class="num">{m.ssd_col_size()}</th><th>{m.ssd_col_reason()}</th></tr></thead>
-              <tbody>
-                {#each s.kept_files as f, i (i)}
-                  <tr>
-                    <td class="path" title={f.path}>{f.path}</td>
-                    <td class="num">{formatBytes(f.size)}</td>
-                    <td class="why-cell" title={f.detail}>{(REASONS[f.reason] ?? m.ssd_kept_failed)()}</td>
-                  </tr>
-                {/each}
-              </tbody>
-            </table>
-          {/if}
         </div>
       {/if}
 
@@ -420,7 +416,14 @@
             {#if s.in_use_files > 0}<div><span class="k">{m.ssd_res_in_use()}</span><span class="v">{s.in_use_files}</span></div>{/if}
             <!-- `error_files` counts those in use too. -->
             {#if s.error_files > s.in_use_files}<div><span class="k">{m.ssd_res_errors()}</span><span class="v">{s.error_files - s.in_use_files}</span></div>{/if}
-            <div><span class="k">{m.ssd_res_slow()}</span><span class="v" class:bad={s.slow_files > 0}>{s.slow_files}</span></div>
+            <div>
+              <span class="k">{m.ssd_res_slow()}</span>
+              {#if s.slow_files > 0}
+                <button class="open-list bad" title={m.ssd_show_list()} onclick={() => (openList = 'slow')}>{s.slow_files}<span>{m.ssd_show_list()}</span></button>
+              {:else}
+                <span class="v">0</span>
+              {/if}
+            </div>
             {#if s.slow_files > 0}<div><span class="k">{m.ssd_res_slow_size()}</span><span class="v">{formatBytes(s.slow_file_bytes)}</span></div>{/if}
             <div><span class="k">{m.ssd_res_read()}</span><span class="v">{formatBytes(s.read_bytes)}</span></div>
             <div><span class="k">{m.ssd_res_threshold()}</span><span class="v">{m.ssd_speed({ speed: Math.round(s.threshold_mbps) })}</span></div>
@@ -437,29 +440,6 @@
             <p class="muted small note">{m.ssd_compressed_skip({ count: s.compressed_files, size: formatBytes(s.compressed_bytes) })}</p>
           {/if}
           <p class="muted small note">{m.ssd_sample_note()}</p>
-          {#if s.slowest.length > 0}
-            <div class="cap top">{m.ssd_slowest()}</div>
-            <table class="slow">
-              <thead>
-                <tr>
-                  <th>{m.ssd_col_file()}</th>
-                  <th class="num">{m.ssd_col_size()}</th>
-                  <th class="num">{m.ssd_col_speed()}</th>
-                  <th class="num">{m.ssd_col_worst()}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {#each s.slowest as f, i (i)}
-                  <tr>
-                    <td class="path" title={f.path}>{f.path}</td>
-                    <td class="num">{formatBytes(f.size)}</td>
-                    <td class="num">{m.ssd_speed({ speed: f.mbps.toFixed(1) })}</td>
-                    <td class="num">{f.min_mbps != null ? m.ssd_speed({ speed: f.min_mbps.toFixed(1) }) : '—'}</td>
-                  </tr>
-                {/each}
-              </tbody>
-            </table>
-          {/if}
         </div>
       {/if}
     {/if}
@@ -500,6 +480,10 @@
   </div>
 </div>
 
+{#if openList && shownLast}
+  <SsdFilesModal volume={shownLast.volume} list={openList} reason={reasonText(openList)} onClose={() => (openList = null)} />
+{/if}
+
 <style>
   .page { height: 100%; display: flex; flex-direction: column; }
   .scroll { flex: 1; overflow: auto; padding: 30px 44px; display: flex; flex-direction: column; gap: 16px; }
@@ -519,7 +503,6 @@
   .muted { color: var(--text-muted); }
   .small { font-size: 12px; }
   .cap { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--text-muted); }
-  .cap.top { margin-top: 14px; margin-bottom: 6px; }
 
   table { width: 100%; border-collapse: collapse; font-size: 13px; color: var(--text); }
   th { text-align: left; font-weight: 600; font-size: 12px; color: var(--text-muted); padding: 8px 10px; border-bottom: 1px solid var(--border); }
@@ -547,7 +530,6 @@
   .warn li.strong { color: var(--warning-text); font-weight: 600; }
   .agree { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 13px; color: var(--head); font-weight: 600; cursor: pointer; }
   .agree input { width: auto; margin: 0; }
-  .why-cell { white-space: nowrap; }
 
   .progress .stage { font-size: 14px; font-weight: 600; color: var(--head); }
   .progress .bar { margin: 10px 0 8px; height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; }
@@ -568,9 +550,11 @@
   .stats .k { color: var(--text-muted); font-size: 12px; }
   .stats .v { color: var(--head); font-weight: 600; }
   .stats .v.bad { color: var(--error-text); }
+  .open-list { display: inline-flex; align-items: baseline; gap: 8px; align-self: flex-start; background: none; border: none; padding: 0; font: inherit; font-weight: 600; color: var(--head); cursor: pointer; }
+  .open-list.bad { color: var(--error-text); }
+  .open-list span { font-size: 12px; font-weight: 400; color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px; }
+  .open-list:hover span { text-decoration-thickness: 2px; }
   .good { font-size: 13px; color: var(--success-text); margin: 12px 0 0; }
-  .slow .path { max-width: 0; width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
-  .slow th:first-child, .slow td:first-child { padding-left: 0; }
   .banner { padding: 10px 14px; font-size: 13px; border-radius: 8px; overflow-wrap: anywhere; margin-bottom: 10px; }
   .banner.err { color: var(--error-text); background: var(--error-soft); border: 1px solid var(--error-line); }
   .banner.warn { color: var(--warning-text); background: var(--warning-soft); border: 1px solid var(--warning-line); }

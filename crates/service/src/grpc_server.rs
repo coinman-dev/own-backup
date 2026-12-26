@@ -4946,6 +4946,21 @@ impl BackupService for BackupServiceImpl {
                 .map_err(blocking)?;
                 return json_reply(&rows);
             }
+            Op::Files { volume, list, reason, offset, limit } => {
+                let volume = named(&volume)?;
+                let Some(last) = self.ssd_last(volume.clone()).await? else {
+                    return Err(Status::failed_precondition(
+                        tr!("grpc_server.ssd_refresh_nothing", volume = volume).into_owned(),
+                    ));
+                };
+                let page = tokio::task::spawn_blocking(move || {
+                    ssd.files(&last, list, reason.as_deref(), offset, limit)
+                })
+                .await
+                .map_err(blocking)?
+                .map_err(|e| Status::internal(e.to_string()))?;
+                return json_reply(&page);
+            }
             Op::Preflight { volume } => {
                 let volume = named(&volume)?;
                 return json_reply(&self.ssd_preflight(volume).await?);

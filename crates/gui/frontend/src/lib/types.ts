@@ -1534,7 +1534,7 @@ export interface UpdateCheckResult {
 // --- «Обновление SSD» (service/src/ssd_refresh.rs, crates/refresh) ---------
 
 /** Why a volume is not offered; checked in this order. */
-export type SsdUnsuitable = 'no_disk' | 'virtual' | 'external' | 'hdd' | 'unknown_type' | 'file_system';
+export type SsdUnsuitable = 'no_disk' | 'virtual' | 'external' | 'unknown_type' | 'file_system';
 
 export interface SsdDiskRow {
   number: number | null;
@@ -1639,10 +1639,8 @@ export interface SsdSlowFile {
   path: string;
   size: number;
   mbps: number;
+  /** Of its slowest place. */
   min_mbps: number | null;
-  slow_bytes: number;
-  /** Round 3: `false` — fast again after the wait. */
-  after_wait_slow: boolean | null;
 }
 
 export interface SsdHealth {
@@ -1670,7 +1668,6 @@ export interface SsdScanSummary {
   /** Of the skipped files, those compressed by NTFS; 0 in records of the first test build. */
   compressed_files: number;
   compressed_bytes: number;
-  slowest: SsdSlowFile[];
   threshold_mbps: number;
   health: SsdHealth;
 }
@@ -1685,6 +1682,13 @@ export interface SsdLastScan {
   summary: SsdScanSummary;
   /** The refresh made from this check. */
   refresh: SsdLastRefresh | null;
+}
+
+/** A page of the slow files of a check, or of those a refresh left. */
+export interface SsdFilesPage<T> {
+  /** Of the whole list. */
+  total: number;
+  files: T[];
 }
 
 /** A file a refresh left where it was. */
@@ -1709,7 +1713,6 @@ export interface SsdRefreshResult {
   still_slow: number;
   /** Files left where they were, by reason (also `fast`). */
   kept: Record<string, number>;
-  kept_files: SsdKeptFile[];
   /** Files whose data could not be confirmed after the move. */
   damaged: string[];
 }

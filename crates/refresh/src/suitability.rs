@@ -3,7 +3,8 @@
 //! (`FSCTL_MOVE_FILE`), ext4 on Linux (`EXT4_IOC_MOVE_EXT`). A disk that
 //! spins gains nothing, one attached from outside may sit behind a slow
 //! bridge (USB 2.0 makes every file "slow"), and of a virtual disk nobody
-//! knows what it is made of. The rest are listed greyed out, with the reason.
+//! knows what it is made of. Volumes on spinning disks are not listed at all
+//! (owner, 26.12); the rest are greyed out, with the reason.
 
 use own_backup_common::disk::DiskKind;
 use own_backup_common::types::FileSystem;
@@ -49,11 +50,12 @@ pub fn judge(file_system_ok: bool, disks: &[Option<DiskKind>]) -> Result<(), Uns
     if kinds.iter().any(|k| k.virtual_disk) {
         return Err(Unsuitable::Virtual);
     }
-    if kinds.iter().any(|k| k.external) {
-        return Err(Unsuitable::External);
-    }
+    // Before "external": a spinning disk is not listed, whatever its cable.
     if kinds.iter().any(|k| k.solid_state == Some(false)) {
         return Err(Unsuitable::Hdd);
+    }
+    if kinds.iter().any(|k| k.external) {
+        return Err(Unsuitable::External);
     }
     if kinds.iter().any(|k| k.solid_state.is_none()) {
         return Err(Unsuitable::UnknownType);
@@ -104,6 +106,11 @@ mod tests {
         assert_eq!(judge(true, &[Some(hdd)]), Err(Unsuitable::Hdd));
         assert_eq!(judge(true, &[Some(SSD), Some(hdd)]), Err(Unsuitable::Hdd));
         assert_eq!(judge(false, &[Some(usb)]), Err(Unsuitable::External));
+        let usb_hdd = DiskKind {
+            external: true,
+            ..hdd
+        };
+        assert_eq!(judge(true, &[Some(usb_hdd)]), Err(Unsuitable::Hdd));
         assert_eq!(judge(true, &[Some(image)]), Err(Unsuitable::Virtual));
         assert_eq!(judge(true, &[Some(unknown)]), Err(Unsuitable::UnknownType));
         assert_eq!(judge(false, &[Some(SSD)]), Err(Unsuitable::FileSystem));

@@ -129,7 +129,7 @@ impl Progress {
     }
 }
 
-/// One of the slowest files.
+/// A slow file.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SlowFile {
     pub path: String,
@@ -137,9 +137,6 @@ pub struct SlowFile {
     /// The file's speed, and that of its slowest piece (MB/s).
     pub mbps: f64,
     pub min_mbps: Option<f64>,
-    pub slow_bytes: u64,
-    /// Round 3: `Some(false)` — fast again after the wait.
-    pub after_wait_slow: Option<bool>,
 }
 
 /// What the drive says about its health.
@@ -165,6 +162,23 @@ impl Health {
             model: model.unwrap_or_default().into(),
         }
     }
+}
+
+/// The slow files that a check wrote to `report`, slowest first. All of them:
+/// the library's own list ends at 500.
+pub fn slow_files(report: &Path) -> io::Result<Vec<SlowFile>> {
+    let mut files: Vec<SlowFile> = ssd_refresh::report::read_scan(report)?
+        .into_iter()
+        .filter(|r| r.status == "OK" && r.slow)
+        .map(|r| SlowFile {
+            path: r.path,
+            size: r.size,
+            mbps: r.mbps,
+            min_mbps: r.min_mbps,
+        })
+        .collect();
+    files.sort_by(|a, b| a.mbps.total_cmp(&b.mbps));
+    Ok(files)
 }
 
 /// What a check found.
@@ -199,8 +213,6 @@ pub struct ScanSummary {
     pub compressed_files: u64,
     #[serde(default)]
     pub compressed_bytes: u64,
-    /// The slowest files (up to 500), slowest first.
-    pub slowest: Vec<SlowFile>,
     pub threshold_mbps: f64,
     pub health: Health,
 }
@@ -233,18 +245,6 @@ impl ScanSummary {
             read_bytes,
             compressed_files,
             compressed_bytes,
-            slowest: o
-                .slow_files
-                .iter()
-                .map(|f| SlowFile {
-                    path: f.path.clone(),
-                    size: f.size,
-                    mbps: f.mbps,
-                    min_mbps: f.min_mbps.filter(|m| m.is_finite()),
-                    slow_bytes: f.slow_bytes,
-                    after_wait_slow: f.after_wait_slow,
-                })
-                .collect(),
             threshold_mbps: threshold,
             health,
         }

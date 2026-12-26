@@ -24,8 +24,8 @@ use own_backup_common::disk::{DiskInfo, DiskKind};
 use own_backup_common::tr;
 use own_backup_common::types::FileSystem;
 use own_backup_refresh::map::{DiskMap, MapChanges, MapSnapshot};
-use own_backup_refresh::refresh::{RefreshSummary, Work};
-use own_backup_refresh::scan::{Progress, ScanSummary, Settings};
+use own_backup_refresh::refresh::{KeptFile, RefreshSummary, Work};
+use own_backup_refresh::scan::{Progress, ScanSummary, Settings, SlowFile};
 use own_backup_refresh::suitability::{self, Unsuitable};
 use serde::{Deserialize, Serialize};
 
@@ -33,10 +33,22 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
-    /// The volumes, offered or not, each with its last check.
+    /// The volumes, offered or not, each with its last check. Not those on
+    /// spinning disks: this is of no use to them.
     Volumes,
-    /// The last check of a volume, with its slowest files.
+    /// The last check of a volume.
     Last { volume: String },
+    /// A page of the files its last check found slow, or of those the refresh
+    /// after it left where they were.
+    Files {
+        volume: String,
+        list: FileList,
+        /// Of the files left: only those with this [`KeptFile::reason`].
+        #[serde(default)]
+        reason: Option<String>,
+        offset: usize,
+        limit: usize,
+    },
     /// Check the read speed of the volume (`"C:"`); returns when it ends.
     Scan { volume: String },
     /// What a refresh of the volume would do, for the warnings before it.
@@ -49,6 +61,42 @@ pub enum Request {
     /// The check that runs, with the whole map: for a window that opens in
     /// the middle of one.
     State,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileList {
+    /// [`SlowFile`]s, slowest first.
+    Slow,
+    /// [`KeptFile`]s.
+    Kept,
+}
+
+/// The most files of one [`Request::Files`].
+const PAGE_MAX: usize = 500;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum FileRow {
+    Slow(SlowFile),
+    Kept(KeptFile),
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FilesPage {
+    /// Of the whole list.
+    pub total: usize,
+    pub files: Vec<FileRow>,
+}
+
+/// A list read from a report, for the next page of it: that of a system
+/// volume names hundreds of thousands of files.
+struct Listed {
+    list: FileList,
+    file: PathBuf,
+    /// Its length: a refresh that goes on adds to its log.
+    len: u64,
+    rows: Arc<Vec<FileRow>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -240,6 +288,7 @@ pub struct Refresher {
     /// The map the last check left, for the refresh to go on with. Lost with
     /// the service: the refresh then starts from what is in use.
     checked: Mutex<Option<(String, Arc<Mutex<DiskMap>>)>>,
+    listed: Mutex<Option<Listed>>,
 }
 
 /// `C:`, from what the window sends ("c", "C:", "C:\").
@@ -322,6 +371,7 @@ impl Refresher {
             dir,
             running: Mutex::new(None),
             checked: Mutex::new(None),
+            listed: Mutex::new(None),
         }
     }
 
@@ -354,6 +404,7 @@ impl Refresher {
     /// The table with each offered volume's last check.
     pub fn volumes(&self, rows: Vec<VolumeRow>) -> Vec<VolumeRow> {
         rows.into_iter()
+            .filter(|row| row.unsuitable != Some(Unsuitable::Hdd))
             .map(|mut row| {
                 if row.unsuitable.is_none() && self.record_path(&row.volume).exists() {
                     let id = volume_id(&row.volume);
@@ -444,6 +495,52 @@ impl Refresher {
             }
         }
         Ok(last)
+    }
+
+    /// `limit` files of a list from `offset` on. An empty page past its end.
+    pub fn files(
+        &self,
+        last: &LastScan,
+        list: FileList,
+        reason: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> io::Result<FilesPage> {
+        let file = match (list, &last.refresh) {
+            (FileList::Slow, _) => self.dir.join(&last.report),
+            (FileList::Kept, Some(r)) => self.dir.join(&r.log),
+            (FileList::Kept, None) => return Ok(FilesPage { total: 0, files: Vec::new() }),
+        };
+        let len = std::fs::metadata(&file)?.len();
+        let mut listed = self.listed.lock().unwrap();
+        let known = listed.as_ref().filter(|l| l.list == list && l.file == file && l.len == len);
+        let rows = match known {
+            Some(l) => l.rows.clone(),
+            None => {
+                let rows: Vec<FileRow> = match list {
+                    FileList::Slow => own_backup_refresh::scan::slow_files(&file)?
+                        .into_iter()
+                        .map(FileRow::Slow)
+                        .collect(),
+                    FileList::Kept => own_backup_refresh::refresh::kept_files(&file)?
+                        .into_iter()
+                        .map(FileRow::Kept)
+                        .collect(),
+                };
+                let rows = Arc::new(rows);
+                *listed = Some(Listed { list, file, len, rows: rows.clone() });
+                rows
+            }
+        };
+        let asked = |row: &&FileRow| match (row, reason) {
+            (FileRow::Kept(f), Some(reason)) => f.reason == reason,
+            _ => true,
+        };
+        let page = rows.iter().filter(asked).skip(offset).take(limit.min(PAGE_MAX));
+        Ok(FilesPage {
+            files: page.cloned().collect(),
+            total: rows.iter().filter(asked).count(),
+        })
     }
 
     /// What a refresh of `volume` (its disks healthy or not: `last` says)
@@ -947,6 +1044,11 @@ mod tests {
         assert_eq!(why[4], Some(Unsuitable::FileSystem));
         assert_eq!(why[5], Some(Unsuitable::Virtual));
         assert!(rows[0].is_system && !rows[1].is_system);
+        // The table has none of a spinning disk.
+        let dir = tempfile::tempdir().unwrap();
+        let shown = Refresher::new(dir.path().to_path_buf()).volumes(rows.clone());
+        let shown: Vec<&str> = shown.iter().map(|r| r.volume.as_str()).collect();
+        assert_eq!(shown, ["C:", "D:", "G:", "H:", "Z:"]);
         assert_eq!(rows[0].disks[0].number, Some(5));
         assert_eq!(rows[0].label, "LC");
     }
@@ -1088,6 +1190,34 @@ mod tests {
         let s = &read.refresh.as_ref().unwrap().summary;
         assert_eq!((s.status.as_str(), s.done_files, s.total_files), ("stopped", 0, 2));
         assert_eq!(r.work(&read).unwrap().files, 2);
+        // Its lists, page by page.
+        let page = |list, offset, limit| {
+            let p = r.files(&read, list, None, offset, limit).unwrap();
+            let paths: Vec<String> = p
+                .files
+                .iter()
+                .map(|f| match f {
+                    FileRow::Slow(f) => f.path.clone(),
+                    FileRow::Kept(f) => format!("{} {}", f.path, f.reason),
+                })
+                .collect();
+            (p.total, paths.join(","))
+        };
+        assert_eq!(page(FileList::Slow, 0, 1), (2, "a".into()));
+        assert_eq!(page(FileList::Slow, 1, 50), (2, "b".into()));
+        assert_eq!(page(FileList::Slow, 2, 50), (2, String::new()));
+        let log = "path,size,status,before_mbps,after_mbps,before_slow,after_slow,moved_bytes,moves,move_failures,extents_before,extents_after,writers,meta_changed,sha_before,sha_after,detail,time,meta_key,before_first_slow,after_first_slow\n";
+        let kept = |path: &str, status: &str| format!("{path},9,{status},0,0,0,0,0,0,0,1,0,0,0,,,x,1,,0,0\n");
+        let file = dir.path().join("C-1-refresh.csv");
+        std::fs::write(&file, format!("{log}{}", kept("a", "SKIP_BUSY"))).unwrap();
+        assert_eq!(page(FileList::Kept, 0, 50), (1, "a busy".into()));
+        // The refresh went on: the list is read anew.
+        std::fs::write(&file, format!("{log}{}{}", kept("a", "SKIP_BUSY"), kept("b", "SKIP_FLUSH"))).unwrap();
+        assert_eq!(page(FileList::Kept, 0, 50), (2, "a busy,b protected".into()));
+        let protected = r.files(&read, FileList::Kept, Some("protected"), 0, 50).unwrap();
+        assert_eq!((protected.total, protected.files.len()), (1, 1));
+        assert_eq!(page(FileList::Slow, 0, 50).0, 2);
+        std::fs::remove_file(&file).unwrap();
         // Over: nothing more to do before another check.
         let mut done = read;
         done.refresh.as_mut().unwrap().summary.status = "completed".into();
@@ -1246,7 +1376,7 @@ mod tests {
             summary.error_files, summary.in_use_files, summary.slow_files, summary.slow_file_bytes,
             summary.slow_bytes, summary.read_bytes, summary.fast_after_wait, summary.health
         );
-        for f in &summary.slowest {
+        for f in own_backup_refresh::scan::slow_files(&report).unwrap() {
             println!("SLOW {} | {} B | {:.1} MB/s | min {:?}", f.path, f.size, f.mbps, f.min_mbps);
         }
         let snap = map.lock().unwrap().snapshot();

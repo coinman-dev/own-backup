@@ -26,7 +26,7 @@ export const ssd = $state({
    *  nothing starts before the person agrees. */
   preflight: null as SsdPreflight | null,
   asking: false,
-  /** The last check of `selected`, with its slowest files. */
+  /** The last check of `selected`. */
   last: null as SsdLastScan | null,
   /** The check that ended while this window was open, in short: all that a
    *  window without an administrator's rights is told of its result. */

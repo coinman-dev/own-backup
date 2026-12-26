@@ -32,9 +32,6 @@ use crate::estimate::RefreshEstimator;
 use crate::map::DiskMap;
 use crate::scan::{Progress, SAMPLE};
 
-/// How many files that stayed as they were are named in the result.
-const KEPT_LISTED: usize = 200;
-
 /// The slow files of a report: what a refresh would move.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct Work {
@@ -136,12 +133,30 @@ pub struct RefreshSummary {
     pub before_mbps: f64,
     pub after_mbps: f64,
     pub still_slow: usize,
-    /// Files that stayed where they were, by [`KeptFile::reason`]; and some
-    /// of them (not those that were fast).
+    /// Files that stayed where they were, by [`KeptFile::reason`]; `fast` are
+    /// those that were not slow any more. Which they are: [`kept_files`].
     pub kept: BTreeMap<String, usize>,
-    pub kept_files: Vec<KeptFile>,
     /// The files whose data could not be confirmed after the move.
     pub damaged: Vec<String>,
+}
+
+/// The files that the refresh with this `log` left where they were, though
+/// they were slow, in the order it came to them.
+pub fn kept_files(log: &Path) -> io::Result<Vec<KeptFile>> {
+    let kept = |status: &str| {
+        !unfinished(status)
+            && !matches!(status, "OK" | "CHANGED" | "MISMATCH" | "VERIFY_FAILED" | "SKIP_FAST")
+    };
+    Ok(read_refresh(log)?
+        .into_iter()
+        .filter(|r| kept(&r["status"]))
+        .map(|r| KeptFile {
+            path: r["path"].clone(),
+            size: r["size"].parse().unwrap_or(0),
+            reason: reason(&r["status"]).into(),
+            detail: r["detail"].clone(),
+        })
+        .collect())
 }
 
 /// What a refresh had done when it ended without a word: the service was
@@ -176,18 +191,7 @@ fn summary(report: &Path, log: &Path, status: RunStatus) -> io::Result<RefreshSu
                 s.still_slow += usize::from(r["after_slow"] == "1");
             }
             "MISMATCH" | "VERIFY_FAILED" => s.damaged.push(r["path"].clone()),
-            _ => {
-                let why = reason(status);
-                *s.kept.entry(why.into()).or_default() += 1;
-                if why != "fast" && s.kept_files.len() < KEPT_LISTED {
-                    s.kept_files.push(KeptFile {
-                        path: r["path"].clone(),
-                        size: r["size"].parse().unwrap_or(0),
-                        reason: why.into(),
-                        detail: r["detail"].clone(),
-                    });
-                }
-            }
+            _ => *s.kept.entry(reason(status).into()).or_default() += 1,
         }
     }
     if before > 0.0 && after > 0.0 {
@@ -357,6 +361,9 @@ mod tests {
         write(&report, &ssd_refresh::report::SCAN_HEADER, &rows);
         let w = work(&report, None).unwrap();
         assert_eq!((w.files, w.bytes), (3, 300_000_000));
+        // The list has also the one that cannot be moved; the slowest first.
+        let slow = crate::scan::slow_files(&report).unwrap();
+        assert_eq!(slow.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["a", "b", "link", "c"]);
         assert!((w.mbps - 25.0).abs() < 0.01, "{w:?}");
         assert!((w.secs - 24.75).abs() < 0.01, "{w:?}");
 
@@ -396,7 +403,9 @@ mod tests {
         assert_eq!((s.moved_files, s.moved_bytes, s.still_slow), (2, 200_000_000, 1));
         assert!((s.before_mbps - 20.0).abs() < 0.01 && (s.after_mbps - 333.33).abs() < 0.01);
         assert_eq!(s.kept, BTreeMap::from([("busy".to_string(), 1)]));
-        assert_eq!(s.kept_files[0].path, "c");
+        let kept = kept_files(&log).unwrap();
+        assert_eq!(kept.len(), 1, "neither the moved ones nor the row that a later one replaced");
+        assert_eq!((kept[0].path.as_str(), kept[0].reason.as_str()), ("c", "busy"));
 
         // Data that is not what it was outweighs everything else.
         let rows = [row("a", "MISMATCH", "20", "500", "0")];
