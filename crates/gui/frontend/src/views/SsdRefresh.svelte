@@ -155,6 +155,10 @@
   const unfinished = $derived(shownLast?.refresh?.summary.status === 'stopped');
   const canRefresh = $derived(!!toRefresh && toRefresh.slow_files > 0 && (!shownLast?.refresh || unfinished));
 
+  /** The driver of Linux does not tell where files packed by NTFS lie: they are
+   *  neither checked nor refreshed here. On Windows both work. */
+  const packedStay = $derived(!isWindows() && selectedRow?.file_system === 'ntfs');
+
   let agreed = $state(false);
   /** Focus goes into the window with the warnings, so that Escape closes it. */
   const focus = (node: HTMLElement) => node.focus({ preventScroll: true });
@@ -197,6 +201,10 @@
     if (selectedRow && p.bytes > selectedRow.used_bytes / 2) w.push({ text: m.ssd_pre_most({ percent: Math.min(100, Math.round((100 * p.bytes) / selectedRow.used_bytes)) }), strong: true });
     if (p.on_battery) w.push({ text: m.ssd_pre_battery(), strong: true });
     w.push({ text: m.ssd_pre_exclusive() });
+    const packed = shownLast?.summary;
+    if (packedStay && packed && packed.compressed_files > 0) {
+      w.push({ text: m.ssd_compressed_linux({ count: packed.compressed_files, size: formatBytes(packed.compressed_bytes) }), strong: true });
+    }
     w.push({ text: btrfs ? m.ssd_pre_left_btrfs() : p.in_place ? m.ssd_pre_left_in_place() : m.ssd_pre_left() });
     return w;
   }
@@ -340,6 +348,7 @@
             <li>{m.ssd_warn_readonly()}</li>
             <li>{m.ssd_warn_time()}</li>
             <li>{m.ssd_warn_exclusive()}</li>
+            {#if packedStay}<li>{m.ssd_warn_compressed_linux()}</li>{/if}
           </ul>
         </div>
       {/if}
@@ -455,7 +464,8 @@
             <p class="good">{s.compressed_files > 0 ? m.ssd_none_slow_read() : m.ssd_none_slow()}</p>
           {/if}
           {#if s.compressed_files > 0}
-            <p class="muted small note">{m.ssd_compressed_skip({ count: s.compressed_files, size: formatBytes(s.compressed_bytes) })}</p>
+            {@const packed = { count: s.compressed_files, size: formatBytes(s.compressed_bytes) }}
+            <p class="muted small note">{packedStay ? m.ssd_compressed_linux(packed) : m.ssd_compressed_skip(packed)}</p>
           {/if}
           <p class="muted small note">{m.ssd_sample_note()}</p>
         </div>

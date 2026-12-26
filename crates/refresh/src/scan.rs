@@ -444,15 +444,14 @@ pub fn run(
     }
 }
 
-/// The files that were left out because NTFS, or Windows itself, packed them:
-/// their number and size.
+/// The files that were left out because NTFS packed them: their number and
+/// size. Not those that Windows packed in its own way (`compact /exe`): they
+/// are not refreshed on Windows either.
 #[cfg(target_os = "linux")]
 fn packed(report: &Path) -> io::Result<(u64, u64)> {
     use ssd_refresh::common::Kind;
     let rows = ssd_refresh::report::read_scan(report)?;
-    let left = |r: &&ssd_refresh::report::ScanRecord| {
-        r.status == "SKIP" && matches!(Kind::parse(&r.kind), Some(Kind::Compressed | Kind::Reparse))
-    };
+    let left = |r: &&ssd_refresh::report::ScanRecord| r.status == "SKIP" && Kind::parse(&r.kind) == Some(Kind::Compressed);
     Ok(rows.iter().filter(left).fold((0, 0), |(n, size), r| (n + 1, size + r.size)))
 }
 
