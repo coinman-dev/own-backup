@@ -1,8 +1,9 @@
 //! The refresh: `ssd_refresh::refresh::run` over the slow files of a check.
 //!
-//! For each file the library reads it whole and hashes it, asks NTFS to move
-//! its clusters to free places (`FSCTL_MOVE_FILE`, what the Windows
-//! defragmenter uses), and reads it again: the same hash, or the run stops.
+//! For each file the library reads it whole and hashes it, asks the file
+//! system to move its data to free places (NTFS: `FSCTL_MOVE_FILE`, what the
+//! Windows defragmenter uses; ext4: `EXT4_IOC_MOVE_EXT`, what e4defrag uses),
+//! and reads it again: the same hash, or the run stops.
 //! It leaves alone what another program may be writing. Nothing but the place
 //! of the data changes: no content, no times, no names.
 //!
@@ -40,7 +41,7 @@ pub struct Work {
     /// How fast they were read, all together (MB/s); 0: not known.
     pub mbps: f64,
     /// Seconds a refresh takes, roughly: each is read at that speed twice,
-    /// by us for the hash and by Windows for the move, and once at the speed
+    /// by us for the hash and by the system for the move, and once at the speed
     /// of new data.
     pub secs: f64,
 }
@@ -94,7 +95,8 @@ fn reason(status: &str) -> &'static str {
     match status {
         // Another program has it open for writing, or that cannot be told.
         "SKIP_BUSY" | "SKIP_WRITERS_UNKNOWN" => "busy",
-        // Even the service may not write to it: files of Windows itself.
+        // Even the service may not write to it: files of Windows itself, on
+        // Linux those that `chattr +i` or `+a` protects.
         "SKIP_FLUSH" => "protected",
         "SKIP_CHANGED" | "SKIP_IDENTITY" | "SKIP_MISSING" => "changed",
         // Read fast this time.

@@ -2,7 +2,6 @@
   import type { ViewName, KeyboardLayout } from '../lib/types';
   import { api } from '../lib/api';
   import { media } from '../lib/mediaStore.svelte';
-  import { isWindows } from '../lib/platformStore.svelte';
   import { ssd } from '../lib/ssdStore.svelte';
   import { appVersion, ensureAppVersion } from '../lib/appVersion.svelte';
   import { effectiveTheme, setTheme } from '../lib/themeStore.svelte';
@@ -62,8 +61,6 @@
     installedOnly?: boolean;
     /** What goes on there now, short: shown beside the label. */
     mark?: () => string;
-    /** Windows only for now: «Обновление SSD» (Linux is stage 5 of §6в). */
-    windowsOnly?: boolean;
   }
 
   // Icons from the design (Own Backup.dc.html), its <rect>/<circle> spelled
@@ -120,7 +117,6 @@
       // The check goes on whatever section is open.
       mark: () => (ssd.running ? (ssd.running.progress?.percent != null ? `${Math.floor(ssd.running.progress.percent)} %` : '…') : ''),
       installedOnly: true,
-      windowsOnly: true,
     },
     {
       id: 'settings',
@@ -150,7 +146,7 @@
   </div>
 
   <ul class="nav-list">
-    {#each navItems.filter((i) => (!i.installedOnly || !media.active) && (!i.windowsOnly || isWindows())) as item}
+    {#each navItems.filter((i) => (!i.installedOnly || !media.active)) as item}
       <li>
         <button
           class="nav-item"

@@ -9,6 +9,8 @@ pub mod traits;
 pub mod fs_probe;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(target_os = "linux")]
+pub mod linux_kind;
 #[cfg(target_os = "windows")]
 pub mod preflight_windows;
 #[cfg(target_os = "windows")]

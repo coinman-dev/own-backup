@@ -21,7 +21,7 @@ that every unchanged file is the upstream file and that reversing the patch
 gives back the upstream bytes. `scripts/vendor-ssd-refresh.py` writes both
 files again from a clone of the upstream tag.
 
-Changes (2026-12-25):
+Changes (2026-12-25, 2026-12-26):
 
 - `Cargo.toml`: the library only. No `[[bin]]`, so no `ctrlc` (only the
   command line used it); no `[workspace]` and build profiles; `sha2` 0.10
@@ -105,6 +105,17 @@ Changes (2026-12-25):
   which `verify` does not know yet), because Windows reads such files through
   its cache. `DiskEvent::MovedPart`, `FileStarted` and `FileDone` tell how far a
   refresh is. All off by default.
+- `src/sys/linux.rs`, `src/sys/unix.rs`, `src/refresh/file.rs`, `src/scan.rs`
+  (2026-12-26, the refresh on Linux): files are opened folder by folder without
+  following links, without waiting, and only regular files (`open_plain`) — a
+  service that runs as root reads folders of every user, and one of them could
+  put a link to a device or a FIFO in the place of a file. Whether a move may
+  open the file for writing is asked before the long read
+  (`FileOps::move_access`): a running program is `SKIP_BUSY`, an immutable file
+  `SKIP_FLUSH`; upstream found out after the read and called it `MOVE_FAILED`.
+  A file ext4 does not move (`EOPNOTSUPP`) is `SKIP_KIND`. The data is read
+  ahead before `EXT4_IOC_MOVE_EXT`, which waits for each small piece it does not
+  find in the cache. A file found twice through a bind mount is read once.
 - Tests for the observer in `src/control.rs`, `src/progress.rs`,
   `src/reader.rs` and `src/refresh/file_tests.rs`; the new fields in
   `src/gui_messages_tests.rs` and in a test of `src/verify.rs`.

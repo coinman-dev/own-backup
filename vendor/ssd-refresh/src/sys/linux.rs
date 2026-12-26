@@ -4,10 +4,10 @@ use super::{MoveStats, RelocOptions};
 use crate::common::{Extent, Layout, Meta, Priority, VolumeInfo};
 use crate::control::Control;
 use std::ffi::CString;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 
@@ -34,17 +34,57 @@ struct MoveExtent {
     moved_len: u64,
 }
 
+/// Own Backup: open a regular file, and nothing else that has come to be at its path since the
+/// folder was read. The service runs as root and the paths are in folders of every user: a
+/// symbolic link put in place of a file or of a folder above it could lead to a device that acts
+/// when it is opened (/dev/watchdog restarts the computer), and a FIFO would block forever.
+/// No link is followed (the walk of the folders follows none either), no open waits.
+///
+/// Folder by folder, not with `openat2`: systemd answers ENOSYS to that in a service that has
+/// `RestrictSUIDSGID`, as Own Backup's has.
+pub fn open_plain(p: &Path, flags: libc::c_int) -> io::Result<File> {
+    let at = |folder: libc::c_int, name: &std::ffi::OsStr, flags: libc::c_int| {
+        let name = CString::new(name.as_bytes())?;
+        // SAFETY: the name ends with NUL.
+        let fd = unsafe {
+            libc::openat(
+                folder,
+                name.as_ptr(),
+                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a new descriptor that nothing else owns.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    };
+    let not_a_file = || io::Error::other("this is not a regular file now");
+    let name = p.file_name().ok_or_else(not_a_file)?;
+    let mut folder: Option<File> = None;
+    for part in p.parent().into_iter().flat_map(Path::components) {
+        let above = folder.as_ref().map_or(libc::AT_FDCWD, |f| f.as_raw_fd());
+        folder = Some(at(above, part.as_os_str(), libc::O_PATH | libc::O_DIRECTORY)?);
+    }
+    let above = folder.as_ref().map_or(libc::AT_FDCWD, |f| f.as_raw_fd());
+    let file = at(above, name, flags | libc::O_NONBLOCK | libc::O_NOCTTY)?;
+    if !file.metadata()?.is_file() {
+        return Err(not_a_file());
+    }
+    Ok(file)
+}
+
+/// Own Backup: whether a move may open the file for writing, asked before the read that a slow
+/// file needs minutes for. Not a program that runs now (`ExecutableFileBusy`), not a file that
+/// `chattr` made immutable.
+pub fn move_access(p: &Path) -> io::Result<()> {
+    open_plain(p, libc::O_RDWR).map(drop)
+}
+
 /// Returns the read handle and its effective cache mode.
 pub fn open_direct(p: &Path) -> io::Result<super::ReadHandle> {
-    let direct = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECT | libc::O_NOATIME)
-        .open(p);
-    let direct = match direct {
-        Err(e) if e.raw_os_error() == Some(libc::EPERM) => OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECT)
-            .open(p),
+    let direct = match open_plain(p, libc::O_DIRECT | libc::O_NOATIME) {
+        Err(e) if e.raw_os_error() == Some(libc::EPERM) => open_plain(p, libc::O_DIRECT),
         result => result,
     };
     match direct {
@@ -53,7 +93,7 @@ pub fn open_direct(p: &Path) -> io::Result<super::ReadHandle> {
             cached: false,
         }),
         Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(super::ReadHandle {
-            file: File::open(p)?,
+            file: open_plain(p, 0)?,
             cached: true,
         }),
         Err(e) => Err(e),
@@ -63,7 +103,7 @@ pub fn open_direct(p: &Path) -> io::Result<super::ReadHandle> {
 /// Uses a read lease to detect writers: F_SETLEASE(F_RDLCK) fails with EAGAIN while anyone has the
 /// file open for writing. The lease is released at once.
 pub fn has_other_writers(p: &Path) -> Option<bool> {
-    let f = File::open(p).ok()?;
+    let f = open_plain(p, 0).ok()?;
     let r = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) };
     if r == 0 {
         unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK) };
@@ -314,7 +354,7 @@ impl Relocator {
     ) -> io::Result<bool> {
         let bs = self.block;
         // MOVE_EXT requires the original to be open for reading and writing; nothing is written here
-        let orig = OpenOptions::new().read(true).write(true).open(path)?;
+        let orig = open_plain(path, libc::O_RDWR)?;
         let checked = file.metadata()?;
         let reopened = orig.metadata()?;
         check_move_identity(
@@ -343,6 +383,7 @@ impl Relocator {
                     return Ok(false);
                 }
                 let len = (end - start).min(max);
+                read_ahead(&orig, start * bs, len * bs);
                 if unsafe {
                     libc::fallocate(
                         donor.as_raw_fd(),
@@ -375,6 +416,15 @@ impl Relocator {
                 // Free old blocks and unused allocation, also after a partial move or retry.
                 release_donor_range(&donor, start * bs, len * bs)?;
                 if let Some(err) = error {
+                    // Own Backup: ext4 does not move such a file (no extents, encrypted, data in
+                    // the journal), so it moved nothing of it.
+                    if err.raw_os_error() == Some(libc::EOPNOTSUPP) {
+                        return Err(io::Error::new(io::ErrorKind::Unsupported, err));
+                    }
+                    // A swap file that was turned on since the check.
+                    if err.raw_os_error() == Some(libc::ETXTBSY) {
+                        return Err(err);
+                    }
                     failures += 1;
                     st.failures += 1;
                     if failures > 10
@@ -395,6 +445,28 @@ impl Relocator {
             }
         }
         Ok(true)
+    }
+}
+
+/// Own Backup: have the data read into the page cache in large requests, many at a time. MOVE_EXT
+/// copies through the cache, and what is not there it reads in small pieces (older kernels page by
+/// page), waiting for each: from the slow places this is for, that takes long.
+fn read_ahead(file: &File, offset: u64, len: u64) {
+    // One call reads no more than the read-ahead window, whatever it is asked for.
+    const STEP: u64 = 128 << 10;
+    let mut at = offset;
+    while at < offset + len {
+        let n = STEP.min(offset + len - at);
+        // SAFETY: advice about a descriptor that is open; a refusal changes nothing.
+        unsafe {
+            libc::posix_fadvise(
+                file.as_raw_fd(),
+                at as libc::off_t,
+                n as libc::off_t,
+                libc::POSIX_FADV_WILLNEED,
+            )
+        };
+        at += n;
     }
 }
 
@@ -433,6 +505,42 @@ mod tests {
     fn unsupported_direct_reads_report_cached_mode() {
         let handle = super::open_direct(std::path::Path::new("/proc/version")).unwrap();
         assert!(handle.cached);
+    }
+
+    #[test]
+    fn only_a_regular_file_at_its_own_path_is_opened() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().canonicalize().unwrap();
+        let dir = dir.join(format!("ssd-open-plain-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        let file = dir.join("real/file");
+        std::fs::write(&file, b"data").unwrap();
+        assert!(super::open_plain(&file, 0).is_ok());
+        assert!(super::move_access(&file).is_ok());
+        // Neither the file nor a folder above it may be a link now.
+        symlink(&file, dir.join("link")).unwrap();
+        symlink(dir.join("real"), dir.join("folder")).unwrap();
+        for path in [dir.join("link"), dir.join("folder/file")] {
+            let error = super::open_plain(&path, 0).unwrap_err();
+            let code = error.raw_os_error().unwrap();
+            assert!([libc::ELOOP, libc::ENOTDIR].contains(&code), "{path:?}: {error}");
+            assert!(super::open_direct(&path).is_err());
+            assert_eq!(super::has_other_writers(&path), None);
+        }
+        // A FIFO without a writer: refused at once, not waited for.
+        let fifo = dir.join("fifo");
+        let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(super::open_plain(&fifo, 0).is_err());
+        assert!(super::open_plain(&dir, 0).is_err(), "a folder");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_program_that_runs_is_busy() {
+        let program = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let error = super::move_access(&program).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ExecutableFileBusy);
     }
 
     #[test]

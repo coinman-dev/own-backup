@@ -667,9 +667,9 @@
   "hidden_mounts.umount_failed": {"ru": "Не удалось отключить %{dir}: %{error}", "en": "Could not unmount %{dir}: %{error}"},
   "hidden_mounts.not_listed": {"ru": "Раздел %{device} не найден среди неподключённых — обновите список", "en": "The partition %{device} is not among the unmounted ones; refresh the list"},
   "grpc_server.busy_volume_mount": {"ru": "подключение раздела", "en": "mounting a partition"},
-  "grpc_server.ssd_refresh_windows_only": {
-    "ru": "Обновления SSD здесь нет: пока оно есть только в Windows, и не на загрузочном носителе.",
-    "en": "There is no SSD refresh here: for now it is on Windows only, and not on the boot medium."
+  "grpc_server.ssd_refresh_not_here": {
+    "ru": "Обновления SSD здесь нет: оно работает только в установленной системе, не на загрузочном носителе.",
+    "en": "There is no SSD refresh here: it works only on an installed system, not on the boot medium."
   },
   "grpc_server.ssd_refresh_admin_only": {
     "ru": "Проверять и обновлять SSD может только администратор компьютера: проверка читает файлы всех пользователей.",
@@ -680,8 +680,8 @@
     "en": "There is no volume \"%{volume}\" — refresh the list of volumes."
   },
   "grpc_server.ssd_refresh_unsuitable": {
-    "ru": "Том %{volume} проверить нельзя: обновление SSD работает только с томами NTFS на внутренних SSD.",
-    "en": "Volume %{volume} cannot be checked: SSD refresh works only with NTFS volumes on internal SSDs."
+    "ru": "Том %{volume} проверить нельзя: обновление SSD работает только с томами %{fs} на внутренних SSD.",
+    "en": "Volume %{volume} cannot be checked: SSD refresh works only with %{fs} volumes on internal SSDs."
   },
   "grpc_server.ssd_refresh_busy": {
     "ru": "Проверка SSD уже идёт — дождитесь её конца или остановите.",

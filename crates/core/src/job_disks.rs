@@ -42,8 +42,11 @@ pub fn disks_of_folder(folder: &str) -> Option<Vec<u32>> {
     disks(&[], locate_destination(folder), extents_of_source)
 }
 
-/// The disks the volume `X:` is on.
+/// The disks the volume `X:` is on; on Linux, the volume mounted at `volume`.
 pub fn disks_of_volume(volume: &str) -> Option<Vec<u32>> {
+    if !cfg!(windows) {
+        return disks_of_folder(volume);
+    }
     disks(
         &[format!("{}\\", volume.trim_end_matches('\\'))],
         DestLocation::Network,

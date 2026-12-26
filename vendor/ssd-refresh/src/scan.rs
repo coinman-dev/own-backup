@@ -1037,7 +1037,10 @@ fn scan_one(
         let mf = sys::open_meta(path)?;
         let m = sys::meta(&mf)?;
         row.size = m.size;
-        if m.links > 1 && !seen.lock().unwrap().insert(m.id) {
+        // Own Backup: on Linux a folder can be mounted a second time inside its own volume, and a
+        // file is then found twice without having two names.
+        let twice = m.links > 1 || cfg!(target_os = "linux");
+        if twice && !seen.lock().unwrap().insert(m.id) {
             row.status = "DUP_LINK".into();
             return Ok(());
         }

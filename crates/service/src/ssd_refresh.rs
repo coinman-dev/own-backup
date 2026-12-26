@@ -12,21 +12,30 @@
 //! another program's reads and writes would spoil the timing. Scheduled
 //! copies wait for it.
 //!
-//! Windows only for now; Linux (ext4) is stage 5 of the plan.
+//! On Linux a volume is a mount point and the file system is ext4: what is
+//! different there is in [`linux`].
 
+#[cfg(target_os = "linux")]
+pub mod linux;
+
+#[cfg(any(not(target_os = "linux"), test))]
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use own_backup_common::disk::{DiskInfo, DiskKind};
+use own_backup_common::disk::DiskInfo;
+#[cfg(any(not(target_os = "linux"), test))]
+use own_backup_common::disk::DiskKind;
 use own_backup_common::tr;
 use own_backup_common::types::FileSystem;
 use own_backup_refresh::map::{DiskMap, MapChanges, MapSnapshot};
 use own_backup_refresh::refresh::{KeptFile, RefreshSummary, Work};
 use own_backup_refresh::scan::{Progress, ScanSummary, Settings, SlowFile};
-use own_backup_refresh::suitability::{self, Unsuitable};
+#[cfg(any(not(target_os = "linux"), test))]
+use own_backup_refresh::suitability;
+use own_backup_refresh::suitability::Unsuitable;
 use serde::{Deserialize, Serialize};
 
 /// What the window asks.
@@ -49,7 +58,8 @@ pub enum Request {
         offset: usize,
         limit: usize,
     },
-    /// Check the read speed of the volume (`"C:"`); returns when it ends.
+    /// Check the read speed of the volume (`"C:"`, `"/home"`); returns when
+    /// it ends.
     Scan { volume: String },
     /// What a refresh of the volume would do, for the warnings before it.
     Preflight { volume: String },
@@ -101,7 +111,7 @@ struct Listed {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DiskRow {
-    /// `\\.\PhysicalDriveN`'s N.
+    /// `\\.\PhysicalDriveN`'s N; none on Linux.
     pub number: Option<u32>,
     pub model: String,
     /// "NVMe SSD", "SATA HDD" — for showing.
@@ -111,10 +121,12 @@ pub struct DiskRow {
 /// One volume of the table.
 #[derive(Debug, Clone, Serialize)]
 pub struct VolumeRow {
-    /// `C:`.
+    /// `C:`; on Linux the mount point, `/home`.
     pub volume: String,
     pub label: String,
     pub file_system: FileSystem,
+    /// `ext2` or `ext3`, which `file_system` calls ext4; else empty.
+    pub fs_name: String,
     pub size_bytes: u64,
     pub used_bytes: u64,
     pub is_system: bool,
@@ -143,7 +155,7 @@ pub struct LastBrief {
 pub struct LastScan {
     pub volume: String,
     /// The file system's serial number, to know it is still the volume under
-    /// that letter.
+    /// that letter or at that mount point.
     pub volume_id: u64,
     pub started_at: String,
     pub finished_at: String,
@@ -202,7 +214,8 @@ pub struct Preflight {
     pub free_bytes: u64,
     pub health: own_backup_refresh::scan::Health,
     pub jobs: Vec<JobOfVolume>,
-    /// Shadow copies of the volume; `None`: could not be asked.
+    /// Shadow copies of the volume, on Linux LVM snapshots; `None`: could not
+    /// be asked.
     pub shadow_copies: Option<usize>,
     /// A computer that runs on its battery now.
     pub on_battery: bool,
@@ -291,23 +304,43 @@ pub struct Refresher {
     listed: Mutex<Option<Listed>>,
 }
 
-/// `C:`, from what the window sends ("c", "C:", "C:\").
+/// The volume the window names: a letter, on Linux a mount point.
 pub fn volume_name(volume: &str) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    return linux::volume_name(volume);
+    #[cfg(not(target_os = "linux"))]
+    letter_name(volume)
+}
+
+/// `C:`, from "c", "C:", "C:\".
+#[cfg(any(not(target_os = "linux"), test))]
+fn letter_name(volume: &str) -> Option<String> {
     let letter = volume.chars().next()?.to_ascii_uppercase();
     let rest: String = volume.chars().skip(1).collect();
     (letter.is_ascii_alphabetic() && matches!(rest.as_str(), "" | ":" | ":\\" | ":/"))
         .then(|| format!("{letter}:"))
 }
 
+/// The table: what this machine's disks and volumes are, and what of them is
+/// offered.
+pub fn table(disks: &[DiskInfo]) -> Vec<VolumeRow> {
+    #[cfg(target_os = "linux")]
+    return linux::volume_rows(disks);
+    #[cfg(not(target_os = "linux"))]
+    volume_rows(disks, &disk_kind)
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
 fn disk_number(device_id: &str) -> Option<u32> {
     let lower = device_id.to_ascii_lowercase();
     let at = lower.rfind("physicaldrive")? + "physicaldrive".len();
     device_id[at..].parse().ok()
 }
 
-/// The table: every volume with a drive letter, each with its disks and
-/// whether it is offered. `kind_of` asks a disk what it is.
-pub fn volume_rows(
+/// Every volume with a drive letter, each with its disks and whether it is
+/// offered. `kind_of` asks a disk what it is.
+#[cfg(any(not(target_os = "linux"), test))]
+fn volume_rows(
     disks: &[DiskInfo],
     kind_of: &dyn Fn(&DiskInfo) -> Option<DiskKind>,
 ) -> Vec<VolumeRow> {
@@ -324,6 +357,7 @@ pub fn volume_rows(
                         volume: format!("{letter}:"),
                         label: p.volume_label.clone(),
                         file_system: p.filesystem,
+                        fs_name: String::new(),
                         size_bytes: 0,
                         used_bytes: p.used_bytes,
                         is_system: false,
@@ -376,8 +410,7 @@ impl Refresher {
     }
 
     fn record_path(&self, volume: &str) -> PathBuf {
-        self.dir
-            .join(format!("{}.json", volume.trim_end_matches(':')))
+        self.dir.join(format!("{}.json", file_stem(volume)))
     }
 
     /// The last check of `volume`, if it is still that volume under the
@@ -641,7 +674,7 @@ impl Refresher {
     }
 
     fn file_name(&self, volume: &str, at: chrono::DateTime<chrono::Utc>, what: &str) -> String {
-        format!("{}-{}{what}.csv", volume.trim_end_matches(':'), at.format("%Y%m%d-%H%M%S"))
+        format!("{}-{}{what}.csv", file_stem(volume), at.format("%Y%m%d-%H%M%S"))
     }
 
     fn write_record(&self, last: &LastScan) -> io::Result<()> {
@@ -748,8 +781,53 @@ struct Run<'a> {
     on_progress: Arc<dyn Fn(Progress) + Send + Sync>,
 }
 
-fn root(volume: &str) -> PathBuf {
-    PathBuf::from(format!("{volume}\\"))
+/// The folder at the top of `volume`: `C:\`; a mount point is one itself.
+pub fn root(volume: &str) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(format!("{volume}\\"))
+    } else {
+        PathBuf::from(volume)
+    }
+}
+
+/// `volume` as the beginning of a file name.
+fn file_stem(volume: &str) -> String {
+    #[cfg(target_os = "linux")]
+    return linux::file_stem(volume);
+    #[cfg(not(target_os = "linux"))]
+    volume.trim_end_matches(':').to_string()
+}
+
+/// Whether a source of a job is on the volume, for [`jobs_of_volume`].
+pub fn on_same_place(volume: &str) -> Box<dyn Fn(&str) -> bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let device = linux::device_of(volume);
+        Box::new(move |source| device.as_deref().is_some_and(|d| linux::copies_device(d, source)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        use own_backup_backup::source_identity::extents_of_source;
+        let here = extents_of_source(&format!(r"\\.\{volume}")).unwrap_or_default();
+        Box::new(move |source| {
+            extents_of_source(source)
+                .is_some_and(|there| there.iter().any(|a| here.iter().any(|b| a.overlaps(b))))
+        })
+    }
+}
+
+/// [`Preflight::shadow_copies`] of the volume.
+pub fn shadow_copies(volume: &str) -> Option<usize> {
+    #[cfg(windows)]
+    return own_backup_backup::volume_win::volume_root_for_path(&format!("{volume}\\"))
+        .and_then(|v| own_backup_snapshot::count_shadow_copies(&v).ok());
+    #[cfg(target_os = "linux")]
+    return linux::device_of(volume).map(|d| linux::lvm_snapshots(&d));
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = volume;
+        None
+    }
 }
 
 fn seconds(from: chrono::DateTime<chrono::Utc>, to: chrono::DateTime<chrono::Utc>) -> f64 {
@@ -788,13 +866,16 @@ pub fn on_battery() -> bool {
         // SAFETY: fills the structure it is given.
         unsafe { GetSystemPowerStatus(&mut s) }.is_ok() && s.ACLineStatus == 0
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    return linux::on_battery(Path::new("/sys/class/power_supply"));
+    #[cfg(not(any(windows, target_os = "linux")))]
     false
 }
 
-/// What a disk is (Windows: its bus and seek penalty); `None` elsewhere for
-/// now, which offers nothing.
-pub fn disk_kind(disk: &DiskInfo) -> Option<DiskKind> {
+/// What a disk is, by its bus and seek penalty; `None` where nobody can tell,
+/// which offers nothing.
+#[cfg(not(target_os = "linux"))]
+fn disk_kind(disk: &DiskInfo) -> Option<DiskKind> {
     #[cfg(windows)]
     {
         own_backup_inventory::win_disks::disk_kind(&disk.device_id)
@@ -807,8 +888,8 @@ pub fn disk_kind(disk: &DiskInfo) -> Option<DiskKind> {
 }
 
 /// The file system's serial number of the volume, as the library reads it.
-fn volume_id(volume: &str) -> Option<u64> {
-    own_backup_refresh::scan::volume_serial(Path::new(&format!("{volume}\\")))
+pub fn volume_id(volume: &str) -> Option<u64> {
+    own_backup_refresh::scan::volume_serial(&root(volume))
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
@@ -1032,12 +1113,12 @@ mod tests {
 
     #[test]
     fn a_volume_is_named_by_its_letter_only() {
-        assert_eq!(volume_name("c").as_deref(), Some("C:"));
-        assert_eq!(volume_name("D:\\").as_deref(), Some("D:"));
-        assert_eq!(volume_name("E:/").as_deref(), Some("E:"));
-        assert_eq!(volume_name("C:\\Windows"), None);
-        assert_eq!(volume_name("\\\\?\\Volume{x}"), None);
-        assert_eq!(volume_name(""), None);
+        assert_eq!(letter_name("c").as_deref(), Some("C:"));
+        assert_eq!(letter_name("D:\\").as_deref(), Some("D:"));
+        assert_eq!(letter_name("E:/").as_deref(), Some("E:"));
+        assert_eq!(letter_name("C:\\Windows"), None);
+        assert_eq!(letter_name("\\\\?\\Volume{x}"), None);
+        assert_eq!(letter_name(""), None);
     }
 
     #[test]

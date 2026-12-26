@@ -5,7 +5,6 @@
 // an administrator's or not.
 import { listen } from '@tauri-apps/api/event';
 import { api } from './api';
-import { ensurePlatform, isWindows } from './platformStore.svelte';
 import type { SsdEvent, SsdLastBrief, SsdLastScan, SsdMapSnapshot, SsdMapTotals, SsdPreflight, SsdProgress, SsdVolumeRow } from './types';
 
 export const ssd = $state({
@@ -231,8 +230,6 @@ let followed: Promise<void> | null = null;
  *  service is reached again — a restarted one has no check any more. */
 export function followSsd(): Promise<void> {
   followed ??= (async () => {
-    await ensurePlatform();
-    if (!isWindows()) return;
     await listenSsd();
     await listen('service-events', () => void loadState(true));
     await loadState(true);

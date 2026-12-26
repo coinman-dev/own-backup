@@ -11,6 +11,14 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Instant;
 
 pub fn open_meta(p: &Path) -> io::Result<File> {
+    open_read(p)
+}
+
+/// Own Backup: see `open_plain` of Linux.
+fn open_read(p: &Path) -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    return super::open_plain(p, 0);
+    #[cfg(not(target_os = "linux"))]
     File::open(p)
 }
 
@@ -57,7 +65,7 @@ pub fn local_clock_after(secs: u64) -> Option<String> {
 /// (O_DIRECT) must not see older data. On Linux, fsync also works on a read-only descriptor, so
 /// the tool does not open the file for writing.
 pub fn open_flush(p: &Path) -> io::Result<File> {
-    File::open(p)
+    open_read(p)
 }
 
 /// Flush the checked file handle. Keep the same file ID as the move and read handles.

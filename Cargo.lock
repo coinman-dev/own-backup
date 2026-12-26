@@ -3139,6 +3139,7 @@ dependencies = [
  "rust-i18n",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "windows 0.58.0",
@@ -3163,6 +3164,7 @@ dependencies = [
 name = "own-backup-refresh"
 version = "0.2.5-beta"
 dependencies = [
+ "libc",
  "own-backup-common",
  "serde",
  "serde_json",

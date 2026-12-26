@@ -89,6 +89,11 @@ fn kernel_path(v: &Value) -> String {
     }
 }
 
+/// The file system by its name in the mount table or `lsblk`.
+pub fn file_system(fstype: &str) -> FileSystem {
+    parse_fs(Some(fstype)).0
+}
+
 /// Map an `lsblk` FSTYPE to our enum plus whether it is an encrypted container.
 fn parse_fs(fstype: Option<&str>) -> (FileSystem, bool) {
     match fstype.unwrap_or("").to_ascii_lowercase().as_str() {

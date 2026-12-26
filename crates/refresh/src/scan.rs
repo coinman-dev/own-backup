@@ -20,7 +20,7 @@ use ssd_refresh::common::Priority;
 use ssd_refresh::outcome::{RunStatus, ScanOutcome};
 use ssd_refresh::reader::{ReadOptions, Sample};
 use ssd_refresh::scan::ScanOptions;
-use ssd_refresh::SmartStatus;
+use ssd_refresh::{SmartStatus, VolumeInfo};
 
 use crate::estimate::{Estimator, Shown};
 use crate::map::DiskMap;
@@ -252,9 +252,21 @@ impl ScanSummary {
 }
 
 /// The file system's serial number of the volume at `root`: what tells
-/// whether a letter still names the volume checked before.
+/// whether a letter, or a mount point, still names the volume checked before.
 pub fn volume_serial(root: &Path) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    return crate::linux::serial(root).ok();
+    #[cfg(not(target_os = "linux"))]
     ssd_refresh::sys::volume(root).ok().map(|v| v.id)
+}
+
+/// What the drive of `vol` says about its health. Asked before a check, and
+/// again before a refresh.
+fn health_of(vol: &VolumeInfo) -> Health {
+    #[cfg(target_os = "linux")]
+    return crate::linux::health(&vol.root);
+    #[cfg(not(target_os = "linux"))]
+    Health::of(&vol.health.status, vol.health.model.as_deref())
 }
 
 /// What a refresh asks of the volume first.
@@ -269,13 +281,14 @@ pub fn volume_facts(root: &Path) -> io::Result<VolumeFacts> {
     Ok(VolumeFacts {
         is_system: v.is_system,
         free_bytes: v.free_bytes,
-        health: Health::of(&v.health.status, v.health.model.as_deref()),
+        health: health_of(&v),
     })
 }
 
 /// The map of the volume at `root` before anything is read: what is in use
-/// (Windows: the volume bitmap, which needs administrator rights; without it
-/// every cell starts free and fills as it is read).
+/// (Windows: the volume bitmap, which needs administrator rights; Linux: the
+/// list `FS_IOC_GETFSMAP` gives; without it every cell starts free and fills
+/// as it is read).
 pub fn volume_map(root: &Path) -> io::Result<DiskMap> {
     let vol = ssd_refresh::sys::volume(root)?;
     #[cfg(windows)]
@@ -288,6 +301,15 @@ pub fn volume_map(root: &Path) -> io::Result<DiskMap> {
             }
             Err(e) => tracing::warn!(error = %e, root = %root.display(), "volume bitmap not read"),
         }
+    }
+    #[cfg(target_os = "linux")]
+    match crate::linux::usage(&vol.root) {
+        Ok(u) => {
+            let mut map = DiskMap::new(u.total);
+            map.mark_used_places(&u.used);
+            return Ok(map);
+        }
+        Err(e) => tracing::warn!(error = %e, root = %root.display(), "the places in use were not read"),
     }
     Ok(DiskMap::new(vol.total_bytes))
 }
@@ -333,7 +355,7 @@ pub fn run(
     on_progress: Arc<dyn Fn(Progress) + Send + Sync>,
 ) -> io::Result<ScanSummary> {
     let vol = ssd_refresh::sys::volume(root)?;
-    let health = Health::of(&vol.health.status, vol.health.model.as_deref());
+    let health = health_of(&vol);
     let ctl = Control::new(None);
     ctl.set_logger(Arc::new(|line: &str| {
         let line = line.trim_end();

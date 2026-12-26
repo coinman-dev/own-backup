@@ -1,11 +1,11 @@
 <script lang="ts">
   // «Обновление SSD» (PLAN §6в): the speed check. It reads every file of a
   // volume on an internal SSD and finds those that read slowly — old data
-  // whose cells have weakened. This release only checks; moving the slow
-  // files to a new place comes in the next one.
+  // whose cells have weakened — and moves the slow ones to a new place.
   import { onMount } from 'svelte';
   import { api } from '../lib/api';
   import { m } from '../lib/paraglide/messages';
+  import { isWindows } from '../lib/platformStore.svelte';
   import { formatBytes, formatDate, formatDuration, formatTimeLeft } from '../lib/format';
   import { ssd, ssdMap, listenSsd, loadLast, loadState, loadVolumes, askRefresh, startRefresh, startScan, stopScan } from '../lib/ssdStore.svelte';
   import type { SsdLastBrief, SsdPreflight, SsdProgress, SsdVolumeRow } from '../lib/types';
@@ -16,7 +16,7 @@
   const FS: Record<string, string> = {
     ntfs: 'NTFS', fat32: 'FAT32', ex_fat: 'exFAT', ext4: 'ext4', xfs: 'XFS', btrfs: 'Btrfs', re_fs: 'ReFS',
   };
-  const fsName = (fs: string) => FS[fs] ?? fs;
+  const fsName = (v: SsdVolumeRow) => v.fs_name || (FS[v.file_system] ?? v.file_system);
 
   onMount(() => {
     void listenSsd();
@@ -45,7 +45,7 @@
       case 'virtual': return m.ssd_why_virtual();
       case 'external': return m.ssd_why_external();
       case 'unknown_type': return m.ssd_why_unknown_type();
-      case 'file_system': return m.ssd_why_file_system({ fs: fsName(v.file_system) });
+      case 'file_system': return isWindows() ? m.ssd_why_file_system({ fs: fsName(v) }) : m.ssd_why_file_system_linux({ fs: fsName(v) });
       default: return '';
     }
   }
@@ -171,7 +171,7 @@
   function warnings(p: SsdPreflight): { text: string; strong?: boolean }[] {
     const size = formatBytes(p.bytes);
     const w: { text: string; strong?: boolean }[] = [];
-    w.push({ text: m.ssd_pre_what({ count: p.files, size }) });
+    w.push({ text: isWindows() ? m.ssd_pre_what({ count: p.files, size }) : m.ssd_pre_what_linux({ count: p.files, size }) });
     w.push({ text: m.ssd_pre_time({ time: roughTime(p.secs) }) });
     const fresh = p.jobs.filter((j) => j.last_copy && Date.now() - Date.parse(j.last_copy) < 14 * DAY);
     if (p.jobs.length === 0) w.push({ text: m.ssd_pre_no_job({ volume: p.volume }), strong: true });
@@ -179,7 +179,11 @@
     else w.push({ text: m.ssd_pre_copy({ jobs: jobList(p) }) });
     const grows = p.jobs.filter((j) => j.grows);
     if (grows.length > 0) w.push({ text: m.ssd_pre_grows({ jobs: grows.map((j) => `«${j.name}»`).join(', '), size }) });
-    if (p.shadow_copies) w.push({ text: m.ssd_pre_shadow({ count: p.shadow_copies }) });
+    if (p.shadow_copies) {
+      // Windows makes room for its own; a snapshot of LVM that is full is lost.
+      if (isWindows()) w.push({ text: m.ssd_pre_shadow({ count: p.shadow_copies }) });
+      else w.push({ text: m.ssd_pre_shadow_linux({ count: p.shadow_copies, size }), strong: true });
+    }
     w.push({ text: m.ssd_pre_wear({ size }) });
     if (selectedRow && p.bytes > selectedRow.used_bytes / 2) w.push({ text: m.ssd_pre_most({ percent: Math.min(100, Math.round((100 * p.bytes) / selectedRow.used_bytes)) }), strong: true });
     if (p.on_battery) w.push({ text: m.ssd_pre_battery(), strong: true });
@@ -241,16 +245,20 @@
       {/if}
     </div>
     <p class="lead">{m.ssd_lead()}</p>
-    <p class="lead later">{m.ssd_lead_refresh()}</p>
+    <p class="lead later">{isWindows() ? m.ssd_lead_refresh() : m.ssd_lead_refresh_linux()}</p>
 
     {#if ssd.admin === false}
       <div class="elevate">
-        <span>{m.ssd_elevate_hint()}</span>
-        <button class="files-btn" onclick={elevate}>{m.cl_elevate()}</button>
+        {#if isWindows()}
+          <span>{m.ssd_elevate_hint()}</span>
+          <button class="files-btn" onclick={elevate}>{m.cl_elevate()}</button>
+        {:else}
+          <span>{m.ssd_elevate_hint_linux()}</span>
+        {/if}
       </div>
       {#if ssd.ended}
         <div class="card">
-          <div class="cap">{m.ssd_result_title({ volume: ssd.ended.volume })}</div>
+          <div class="cap" class:path={!isWindows()}>{m.ssd_result_title({ volume: ssd.ended.volume })}</div>
           <div class="when">{lastText(ssd.ended.last)}</div>
         </div>
       {/if}
@@ -295,7 +303,7 @@
                       {#if v.label}<span class="label">{v.label}</span>{/if}
                       {#if v.is_system}<span class="chip">{m.ssd_system()}</span>{/if}
                     </div>
-                    <div class="sub">{fsName(v.file_system)}</div>
+                    <div class="sub">{fsName(v)}</div>
                   </td>
                   <td>
                     {#each v.disks as d, i (i)}
@@ -343,7 +351,7 @@
     {#if showMap}
       <div class="card map-card">
         <div class="map-head">
-          <span class="cap">{m.ssd_map_title({ volume: mapVolume })}</span>
+          <span class="cap" class:path={!isWindows()}>{m.ssd_map_title({ volume: mapVolume })}</span>
           <span class="grow"></span>
           <span class="muted small">{m.ssd_map_cell({ size: formatBytes(squareBytes) })}</span>
         </div>
@@ -369,7 +377,7 @@
         {@const r = shownLast.refresh}
         {@const s = r.summary}
         <div class="card result">
-          <div class="cap">{m.ssd_done_title({ volume: shownLast.volume })}</div>
+          <div class="cap" class:path={!isWindows()}>{m.ssd_done_title({ volume: shownLast.volume })}</div>
           <div class="when">{m.ssd_done_when({ date: formatDate(r.finished_at), duration: formatDuration(r.duration_secs) })}</div>
           {#if s.status === 'mismatch'}
             <div class="banner err">{m.ssd_done_mismatch({ files: s.damaged.join(', ') })}</div>
@@ -402,7 +410,7 @@
         {@const l = ssd.last}
         {@const s = l.summary}
         <div class="card result">
-          <div class="cap">{m.ssd_result_title({ volume: l.volume })}</div>
+          <div class="cap" class:path={!isWindows()}>{m.ssd_result_title({ volume: l.volume })}</div>
           <div class="when">{m.ssd_result_when({ date: formatDate(l.finished_at), duration: formatDuration(l.duration_secs) })}</div>
           {#if s.status === 'stopped'}<div class="banner warn">{m.ssd_result_stopped()}</div>{/if}
           {#if s.health.status === 'failing'}
@@ -518,6 +526,8 @@
   .pad { padding: 10px 18px; margin: 0; }
   .muted { color: var(--text-muted); }
   .small { font-size: 12px; }
+  /* A mount point is told by its case. */
+  .cap.path.path { text-transform: none; }
   .cap { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--text-muted); }
 
   table { width: 100%; border-collapse: collapse; font-size: 13px; color: var(--text); }

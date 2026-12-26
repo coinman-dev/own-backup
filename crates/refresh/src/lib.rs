@@ -10,6 +10,8 @@
 //! ([`estimate`]).
 
 pub mod estimate;
+#[cfg(target_os = "linux")]
+mod linux;
 pub mod map;
 pub mod refresh;
 pub mod scan;

@@ -4887,14 +4887,15 @@ impl BackupService for BackupServiceImpl {
 
     async fn ssd_refresh(&self, req: Request<JsonRequest>) -> Result<Response<JsonReply>, Status> {
         use crate::ssd_refresh::{
-            activity_record, disk_kind, volume_name, volume_rows, EventDto, Request as Op,
+            activity_record, table, volume_name, EventDto, Request as Op,
         };
         check_auth(&req, &self.service_token)?;
-        // Windows for now (Linux, ext4: stage 5 of PLAN §6в); not on the boot
-        // medium, where nothing runs from the disks.
-        if !cfg!(windows) || own_backup_common::media_mode::is_media_mode() {
+        // Not on the boot medium, where nothing runs from the disks.
+        if !cfg!(any(windows, target_os = "linux"))
+            || own_backup_common::media_mode::is_media_mode()
+        {
             return Err(Status::unimplemented(
-                tr!("grpc_server.ssd_refresh_windows_only").into_owned(),
+                tr!("grpc_server.ssd_refresh_not_here").into_owned(),
             ));
         }
         let admin = cleanup_asker(&req).admin;
@@ -4928,10 +4929,7 @@ impl BackupService for BackupServiceImpl {
             Op::Last { volume } => {
                 let volume = named(&volume)?;
                 let last = tokio::task::spawn_blocking(move || {
-                    let id = own_backup_refresh::scan::volume_serial(std::path::Path::new(
-                        &format!("{volume}\\"),
-                    ));
-                    ssd.last(&volume, id)
+                    ssd.last(&volume, crate::ssd_refresh::volume_id(&volume))
                 })
                 .await
                 .map_err(blocking)?;
@@ -4940,7 +4938,7 @@ impl BackupService for BackupServiceImpl {
             Op::Volumes => {
                 let disks = machine_disks().await?;
                 let rows = tokio::task::spawn_blocking(move || {
-                    ssd.volumes(volume_rows(&disks, &disk_kind))
+                    ssd.volumes(table(&disks))
                 })
                 .await
                 .map_err(blocking)?;
@@ -4970,7 +4968,7 @@ impl BackupService for BackupServiceImpl {
         };
         let (volume, refresh) = volume;
         let disks = machine_disks().await?;
-        let row = tokio::task::spawn_blocking(move || volume_rows(&disks, &disk_kind))
+        let row = tokio::task::spawn_blocking(move || table(&disks))
             .await
             .map_err(blocking)?
             .into_iter()
@@ -4983,7 +4981,12 @@ impl BackupService for BackupServiceImpl {
         if let Some(why) = row.unsuitable {
             info!(%volume, ?why, "SSD check refused: the volume is not offered");
             return Err(Status::failed_precondition(
-                tr!("grpc_server.ssd_refresh_unsuitable", volume = volume).into_owned(),
+                tr!(
+                    "grpc_server.ssd_refresh_unsuitable",
+                    volume = volume,
+                    fs = if cfg!(windows) { "NTFS" } else { "ext4" }
+                )
+                .into_owned(),
             ));
         }
         // A disk that says it fails is copied and replaced, not written to.
@@ -5109,9 +5112,7 @@ impl BackupServiceImpl {
     ) -> Result<Option<crate::ssd_refresh::LastScan>, Status> {
         let ssd = self.state.ssd.clone();
         tokio::task::spawn_blocking(move || {
-            let root = format!("{volume}\\");
-            let id = own_backup_refresh::scan::volume_serial(std::path::Path::new(&root));
-            ssd.last(&volume, id)
+            ssd.last(&volume, crate::ssd_refresh::volume_id(&volume))
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))
@@ -5120,7 +5121,7 @@ impl BackupServiceImpl {
     /// What a refresh of `volume` would do, and what the person should know
     /// before it (PLAN §6в, the warnings).
     async fn ssd_preflight(&self, volume: String) -> Result<crate::ssd_refresh::Preflight, Status> {
-        use crate::ssd_refresh::{jobs_of_volume, on_battery, Preflight};
+        use crate::ssd_refresh::{jobs_of_volume, on_battery, on_same_place, root, Preflight};
         let Some(last) = self.ssd_last(volume.clone()).await? else {
             return Err(Status::failed_precondition(
                 tr!("grpc_server.ssd_refresh_nothing", volume = volume).into_owned(),
@@ -5129,21 +5130,9 @@ impl BackupServiceImpl {
         let (ssd, store) = (self.state.ssd.clone(), self.state.store.clone());
         tokio::task::spawn_blocking(move || {
             let work = ssd.work(&last)?;
-            let facts = own_backup_refresh::scan::volume_facts(std::path::Path::new(&format!(
-                "{volume}\\"
-            )))?;
-            use own_backup_backup::source_identity::extents_of_source;
-            let here = extents_of_source(&format!(r"\\.\{volume}")).unwrap_or_default();
-            let same = |source: &str| {
-                extents_of_source(source)
-                    .is_some_and(|there| there.iter().any(|a| here.iter().any(|b| a.overlaps(b))))
-            };
+            let facts = own_backup_refresh::scan::volume_facts(&root(&volume))?;
+            let same = on_same_place(&volume);
             let last_copy = |id: &str| store.last_success(id).map(|r| r.finished_at);
-            #[cfg(windows)]
-            let shadow_copies = own_backup_backup::volume_win::volume_root_for_path(&format!("{volume}\\"))
-                .and_then(|v| own_backup_snapshot::count_shadow_copies(&v).ok());
-            #[cfg(not(windows))]
-            let shadow_copies = None;
             Ok(Preflight {
                 work,
                 resumes: last.refresh.as_ref().is_some_and(|r| r.unfinished()),
@@ -5151,7 +5140,7 @@ impl BackupServiceImpl {
                 free_bytes: facts.free_bytes,
                 health: facts.health,
                 jobs: jobs_of_volume(&volume, &store.list(), &last_copy, &same),
-                shadow_copies,
+                shadow_copies: crate::ssd_refresh::shadow_copies(&volume),
                 on_battery: on_battery(),
                 volume,
             })

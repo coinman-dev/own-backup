@@ -494,11 +494,13 @@ def cmd_prepare(args) -> int:
 
 def create_run(args, q: Qemu) -> dict:
     """A new run directory: overlay, data disks, key, VARS, config."""
+    if set(args.bus.split(',')) - {'', *BUSES}:
+        fail(f'--bus {args.bus}: one of {", ".join(BUSES)} for each disk')
     RUN.mkdir(parents=True, mode=0o700)
     cfg = {'run_id': time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()),
            'instance_id': 'obk-lab-' + uuid.uuid4().hex[:12],
            'disks': args.disks, 'size_gib': args.size, 'root_gib': args.root_size,
-           'bios': args.bios, 'mem_mib': args.mem, 'cpus': args.cpus,
+           'bus': [b for b in args.bus.split(',') if b], 'bios': args.bios, 'mem_mib': args.mem, 'cpus': args.cpus,
            'distro': DISTRO, 'base': str(BASE),
            'base_sum': f'{SUMS[:-4].lower()}:{expected_sum((BASE_DIR / SUMS).read_text())}'}
     save_config(cfg)
@@ -552,6 +554,21 @@ def stick_argv(bootindex=None) -> list:
             '-device', f'usb-storage,bus=xhci.0,drive=stick,serial=ob-stick,removable=on{boot}']
 
 
+BUSES = ('virtio', 'nvme', 'sata-ssd', 'sata-hdd')
+
+
+def data_device(cfg: dict, n: int) -> str:
+    """Data disk N on its bus (`--bus`): the guest takes a virtio disk for a
+    virtual one, the others for a drive inside the machine."""
+    bus = (cfg.get('bus', []) + ['virtio'] * n)[n - 1]
+    common = f'drive=data{n},serial=ob-data-{n}'
+    if bus == 'nvme':
+        return f'nvme,id=nvme{n},{common}'
+    if bus.startswith('sata'):
+        return f"ide-hd,bus=ahci.{n - 1},{common},rotation_rate={1 if bus == 'sata-ssd' else 7200}"
+    return f'virtio-blk-pci,{common}'
+
+
 def qemu_argv(cfg: dict, q: Qemu) -> list:
     argv = [q.system, '-name', 'obk-lab-linux', '-machine', 'q35,accel=kvm', '-cpu', 'host',
             '-smp', str(cfg['cpus']), '-m', str(cfg['mem_mib']),
@@ -580,7 +597,12 @@ def qemu_argv(cfg: dict, q: Qemu) -> list:
             continue
         argv += ['-drive', f"file={RUN / f'data-{n}.qcow2'},if=none,id=data{n},format=qcow2,"
                            'discard=unmap',
-                 '-device', f'virtio-blk-pci,drive=data{n},serial=ob-data-{n}']
+                 '-device', data_device(cfg, n)]
+    if any(bus.startswith('sata') for bus in cfg.get('bus', [])):
+        argv += ['-device', 'ich9-ahci,id=ahci']
+        # The controller must come before the disks on it.
+        at = argv.index('-drive')
+        argv = argv[:at] + argv[-2:] + argv[at:-2]
     if (RUN / 'stick.img').exists():
         argv += stick_argv()
     argv += ['-netdev', f"user,id=net0,hostfwd=tcp:127.0.0.1:{cfg['ssh_port']}-:22",
@@ -1165,6 +1187,9 @@ def main() -> int:
                     help='guest system (default resolute = Ubuntu 26.04)')
     up.add_argument('--disks', type=int, default=3, help='extra empty data disks (default 3)')
     up.add_argument('--size', type=int, default=4, help='GiB per data disk (default 4)')
+    up.add_argument('--bus', default='', metavar='B1,B2,…',
+                    help='bus of each data disk of a new run: ' + ', '.join(BUSES)
+                         + ' (default virtio)')
     up.add_argument('--root-size', type=int, default=6, help='GiB of the root overlay (default 6)')
     up.add_argument('--bios', action='store_true', help='SeaBIOS instead of UEFI')
     up.add_argument('--late', type=int, action='append', metavar='N',

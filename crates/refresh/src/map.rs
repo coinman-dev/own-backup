@@ -5,7 +5,8 @@
 //! The grid is fine ([`CELLS`]); the window joins cells into as many as fit.
 //! Each cell counts bytes per state, and shows the most important state it
 //! has any bytes in ([`Cell`], in rising order). What is in use comes from
-//! the volume bitmap before anything is read; the rest from the places the
+//! the volume bitmap (on Linux from the file system's own list of its places)
+//! before anything is read; the rest from the places the
 //! library reports for every timed piece of a file ([`DiskEvent`]). Of a
 //! large file only pieces are read; each colours all it stands for.
 //!
@@ -199,6 +200,13 @@ impl DiskMap {
                 self.touch(cell);
             }
         }
+    }
+
+    /// The same from a list: each place's start and length in bytes.
+    pub fn mark_used_places(&mut self, places: &[(u64, u64)]) {
+        let used = |&(start, len)| Piece { start, len, state: Cell::Used };
+        let pieces: Vec<Piece> = places.iter().map(used).collect();
+        self.apply(&pieces, true);
     }
 
     /// One event of the library, from the thread that sent it. `round` is

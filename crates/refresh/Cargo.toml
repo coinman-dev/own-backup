@@ -13,6 +13,9 @@ serde = { workspace = true }
 tracing = { workspace = true }
 ssd-refresh = { path = "../../vendor/ssd-refresh" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 serde_json = { workspace = true }
 tempfile = "3"

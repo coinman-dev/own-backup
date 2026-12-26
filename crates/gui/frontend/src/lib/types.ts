@@ -1558,10 +1558,12 @@ export interface SsdLastBrief {
 }
 
 export interface SsdVolumeRow {
-  /** `C:`. */
+  /** `C:`; on Linux the mount point. */
   volume: string;
   label: string;
   file_system: string;
+  /** `ext2` or `ext3`, which `file_system` calls ext4; else empty. */
+  fs_name: string;
   size_bytes: number;
   used_bytes: number;
   is_system: boolean;
@@ -1739,7 +1741,7 @@ export interface SsdPreflight {
   free_bytes: number;
   health: SsdHealth;
   jobs: { name: string; last_copy: string | null; grows: boolean }[];
-  /** `null`: Windows did not say. */
+  /** On Linux, LVM snapshots; `null`: the system did not say. */
   shadow_copies: number | null;
   on_battery: boolean;
 }

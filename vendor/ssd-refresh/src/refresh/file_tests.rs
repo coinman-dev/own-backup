@@ -67,6 +67,12 @@ enum Fault {
     /// A stop during the read before, or after, the move.
     StopInRead,
     StopInPostRead,
+    /// A move may not open the file: a program that runs, a protected file.
+    ProgramRuns,
+    Protected,
+    /// The file system moves nothing of this file.
+    MoveUnsupported,
+    MoveBusy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -298,6 +304,13 @@ impl FileOps for Mock {
     fn can_move(&self) -> bool {
         self.enabled
     }
+    fn move_access(&mut self, _: &Path) -> io::Result<()> {
+        match self.fault {
+            Fault::ProgramRuns => Err(io::ErrorKind::ExecutableFileBusy.into()),
+            Fault::Protected => Err(io::ErrorKind::PermissionDenied.into()),
+            _ => Ok(()),
+        }
+    }
     fn relocate(
         &mut self,
         _: &Path,
@@ -308,6 +321,11 @@ impl FileOps for Mock {
     ) -> io::Result<bool> {
         assert_eq!(file.role, Role::Move);
         self.moves += 1;
+        match self.fault {
+            Fault::MoveUnsupported => return Err(io::ErrorKind::Unsupported.into()),
+            Fault::MoveBusy => return Err(io::ErrorKind::ExecutableFileBusy.into()),
+            _ => {}
+        }
         stats.moves += 1;
         stats.moved_bytes += 8193;
         if self.fault == Fault::MoveError {
@@ -412,6 +430,36 @@ fn unsafe_baselines_never_call_move_even_with_force() {
                 assert_eq!(mock.flushes, 0);
             }
         }
+    }
+}
+
+#[test]
+fn a_file_that_a_move_may_not_open_is_left_before_the_long_read() {
+    for (fault, expected) in [
+        (Fault::ProgramRuns, "SKIP_BUSY"),
+        (Fault::Protected, "SKIP_FLUSH"),
+    ] {
+        let mut mock = Mock::new(fault, Control::new(None));
+        let row = execute(&mut mock, &options());
+        assert_eq!(row.status, expected, "{fault:?}: {}", row.detail);
+        assert_eq!((mock.reads, mock.moves), (0, 0), "{fault:?}");
+        // Without a move nobody asks.
+        let mut mock = Mock::new(fault, Control::new(None));
+        mock.enabled = false;
+        assert_eq!(execute(&mut mock, &options()).status, "DRYRUN");
+    }
+}
+
+#[test]
+fn a_file_that_the_file_system_does_not_move_is_no_failure() {
+    for (fault, expected) in [
+        (Fault::MoveUnsupported, "SKIP_KIND"),
+        (Fault::MoveBusy, "SKIP_BUSY"),
+    ] {
+        let mut mock = Mock::new(fault, Control::new(None));
+        let row = execute(&mut mock, &options());
+        assert_eq!(row.status, expected, "{fault:?}: {}", row.detail);
+        assert_eq!((row.st.moved_bytes, mock.reads), (0, 1), "{fault:?}");
     }
 }
 

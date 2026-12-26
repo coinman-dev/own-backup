@@ -1,10 +1,12 @@
-//! «Обновление SSD» on a disposable Windows (`tmp`/lab, PLAN §6в): the installed
+//! «Обновление SSD» on a disposable Windows or Linux (PLAN §6в): the installed
 //! service checks a slow disk, refreshes it, is stopped and goes on, with a
 //! copy due meanwhile and a copy of another disk running beside it; then the
 //! copies of before and after are restored and
 //! every file is compared. `V:` — the slow disk with the files, `W:` — an
-//! empty volume of the same size, `C:\Lab\img` — for the images.
-#[cfg(windows)]
+//! empty volume of the same size, `C:\Lab\img` — for the images. On Linux the
+//! places are made by `scripts/lab/linux-ssd-refresh-scenario.sh`, and
+//! `ssd_refresh_lab '{"op":"volumes"}'` sends one request and prints the reply.
+#[cfg(any(windows, target_os = "linux"))]
 mod lab {
     use own_backup_client::{ArchiveSecret, BackupClient};
     use own_backup_core::{Job, JobRun};
@@ -12,6 +14,29 @@ mod lab {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
+    #[cfg(windows)]
+    mod place {
+        pub const SLOW: &str = "V:";
+        pub const SLOW_ROOT: &str = r"V:\";
+        pub const SLOW_SOURCE: &str = "V:";
+        pub const OTHER_ROOT: &str = r"W:\";
+        pub const OTHER_SOURCE: &str = "W:";
+        pub const SYSTEM: &str = "C:";
+        pub const IMAGES: &str = r"C:\Lab\img";
+        pub const IMAGES_BESIDE: &str = r"C:\Lab\img-beside";
+    }
+    #[cfg(not(windows))]
+    mod place {
+        pub const SLOW: &str = "/mnt/ob-slow";
+        pub const SLOW_ROOT: &str = SLOW;
+        pub const SLOW_SOURCE: &str = "/dev/mapper/obslow-slow";
+        pub const OTHER_ROOT: &str = "/mnt/ob-other";
+        pub const OTHER_SOURCE: &str = "/dev/disk/by-partlabel/ob-other";
+        pub const SYSTEM: &str = "/";
+        pub const IMAGES: &str = "/mnt/ob-img/slow";
+        pub const IMAGES_BESIDE: &str = "/mnt/ob-img/beside";
+    }
+    use place::*;
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
     async fn client() -> Result<BackupClient> {
@@ -20,9 +45,49 @@ mod lab {
         Ok(BackupClient::connect(config.grpc_address, token.trim()).await?)
     }
 
+    fn tool(program: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
+        std::process::Command::new(program).args(args).output()
+    }
+
+    fn end_service(how: &str) -> Result<()> {
+        #[cfg(windows)]
+        match how {
+            "stop" => tool(SERVICE, &["/stop"])?,
+            _ => tool("taskkill.exe", &["/f", "/im", "own-backup-service.exe"])?,
+        };
+        #[cfg(not(windows))]
+        match how {
+            "stop" => tool("systemctl", &["stop", "own-backup"])?,
+            _ => tool("systemctl", &["kill", "-s", "KILL", "own-backup"])?,
+        };
+        Ok(())
+    }
+    #[cfg(windows)]
+    const SERVICE: &str = r"C:\Program Files\OwnBackup\own-backup-service.exe";
+
+    fn start_service() -> Result<()> {
+        #[cfg(windows)]
+        tool(SERVICE, &["/start"])?;
+        #[cfg(not(windows))]
+        tool("systemctl", &["start", "own-backup"])?;
+        Ok(())
+    }
+
+    /// One request, for the checks that a shell script makes.
+    pub async fn ask(op: &str) -> Result<()> {
+        println!("{}", client().await?.ssd_refresh(&serde_json::from_str(op)?).await?);
+        Ok(())
+    }
+
     /// Each file under `root` with its size and a hash of its bytes.
     fn contents(root: &str) -> Result<BTreeMap<PathBuf, (u64, u64)>> {
         use std::hash::Hasher;
+        // What is on the disk, not what the cache remembers.
+        #[cfg(not(windows))]
+        {
+            tool("sync", &[])?;
+            std::fs::write("/proc/sys/vm/drop_caches", "3")?;
+        }
         let mut out = BTreeMap::new();
         let mut dirs = vec![PathBuf::from(root).join("data")];
         while let Some(dir) = dirs.pop() {
@@ -69,22 +134,35 @@ mod lab {
     }
 
     async fn restored(c: &mut BackupClient, image: &str) -> Result<BTreeMap<PathBuf, (u64, u64)>> {
-        c.restore_volume(image, "W:", &ArchiveSecret::default()).await?;
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        contents(r"W:\")
+        #[cfg(windows)]
+        {
+            c.restore_volume(image, OTHER_SOURCE, &ArchiveSecret::default()).await?;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            contents(OTHER_ROOT)
+        }
+        #[cfg(not(windows))]
+        {
+            let keep = own_backup_common::engine_dto::IdentityChoice::Keep;
+            c.restore_volume_choosing(image, OTHER_SOURCE, Some(keep), &ArchiveSecret::default()).await?;
+            let mounted = tool("mount", &["-o", "ro", OTHER_SOURCE, OTHER_ROOT])?;
+            assert!(mounted.status.success(), "{mounted:?}");
+            let found = contents(OTHER_ROOT);
+            assert!(tool("umount", &[OTHER_ROOT])?.status.success());
+            found
+        }
     }
 
     pub async fn run() -> Result<()> {
         let mut c = client().await?;
-        let before = contents(r"V:\")?;
+        let before = contents(SLOW_ROOT)?;
         println!("FILES {} {} MiB", before.len(), before.values().map(|f| f.0).sum::<u64>() >> 20);
-        std::fs::create_dir_all(r"C:\Lab\img")?;
+        std::fs::create_dir_all(IMAGES)?;
         let mut job = Job {
             name: "Slow".into(),
-            source: "V:".into(),
-            source_label: "V:".into(),
-            sources: vec!["V:".into()],
-            dest_folder: r"C:\Lab\img".into(),
+            source: SLOW_SOURCE.into(),
+            source_label: SLOW_SOURCE.into(),
+            sources: vec![SLOW_SOURCE.into()],
+            dest_folder: IMAGES.into(),
             image_format: own_backup_common::types::ImageFormat::Vhdx,
             ..Default::default()
         };
@@ -100,10 +178,10 @@ mod lab {
         // computer to be switched off: beside a refresh it must not be.
         let mut beside = Job {
             name: "Beside".into(),
-            source: "W:".into(),
-            source_label: "W:".into(),
-            sources: vec!["W:".into()],
-            dest_folder: r"C:\Lab\img-beside".into(),
+            source: OTHER_SOURCE.into(),
+            source_label: OTHER_SOURCE.into(),
+            sources: vec![OTHER_SOURCE.into()],
+            dest_folder: IMAGES_BESIDE.into(),
             ..job.clone()
         };
         beside.id.clear();
@@ -115,16 +193,17 @@ mod lab {
 
         let rows = c.ssd_refresh(&json!({"op": "volumes"})).await?;
         let of = |v: &str| rows.as_array().unwrap().iter().find(|r| r["volume"] == v).unwrap().clone();
-        println!("VOLUMES V: {} | C: {}", of("V:")["unsuitable"], of("C:")["unsuitable"]);
-        let nothing = c.ssd_refresh(&json!({"op": "refresh", "volume": "V:"})).await;
+        println!("VOLUMES {SLOW} {} | {SYSTEM} {}", of(SLOW)["unsuitable"], of(SYSTEM)["unsuitable"]);
+        assert!(of(SLOW)["unsuitable"].is_null());
+        let nothing = c.ssd_refresh(&json!({"op": "refresh", "volume": SLOW})).await;
         println!("REFRESH-UNCHECKED {:?}", nothing.as_ref().map_err(|e| e.to_string()));
         assert!(nothing.is_err());
 
-        let scan = c.ssd_refresh(&json!({"op": "scan", "volume": "V:"})).await?;
+        let scan = c.ssd_refresh(&json!({"op": "scan", "volume": SLOW})).await?;
         println!("SCAN {} s slow {}", scan["duration_secs"], scan["summary"]["slow_files"]);
         let slow = scan["summary"]["slow_files"].as_u64().unwrap_or(0);
         assert!(slow > 10);
-        let facts = c.ssd_refresh(&json!({"op": "preflight", "volume": "V:"})).await?;
+        let facts = c.ssd_refresh(&json!({"op": "preflight", "volume": SLOW})).await?;
         println!("PREFLIGHT {facts}");
         assert_eq!((facts["files"].as_u64(), facts["resumes"].as_bool()), (Some(slow), Some(false)));
         assert_eq!(facts["jobs"][0]["name"], "Slow");
@@ -132,7 +211,7 @@ mod lab {
         // A copy comes due in the middle; then the stop.
         let mut other = client().await?;
         let work = tokio::spawn(async move {
-            other.ssd_refresh(&json!({"op": "refresh", "volume": "V:"})).await.map_err(|e| e.to_string())
+            other.ssd_refresh(&json!({"op": "refresh", "volume": SLOW})).await.map_err(|e| e.to_string())
         });
         let mut asked = false;
         loop {
@@ -175,16 +254,17 @@ mod lab {
         let waited = finished(&mut c, &job.id, &quiet.id).await?;
         println!("COPY-AFTER-STOP {} {} MiB", waited.status, std::fs::metadata(&waited.image_path)?.len() >> 20);
         assert_eq!(waited.status, "success");
-        assert_eq!(contents(r"V:\")?, before, "after the stop");
+        assert_eq!(contents(SLOW_ROOT)?, before, "after the stop");
 
-        let facts = c.ssd_refresh(&json!({"op": "preflight", "volume": "V:"})).await?;
+        let facts = c.ssd_refresh(&json!({"op": "preflight", "volume": SLOW})).await?;
         println!("PREFLIGHT-2 files {} resumes {}", facts["files"], facts["resumes"]);
         assert!(facts["resumes"] == true && facts["files"].as_u64() < Some(slow));
         // The service stopped in the middle, and then killed.
+        let mut done_files = stopped["refresh"]["summary"]["done_files"].as_u64().unwrap_or(0);
         for (moved, end) in [(3, "stop"), (3, "kill")] {
             let mut other = client().await?;
             let work = tokio::spawn(async move {
-                let _ = other.ssd_refresh(&json!({"op": "refresh", "volume": "V:"})).await;
+                let _ = other.ssd_refresh(&json!({"op": "refresh", "volume": SLOW})).await;
             });
             loop {
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -194,30 +274,27 @@ mod lab {
                 }
             }
             let at = std::time::Instant::now();
-            let service = r"C:\Program Files\OwnBackup\own-backup-service.exe";
-            let tool = |program: &str, args: &[&str]| std::process::Command::new(program).args(args).output();
-            match end {
-                "stop" => tool(service, &["/stop"])?,
-                _ => tool("taskkill.exe", &["/f", "/im", "own-backup-service.exe"])?,
-            };
+            end_service(end)?;
             println!("SERVICE {end} in {:.1} s", at.elapsed().as_secs_f64());
             work.abort();
-            assert_eq!(contents(r"V:\")?, before, "after the service: {end}");
+            assert_eq!(contents(SLOW_ROOT)?, before, "after the service: {end}");
             tokio::time::sleep(Duration::from_secs(2)).await;
-            tool(service, &["/start"])?;
+            start_service()?;
             tokio::time::sleep(Duration::from_secs(5)).await;
             c = client().await?;
-            let last = c.ssd_refresh(&json!({"op": "last", "volume": "V:"})).await?;
+            let last = c.ssd_refresh(&json!({"op": "last", "volume": SLOW})).await?;
             println!("AFTER-{end} {}", last["refresh"]["summary"]);
             let s = &last["refresh"]["summary"];
             assert!(s["status"] == "stopped" && s["done_files"].as_u64() < s["total_files"].as_u64());
-            assert!(s["done_files"].as_u64().unwrap_or(0) > 24);
+            let now = s["done_files"].as_u64().unwrap_or(0);
+            assert!(now > done_files, "{now} after {done_files}");
+            done_files = now;
         }
-        let done = c.ssd_refresh(&json!({"op": "refresh", "volume": "V:"})).await?;
+        let done = c.ssd_refresh(&json!({"op": "refresh", "volume": SLOW})).await?;
         println!("DONE {}", done["refresh"]["summary"]);
         assert_eq!(done["refresh"]["summary"]["status"], "completed");
-        assert_eq!(contents(r"V:\")?, before, "after the refresh");
-        let over = c.ssd_refresh(&json!({"op": "refresh", "volume": "V:"})).await;
+        assert_eq!(contents(SLOW_ROOT)?, before, "after the refresh");
+        let over = c.ssd_refresh(&json!({"op": "refresh", "volume": SLOW})).await;
         assert!(over.is_err(), "it is over");
 
         let last = copy(&mut c, &job.id).await?;
@@ -233,14 +310,18 @@ mod lab {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[tokio::main]
 async fn main() {
-    if let Err(e) = lab::run().await {
+    let done = match std::env::args().nth(1) {
+        Some(op) => lab::ask(&op).await,
+        None => lab::run().await,
+    };
+    if let Err(e) = done {
         println!("LAB-FAILED {e}");
         std::process::exit(1);
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn main() {}

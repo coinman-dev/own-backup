@@ -28,6 +28,10 @@ trait FileOps {
         kind.movable()
     }
     fn can_move(&self) -> bool;
+    /// Own Backup: whether a move may open the file as it needs to.
+    fn move_access(&mut self, _path: &Path) -> io::Result<()> {
+        Ok(())
+    }
     fn relocate(
         &mut self,
         path: &Path,
@@ -110,6 +114,10 @@ impl FileOps for SystemOps<'_> {
     }
     fn can_move(&self) -> bool {
         self.reloc.is_some()
+    }
+    #[cfg(target_os = "linux")]
+    fn move_access(&mut self, path: &Path) -> io::Result<()> {
+        sys::move_access(path)
     }
     fn relocate(
         &mut self,
@@ -264,6 +272,22 @@ fn process_file<O: FileOps>(
     if !check_writers(ops, path, row) {
         return Ok(());
     }
+    // Own Backup: on Linux a move opens the file for writing. A program that runs now, or a file
+    // that nobody may write, is left out here and not after a read of minutes.
+    if ops.can_move() {
+        if let Err(e) = ops.move_access(path) {
+            let status = match e.kind() {
+                io::ErrorKind::ExecutableFileBusy => "SKIP_BUSY",
+                _ => "SKIP_FLUSH",
+            };
+            skip(
+                row,
+                status,
+                format!("Cannot open the file for a move: {e}"),
+            );
+            return Ok(());
+        }
+    }
 
     // Check the flush handle before it can write cached data to a path replacement.
     {
@@ -409,6 +433,15 @@ fn process_file<O: FileOps>(
     let mut complete = true;
     match ops.relocate(path, &mf, &move_layout, &mut row.st, log) {
         Ok(done) => complete = done,
+        // Own Backup: the file system does not move files of this kind.
+        Err(e) if e.kind() == io::ErrorKind::Unsupported && row.st.moved_bytes == 0 => {
+            skip(row, "SKIP_KIND", e.to_string());
+            return Ok(());
+        }
+        Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && row.st.moved_bytes == 0 => {
+            skip(row, "SKIP_BUSY", e.to_string());
+            return Ok(());
+        }
         Err(e) => {
             row.status = "MOVE_FAILED".into();
             row.detail = e.to_string();
