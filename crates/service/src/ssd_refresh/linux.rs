@@ -12,7 +12,8 @@ use own_backup_common::disk::{DiskInfo, DiskKind, PartitionInfo};
 use own_backup_common::linux_block::{self, MountEntry, SYS_CLASS_BLOCK};
 use own_backup_common::types::FileSystem;
 use own_backup_inventory::linux_kind::{self, LinuxDisk};
-use own_backup_refresh::suitability;
+use own_backup_refresh::btrfs;
+use own_backup_refresh::suitability::{self, Unsuitable};
 
 use super::{DiskRow, VolumeRow};
 
@@ -53,6 +54,8 @@ struct Machine<'a> {
     /// Bytes of the device, and those in use.
     space: &'a dyn Fn(&str, &str) -> (u64, u64),
     disks: &'a dyn Fn(&str) -> Vec<Option<LinuxDisk>>,
+    /// The btrfs mounted there is one that can be worked with.
+    btrfs: &'a dyn Fn(&str) -> bool,
 }
 
 /// The volumes of this machine. `disks`: its inventory, for the labels.
@@ -63,6 +66,11 @@ pub fn volume_rows(disks: &[DiskInfo]) -> Vec<VolumeRow> {
         device: &|m| mounted_device(m),
         on_top: &|m| {
             use std::os::unix::fs::MetadataExt;
+            if m.fstype == "btrfs" {
+                // One on several drives has no device here and is refused.
+                let device = btrfs::device_name(Path::new(&m.mount_point));
+                return device.is_none() || device == mounted_device(m);
+            }
             std::fs::metadata(&m.mount_point)
                 .is_ok_and(|s| linux_block::split_dev(s.dev()) == (m.major, m.minor))
         },
@@ -80,6 +88,13 @@ pub fn volume_rows(disks: &[DiskInfo]) -> Vec<VolumeRow> {
                 Some(disk)
             });
             disks.collect()
+        },
+        btrfs: &|at| match btrfs::unsuitable(Path::new(at)) {
+            Some(why) => {
+                tracing::info!(volume = at, why, "SSD refresh: this btrfs is not offered");
+                false
+            }
+            None => true,
         },
     };
     rows_of(&linux_block::parse_mountinfo(&mounts), disks, &machine)
@@ -100,13 +115,20 @@ fn rows_of(mounts: &[MountEntry], disks: &[DiskInfo], machine: &Machine<'_>) -> 
     let mut rows: Vec<VolumeRow> = volumes
         .into_iter()
         .filter_map(|(name, mut at)| {
-            let ext4 = at[0].fstype == "ext4";
+            let offered = matches!(at[0].fstype.as_str(), "ext4" | "btrfs");
             // Of the places it is mounted at: the whole file system before a
             // folder of it, the shortest path before the others.
-            at.sort_by_key(|m| (m.fs_root != "/", m.mount_point.len(), m.mount_point.clone()));
+            let whole = |m: &MountEntry| m.fs_root == "/" || m.fstype == "btrfs";
+            at.sort_by_key(|m| (!whole(m), m.mount_point.len(), m.mount_point.clone()));
+            let mut also: Vec<String> = match at[0].fstype.as_str() {
+                "btrfs" => at.iter().map(|m| m.mount_point.clone()).collect(),
+                _ => Vec::new(),
+            };
             // A place that something else is mounted over leads to that. Of a
             // volume that is not offered anyway nothing depends on it.
-            let m = at.into_iter().find(|m| !ext4 || (machine.on_top)(m))?;
+            let m = at.into_iter().find(|m| !offered || (machine.on_top)(m))?;
+            also.retain(|p| *p != m.mount_point);
+            also.dedup();
             let info = partitions.iter().find(|p| p.kernel_device == format!("/dev/{name}"));
             if is_esp(m, info.copied()) {
                 return None;
@@ -122,6 +144,7 @@ fn rows_of(mounts: &[MountEntry], disks: &[DiskInfo], machine: &Machine<'_>) -> 
             let kinds: Vec<Option<DiskKind>> = under.iter().map(|d| d.as_ref().map(|d| d.kind)).collect();
             Some(VolumeRow {
                 volume: m.mount_point.clone(),
+                also,
                 label: info.map(|p| p.volume_label.clone()).unwrap_or_default(),
                 file_system,
                 // The three share one name in the inventory, and only the
@@ -139,10 +162,14 @@ fn rows_of(mounts: &[MountEntry], disks: &[DiskInfo], machine: &Machine<'_>) -> 
                     .map(|d| DiskRow { number: None, model: d.model, media_type: d.media_type })
                     .collect(),
                 unsuitable: suitability::judge(
-                    ext4 && suitability::file_system_supported(file_system),
+                    offered && suitability::file_system_supported(file_system),
                     &kinds,
                 )
-                .err(),
+                .err()
+                .or_else(|| {
+                    let refused = m.fstype == "btrfs" && !(machine.btrfs)(&m.mount_point);
+                    refused.then_some(Unsuitable::BtrfsLayout)
+                }),
                 last: None,
             })
         })
@@ -191,10 +218,7 @@ fn thin_pool(sys: &Path, name: &str) -> bool {
 
 /// The device mounted at `volume`.
 pub fn device_of(volume: &str) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    let (major, minor) = linux_block::split_dev(std::fs::metadata(volume).ok()?.dev());
-    let link = std::fs::read_link(format!("/sys/dev/block/{major}:{minor}")).ok()?;
-    Some(link.file_name()?.to_string_lossy().into_owned())
+    own_backup_refresh::linux::device_name(Path::new(volume))
 }
 
 /// Whether a job's `source` copies the device `name`: the device itself, what
@@ -252,7 +276,6 @@ pub fn on_battery(power_supply: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use own_backup_refresh::suitability::Unsuitable;
 
     #[test]
     fn a_volume_is_named_by_its_mount_point() {
@@ -290,12 +313,14 @@ mod tests {
 40 26 7:1 / /snap/core rw - squashfs /dev/loop1 ro
 41 26 0:55 / /tmp rw - tmpfs tmpfs rw
 42 26 8:33 / /mnt/disk rw - ext4 /dev/sdc1 rw
+43 26 0:61 / /mnt/two rw - btrfs /dev/mapper/two rw
 ";
 
     #[test]
     fn the_table_is_made_of_what_is_mounted() {
         let device = |m: &MountEntry| match (m.major, m.source.strip_prefix("/dev/")) {
             (0, Some("mapper/home")) => Some("dm-0".to_string()),
+            (0, Some("mapper/two")) => Some("dm-1".to_string()),
             (0, _) => None,
             (_, name) => name.map(String::from),
         };
@@ -311,7 +336,7 @@ mod tests {
             "sdb3" => vec![Some(disk(true, false)), None],
             _ => vec![Some(disk(true, false))],
         };
-        let machine = Machine { device: &device, on_top: &on_top, space: &|_, _| (100, 40), disks: &disks };
+        let machine = Machine { device: &device, on_top: &on_top, space: &|_, _| (100, 40), disks: &disks, btrfs: &|at| at != "/mnt/two" };
         let inventory: DiskInfo = serde_json::from_value(serde_json::json!({
             "device_id": "/dev/sdb", "model": "", "serial": "", "size_bytes": 1, "sector_size_logical": 512,
             "sector_size_physical": 512, "media_type": "", "partition_table": "gpt", "disk_guid": "",
@@ -325,11 +350,13 @@ mod tests {
         let rows = rows_of(&linux_block::parse_mountinfo(MOUNTS), &[inventory], &machine);
         let of = |v: &str| rows.iter().find(|r| r.volume == v).unwrap_or_else(|| panic!("{v}"));
         let names: Vec<&str> = rows.iter().map(|r| r.volume.as_str()).collect();
-        assert_eq!(names, ["/", "/home", "/mnt/disk", "/mnt/old", "/mnt/over", "/mnt/seen", "/mnt/usb", "/mnt/win"]);
+        assert_eq!(names, ["/", "/home", "/mnt/disk", "/mnt/old", "/mnt/over", "/mnt/seen", "/mnt/two", "/mnt/usb", "/mnt/win"]);
         assert_eq!(of("/").unsuitable, None);
         assert!(of("/").is_system && !of("/mnt/seen").is_system);
         assert_eq!((of("/").size_bytes, of("/").used_bytes), (100, 40));
-        assert_eq!((of("/home").file_system, of("/home").unsuitable), (FileSystem::Btrfs, Some(Unsuitable::FileSystem)));
+        assert_eq!((of("/home").file_system, of("/home").unsuitable), (FileSystem::Btrfs, None));
+        assert_eq!((&of("/home").also[..], &of("/").also[..]), (&["/mnt/all".to_string()][..], &[][..]));
+        assert_eq!(of("/mnt/two").unsuitable, Some(Unsuitable::BtrfsLayout));
         assert_eq!((of("/mnt/old").fs_name.as_str(), of("/mnt/old").unsuitable), ("ext3", Some(Unsuitable::FileSystem)));
         assert_eq!(of("/mnt/seen").unsuitable, None, "the place that is not covered");
         assert_eq!(of("/mnt/over").unsuitable, Some(Unsuitable::NoDisk));

@@ -1535,7 +1535,7 @@ export interface UpdateCheckResult {
 // --- «Обновление SSD» (service/src/ssd_refresh.rs, crates/refresh) ---------
 
 /** Why a volume is not offered; checked in this order. */
-export type SsdUnsuitable = 'no_disk' | 'virtual' | 'external' | 'unknown_type' | 'file_system';
+export type SsdUnsuitable = 'no_disk' | 'virtual' | 'external' | 'unknown_type' | 'file_system' | 'btrfs_layout';
 
 export interface SsdDiskRow {
   number: number | null;
@@ -1560,6 +1560,8 @@ export interface SsdLastBrief {
 export interface SsdVolumeRow {
   /** `C:`; on Linux the mount point. */
   volume: string;
+  /** A btrfs: the other places where its subvolumes are mounted. */
+  also: string[];
   label: string;
   file_system: string;
   /** `ext2` or `ext3`, which `file_system` calls ext4; else empty. */
@@ -1735,6 +1737,8 @@ export interface SsdPreflight {
   bytes: number;
   mbps: number;
   secs: number;
+  /** What is written: the files, on btrfs with all that lies around them. */
+  write_bytes: number;
   /** Goes on with a refresh that was stopped. */
   resumes: boolean;
   is_system: boolean;

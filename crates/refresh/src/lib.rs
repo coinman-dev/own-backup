@@ -9,9 +9,13 @@
 //! volume it is and what it found ([`map`]), and how long it still takes
 //! ([`estimate`]).
 
+#[cfg(target_os = "linux")]
+pub mod btrfs;
+#[cfg(target_os = "linux")]
+mod btrfs_refresh;
 pub mod estimate;
 #[cfg(target_os = "linux")]
-mod linux;
+pub mod linux;
 pub mod map;
 pub mod refresh;
 pub mod scan;

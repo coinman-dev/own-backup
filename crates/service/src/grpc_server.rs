@@ -4984,7 +4984,7 @@ impl BackupService for BackupServiceImpl {
                 tr!(
                     "grpc_server.ssd_refresh_unsuitable",
                     volume = volume,
-                    fs = if cfg!(windows) { "NTFS" } else { "ext4" }
+                    fs = if cfg!(windows) { "NTFS" } else { "ext4, Btrfs" }
                 )
                 .into_owned(),
             ));
@@ -5052,7 +5052,13 @@ impl BackupService for BackupServiceImpl {
             };
             let result = match outcome {
                 Ok(Err(_busy)) => return Err(()),
-                Ok(Ok(r)) => r.map_err(|e| e.to_string()),
+                Ok(Ok(r)) => r.map_err(|e| match e.kind() {
+                    // btrfs does one such thing at a time.
+                    std::io::ErrorKind::ResourceBusy if refresh => {
+                        tr!("grpc_server.ssd_refresh_btrfs_busy").into_owned()
+                    }
+                    _ => e.to_string(),
+                }),
                 Err(e) => Err(e),
             };
             match &result {

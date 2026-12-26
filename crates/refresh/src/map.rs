@@ -311,6 +311,34 @@ impl DiskMap {
         self.apply(&pieces, true);
     }
 
+    /// A move of all that lay in one part of the volume: what was in use
+    /// before it, and what is now, each place's start and length.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn places_changed(&mut self, before: &[(u64, u64)], after: &[(u64, u64)]) {
+        use crate::btrfs_refresh::as_layout;
+        self.relocate(&as_layout(before), &as_layout(after));
+    }
+
+    /// The part of the volume that is being moved; `None`: none now.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn working_on(&mut self, place: Option<(u64, u64)>) {
+        let cells = place.map(|p| self.cells_of(&crate::btrfs_refresh::as_layout(&[p])));
+        self.current.clear();
+        self.current.extend(cells.map(|c| (std::thread::current().id(), c)));
+    }
+
+    /// The file moved to `layout` is slow there as well.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn still_slow(&mut self, layout: &Layout) {
+        let mut pieces: Vec<Piece> = layout
+            .on_disk()
+            .filter_map(|e| Some(Piece { start: e.physical?, len: e.len, state: Cell::Moved }))
+            .collect();
+        self.apply(&pieces, false);
+        pieces.iter_mut().for_each(|p| p.state = Cell::StillSlow);
+        self.apply(&pieces, true);
+    }
+
     /// The run ended: nothing is being read any more.
     pub fn finish(&mut self) {
         self.current.clear();

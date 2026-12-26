@@ -97,9 +97,21 @@ fn enumerate_counted(
         out.push((root.to_path_buf(), md.len(), sys::unmeasured(&md)));
         return out;
     }
-    let dev = sys::dev_of(&md);
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    // Own Backup: on btrfs each subvolume has a device number. Each is walked once.
+    #[cfg(target_os = "linux")]
+    let mut devs: HashSet<Option<u64>> = HashSet::from([sys::dev_of(&md)]);
+    let mut stack = vec![(root.to_path_buf(), sys::dev_of(&md))];
+    #[cfg(target_os = "linux")]
+    let mut roots = sys::more_roots(root).into_iter();
+    loop {
+        #[cfg(target_os = "linux")]
+        if stack.is_empty() {
+            stack.extend(roots.by_ref().find_map(|p| {
+                let dev = sys::dev_of(&std::fs::symlink_metadata(&p).ok()?);
+                devs.insert(dev).then_some((p, dev))
+            }));
+        }
+        let Some((dir, dev)) = stack.pop() else { break };
         if ctl.stopped() {
             break;
         }
@@ -118,8 +130,13 @@ fn enumerate_counted(
             let Ok(m) = ent.metadata() else { continue };
             let p = ent.path();
             if m.is_dir() {
-                if !sys::is_reparse_dir(&m) && (dev.is_none() || sys::dev_of(&m) == dev) {
-                    subdirs.push(p);
+                let of = sys::dev_of(&m);
+                #[cfg(target_os = "linux")]
+                let enter = of != dev && sys::enter(root, &p) && devs.insert(of);
+                #[cfg(not(target_os = "linux"))]
+                let enter = false;
+                if !sys::is_reparse_dir(&m) && (dev.is_none() || of == dev || enter) {
+                    subdirs.push((p, of));
                 }
             } else if m.is_file() {
                 count.fetch_add(1, Ordering::Relaxed);

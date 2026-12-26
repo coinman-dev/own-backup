@@ -58,6 +58,11 @@ const FMR_OWN_FREE: u64 = 1;
 /// answers for its whole device with a list of what each place is.
 pub(crate) fn usage(root: &Path) -> io::Result<Usage> {
     let folder = File::open(root)?;
+    if crate::btrfs::is_btrfs(&folder) {
+        let (_, total) = crate::btrfs::device(root).ok_or(io::ErrorKind::Unsupported)?;
+        let used = crate::btrfs::used_places(&folder, &crate::btrfs::chunks(&folder)?)?;
+        return Ok(Usage { total, used });
+    }
     let (major, minor) = split_dev(folder.metadata()?.dev());
     // The kernel's encoding of the number in 32 bits.
     let device = (minor & 0xFF) | (major << 8) | ((minor & !0xFF) << 12);
@@ -136,16 +141,21 @@ pub(crate) fn serial(root: &Path) -> io::Result<u64> {
     Ok(s.f_fsid as u64)
 }
 
+/// The kernel's name of the device mounted at `root` (`nvme0n1p2`, `dm-0`).
+pub fn device_name(root: &Path) -> Option<String> {
+    let (major, minor) = split_dev(std::fs::metadata(root).ok()?.dev());
+    if major == 0 {
+        return crate::btrfs::device_name(root);
+    }
+    let link = std::fs::read_link(format!("/sys/dev/block/{major}:{minor}")).ok()?;
+    Some(link.file_name()?.to_string_lossy().into_owned())
+}
+
 /// What the drives under the volume at `root` say about their health: that of
 /// the one that fails, if one does. "Healthy" is said only when each says so.
 pub(crate) fn health(root: &Path) -> Health {
     let sys = Path::new(SYS_CLASS_BLOCK);
-    let name = std::fs::metadata(root).ok().and_then(|m| {
-        let (major, minor) = split_dev(m.dev());
-        let link = std::fs::read_link(format!("/sys/dev/block/{major}:{minor}")).ok()?;
-        Some(link.file_name()?.to_string_lossy().into_owned())
-    });
-    let disks = name.map(|n| base_disks(sys, &n)).unwrap_or_default();
+    let disks = device_name(root).map(|n| base_disks(sys, &n)).unwrap_or_default();
     let mut worst: Option<Health> = None;
     for disk in &disks {
         let model = std::fs::read_to_string(sys.join(disk).join("device/model")).ok();

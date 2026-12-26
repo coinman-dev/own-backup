@@ -3,18 +3,22 @@
 # a stand guest with the package installed and its service running:
 #
 #   linux-vm.py up --disks 3 --size 4 --bus nvme,sata-ssd,sata-hdd
-#   sudo scripts/lab/linux-ssd-refresh-scenario.sh LAB
+#   sudo scripts/lab/linux-ssd-refresh-scenario.sh LAB [ext4|btrfs]
 #
 # LAB is `cargo build --release -p own-backup-service --example ssd_refresh_lab`.
 # The three disks are wiped. On the NVMe disk lies a logical volume with ext4;
 # under it a device-mapper `delay` makes the places of its files, and only
 # those, answer reads after 0.1 s: old data that reads slowly. A file that is
-# moved is fast. LAB then drives the service: copies, check, refresh, stop,
+# moved is fast (on btrfs often not: a chunk that was emptied is used again,
+# and the delay stays with the place). The btrfs has the subvolumes @ and
+# @home and a snapshot. LAB then drives the service: copies, check, refresh, stop,
 # the service stopped and killed in the middle, restore of both copies.
 # Each check prints `CHECK <id> PASS|FAIL <text>`; the exit code is the number
 # of FAILs. Evidence: /var/tmp/obk-ssd-evidence.
 set -uo pipefail
 LAB=$(readlink -f "${1:?the ssd_refresh_lab program}")
+FS=${2:-ext4}
+case $FS in ext4) DELAY=100 ;; btrfs) DELAY=80; export OB_LAB_SUBVOL=@ ;; *) echo "ext4 or btrfs" >&2; exit 2 ;; esac
 [[ $(id -u) -eq 0 ]] || { echo "run as root" >&2; exit 2; }
 systemctl is-active -q own-backup || { echo "the service is not running" >&2; exit 2; }
 disk() { lsblk -dnpo NAME,SERIAL | awk -v s="ob-data-$1" '$2==s {print $1}'; }
@@ -32,10 +36,25 @@ check() { # id verdict text...
 }
 verdict() { if [[ $1 -eq 0 ]]; then echo PASS; else echo FAIL; fi; }
 ask() { "$LAB" "$1" 2>&1; }
+# btrfs has addresses of its own; its chunks tell where on the device they are.
+on_device() {
+    [[ $FS == btrfs ]] || { cat; return; }
+    python3 -c '
+import re, sys
+chunks, at = [], 0
+for line in open(sys.argv[1]):
+    if m := re.search(r"CHUNK_ITEM (\d+)\)", line): at = int(m[1])
+    elif m := re.search(r"length (\d+) owner", line): size = int(m[1])
+    elif m := re.search(r"stripe 0 devid 1 offset (\d+)", line): chunks.append((at, size, int(m[1])))
+for line in sys.stdin:
+    a, b = map(int, line.split())
+    start, _, place = next(c for c in chunks if c[0] <= a * 512 < c[0] + c[1])
+    print(a + (place - start) // 512, b + (place - start) // 512)' "$EV/chunks"
+}
 
 # LVM must see the physical volume through the delay only.
 printf 'devices { global_filter = [ "r|^/dev/nvme.*|" ] }\n' >/etc/lvm/lvmlocal.conf
-for m in "$S" /mnt/ob-other /mnt/ob-img /mnt/ob-hdd; do mountpoint -q "$m" && umount "$m"; done
+for m in "$S" /mnt/ob-other /mnt/ob-img /mnt/ob-hdd; do mountpoint -q "$m" && umount -R "$m"; done
 dmsetup ls | awk '/^obslow-/ {print $1}' | xargs -r dmsetup remove --force >/dev/null 2>&1
 dmsetup remove obpv >/dev/null 2>&1
 wipefs -a -q "$NVME"* "$SSD"* "$HDD"* 2>/dev/null
@@ -52,22 +71,46 @@ wipefs -a -q "$NVME"* "$SSD"* "$HDD"* 2>/dev/null
     pvcreate -ff -y /dev/mapper/obpv
     vgcreate obslow /dev/mapper/obpv
     lvcreate -y -Wy -Zy -L 1536M -n slow obslow
-    mkfs.ext4 -q -F /dev/obslow/slow
+    if [[ $FS == btrfs ]]; then
+        mkfs.btrfs -q -f /dev/obslow/slow
+        mount /dev/obslow/slow "$S"
+        btrfs -q subvolume create "$S/@"; btrfs -q subvolume create "$S/@home"
+        umount "$S"
+        mount -o subvol=@ /dev/obslow/slow "$S"
+        mkdir "$S/home" && mount -o subvol=@home /dev/obslow/slow "$S/home"
+        echo person >"$S/home/person"
+    else
+        mkfs.ext4 -q -F /dev/obslow/slow
+        mount /dev/obslow/slow "$S"
+    fi
     mkfs.ext4 -q -F /dev/disk/by-partlabel/ob-other
     mkfs.ext4 -q -F /dev/disk/by-partlabel/ob-img
     mkfs.ext4 -q -F /dev/disk/by-partlabel/ob-hdd
-    mount /dev/obslow/slow "$S"
     mount /dev/disk/by-partlabel/ob-img /mnt/ob-img
     mount /dev/disk/by-partlabel/ob-hdd /mnt/ob-hdd
     mkdir "$S/data"
-    for i in $(seq 1 6); do head -c 32M /dev/urandom >"$S/data/large$i.bin"; done
-    for i in $(seq 1 150); do head -c $((20000 + i * 1500)) /dev/urandom >"$S/data/small$i.bin"; done
+    if [[ $FS == btrfs ]]; then
+        # Large and small ones in each chunk: it is done with some of both.
+        for i in $(seq 1 20); do
+            head -c 32M /dev/urandom >"$S/data/large$i.bin"
+            for k in $(seq 1 8); do head -c $((20000 + i * k * 1500)) /dev/urandom >"$S/data/small$i-$k.bin"; done
+            sync
+        done
+    else
+        for i in $(seq 1 6); do head -c 32M /dev/urandom >"$S/data/large$i.bin"; done
+        for i in $(seq 1 150); do head -c $((20000 + i * 1500)) /dev/urandom >"$S/data/small$i.bin"; done
+    fi
     sync
+    if [[ $FS == btrfs ]]; then
+        btrfs -q subvolume snapshot -r "$S" "$S/snap"
+        btrfs inspect-internal dump-tree -t chunk /dev/obslow/slow >"$EV/chunks"
+    fi
     # The places of the files, in sectors of the physical volume.
     off=$(dmsetup table obslow-slow | awk '{print $5}')
     filefrag -b512 -e "$S"/data/* | sed -n 's/^ *[0-9]*: *[0-9]*\.\. *[0-9]*: *\([0-9]*\)\.\. *\([0-9]*\):.*/\1 \2/p' |
-        sort -n | awk -v off="$off" -v n="$N" -v p="$P" '
-            function out(a, b, slow) { if (b > a) print a, b - a, (slow ? "delay " p " " a " 100 " p " " a " 0" : "linear " p " " a) }
+        on_device |
+        sort -n | awk -v off="$off" -v d="$DELAY" -v n="$N" -v p="$P" '
+            function out(a, b, slow) { if (b > a) print a, b - a, (slow ? "delay " p " " a " " d " " p " " a " 0" : "linear " p " " a) }
             BEGIN { from = to = 0 }
             { a = $1 + off; b = $2 + off + 1
               if (a == to) { to = b; next }
@@ -98,23 +141,39 @@ lvcreate -y -s -L 400M -n snap obslow/slow >/dev/null 2>&1
 "$LAB" >"$EV/lab.out" 2>&1 &
 lab=$!
 # The snapshot is there for the first warnings only.
-for _ in $(seq 1 600); do grep -q '^PREFLIGHT ' "$EV/lab.out" && break; kill -0 $lab 2>/dev/null || break; sleep 0.2; done
+for _ in $(seq 1 2000); do grep -q '^PREFLIGHT ' "$EV/lab.out" && break; kill -0 $lab 2>/dev/null || break; sleep 0.2; done
 lvremove -f obslow/snap >"$EV/lvremove.out" 2>&1
 wait $lab
 grep -q '^LAB-OK' "$EV/lab.out"
 check service "$(verdict $?)" "$(grep -E '^(DONE|LAB-|thread)' "$EV/lab.out" | cut -c1-400 | tr '\n' ' ')"
 grep '^PREFLIGHT ' "$EV/lab.out" | grep -q '"shadow_copies":1'
 check lvm-snapshot "$(verdict $?)" "an LVM snapshot is counted before a refresh"
-python3 - "$EV/lab.out" <<'PY'
+python3 - "$EV/lab.out" "$FS" <<'PY'
 import json, sys
 s = json.loads(next(l for l in open(sys.argv[1]) if l.startswith("DONE "))[5:])
 print(s["before_mbps"], s["after_mbps"], s["still_slow"])
-assert s["after_mbps"] > 3 * s["before_mbps"] and s["still_slow"] * 4 < s["moved_files"]
+btrfs = sys.argv[2] == "btrfs"
+assert s["after_mbps"] > (1.2 if btrfs else 3) * s["before_mbps"]
+assert btrfs or s["still_slow"] * 4 < s["moved_files"]
 PY
 check faster "$(verdict $?)" "the moved files read fast"
-umount "$S" && e2fsck -fn /dev/obslow/slow >"$EV/fsck.out" 2>&1
-check fsck "$(verdict $?)" "$(tail -1 "$EV/fsck.out")"
-mount /dev/obslow/slow "$S"
+if [[ $FS == btrfs ]]; then
+    diff -rq "$S/data" "$S/snap/data" && [[ $(cat "$S/home/person") == person ]]
+    check snapshot "$(verdict $?)" "the snapshot has the same files, and the other subvolume its own"
+    # Once for the files and their snapshot: 800 MiB, not 1600.
+    used=$(btrfs filesystem df -b "$S" | sed -n 's/^Data.*used=//p')
+    [[ $used -lt 1000000000 ]]
+    check shared "$(verdict $?)" "$((used >> 20)) MiB of data in use"
+    btrfs scrub start -B "$S" >"$EV/scrub.out" 2>&1
+    grep -q 'no errors found' "$EV/scrub.out"
+    check scrub "$(verdict $?)" "$(tail -1 "$EV/scrub.out")"
+    umount -R "$S" && btrfs check /dev/obslow/slow >"$EV/fsck.out" 2>&1
+    check fsck "$(verdict $?)" "$(grep 'error' "$EV/fsck.out")"
+else
+    umount "$S" && e2fsck -fn /dev/obslow/slow >"$EV/fsck.out" 2>&1
+    check fsck "$(verdict $?)" "$(tail -1 "$EV/fsck.out")"
+    mount /dev/obslow/slow "$S"
+fi
 stat -c '%a %U' /var/lib/own-backup/ssd-refresh | grep -q '^700 root$'
 check private "$(verdict $?)" "the reports are root's alone"
 echo "FAILS=$FAILS (evidence: $EV)"

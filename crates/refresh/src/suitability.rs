@@ -1,6 +1,7 @@
 //! Which volumes are offered (owner, 25.12): those on internal solid-state
 //! disks only, with a file system that moves files for us — NTFS on Windows
-//! (`FSCTL_MOVE_FILE`), ext4 on Linux (`EXT4_IOC_MOVE_EXT`). A disk that
+//! (`FSCTL_MOVE_FILE`), ext4 (`EXT4_IOC_MOVE_EXT`) and btrfs (balance; owner,
+//! 26.12) on Linux. A disk that
 //! spins gains nothing, one attached from outside may sit behind a slow
 //! bridge (USB 2.0 makes every file "slow"), and of a virtual disk nobody
 //! knows what it is made of. Volumes on spinning disks are not listed at all
@@ -27,14 +28,17 @@ pub enum Unsuitable {
     UnknownType,
     /// The file system cannot move a file's data for us.
     FileSystem,
+    /// A btrfs on several drives, or with chunks laid out in a way that is
+    /// not known here.
+    BtrfsLayout,
 }
 
-/// The file system this platform's refresh works with.
+/// The file systems this platform's refresh works with.
 pub fn file_system_supported(fs: FileSystem) -> bool {
     if cfg!(windows) {
         fs == FileSystem::Ntfs
     } else {
-        fs == FileSystem::Ext4
+        matches!(fs, FileSystem::Ext4 | FileSystem::Btrfs)
     }
 }
 

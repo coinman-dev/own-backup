@@ -354,6 +354,8 @@ pub fn run(
     map: Option<Arc<Mutex<DiskMap>>>,
     on_progress: Arc<dyn Fn(Progress) + Send + Sync>,
 ) -> io::Result<ScanSummary> {
+    #[cfg(target_os = "linux")]
+    crate::btrfs::install();
     let vol = ssd_refresh::sys::volume(root)?;
     let health = health_of(&vol);
     let ctl = Control::new(None);

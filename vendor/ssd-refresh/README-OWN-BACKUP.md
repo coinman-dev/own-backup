@@ -116,6 +116,13 @@ Changes (2026-12-25, 2026-12-26):
   A file ext4 does not move (`EOPNOTSUPP`) is `SKIP_KIND`. The data is read
   ahead before `EXT4_IOC_MOVE_EXT`, which waits for each small piece it does not
   find in the cache. A file found twice through a bind mount is read once.
+- `src/sys/linux.rs`, `src/sys/unix.rs`, `src/scan.rs`: `sys::SUBVOLUMES` — the
+  program tells which folders of a btrfs belong to one volume (each subvolume
+  has a device number of its own, and the walk stopped there) and where a
+  file's data lies on the drive (FIEMAP gives addresses inside the volume, and
+  of a packed file not its length). Packed files are then measured on the
+  device (`open_volume_direct`). Own Backup moves the data itself
+  (`crates/refresh/src/btrfs*.rs`); `refresh` here still refuses btrfs.
 - Tests for the observer in `src/control.rs`, `src/progress.rs`,
   `src/reader.rs` and `src/refresh/file_tests.rs`; the new fields in
   `src/gui_messages_tests.rs` and in a test of `src/verify.rs`.

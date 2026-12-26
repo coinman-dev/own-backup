@@ -12,8 +12,8 @@
 //! another program's reads and writes would spoil the timing. Scheduled
 //! copies wait for it.
 //!
-//! On Linux a volume is a mount point and the file system is ext4: what is
-//! different there is in [`linux`].
+//! On Linux a volume is a mount point and the file system is ext4 or btrfs:
+//! what is different there is in [`linux`].
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -123,6 +123,8 @@ pub struct DiskRow {
 pub struct VolumeRow {
     /// `C:`; on Linux the mount point, `/home`.
     pub volume: String,
+    /// A btrfs: the other places where its subvolumes are mounted.
+    pub also: Vec<String>,
     pub label: String,
     pub file_system: FileSystem,
     /// `ext2` or `ext3`, which `file_system` calls ext4; else empty.
@@ -355,6 +357,7 @@ fn volume_rows(
                 (
                     VolumeRow {
                         volume: format!("{letter}:"),
+                        also: Vec::new(),
                         label: p.volume_label.clone(),
                         file_system: p.filesystem,
                         fs_name: String::new(),
@@ -584,7 +587,8 @@ impl Refresher {
             return Ok(Work::default());
         }
         let log = last.refresh.as_ref().map(|r| self.dir.join(&r.log));
-        own_backup_refresh::refresh::work(&self.dir.join(&last.report), log.as_deref())
+        let root = root(&last.volume);
+        own_backup_refresh::refresh::work_on(&root, &self.dir.join(&last.report), log.as_deref())
     }
 
     /// Move the slow files that `last`, the last check of the volume, found;

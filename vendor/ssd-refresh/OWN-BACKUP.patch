@@ -1951,7 +1951,7 @@ index e966f3ac09c3350a1bb62e945c7a0d00d44a1a07..d876939aa30d25899c651e4fb18cc26b
          };
          if let Err(e) = self.process_inner(path, &mut row, log) {
 diff --git a/src/scan.rs b/src/scan.rs
-index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca979e34e12 100644
+index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..bf2e30b2b38bd43d2ac06a98b32dba910afbce71 100644
 --- a/src/scan.rs
 +++ b/src/scan.rs
 @@ -10,8 +10,10 @@
@@ -1997,7 +1997,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
  /// The default wait before round 3 of step 3.
  pub const DEFAULT_AFTER_WAIT: Duration = Duration::from_secs(60);
  
-@@ -54,21 +77,24 @@ pub fn enumerate(root: &Path) -> Vec<(PathBuf, u64)> {
+@@ -54,26 +77,41 @@ pub fn enumerate(root: &Path) -> Vec<(PathBuf, u64)> {
          &AtomicU64::new(0),
          &Control::new(None),
      )
@@ -2024,8 +2024,41 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
 +        out.push((root.to_path_buf(), md.len(), sys::unmeasured(&md)));
          return out;
      }
-     let dev = sys::dev_of(&md);
-@@ -98,7 +124,7 @@ pub fn enumerate_counted(
+-    let dev = sys::dev_of(&md);
+-    let mut stack = vec![root.to_path_buf()];
+-    while let Some(dir) = stack.pop() {
++    // Own Backup: on btrfs each subvolume has a device number. Each is walked once.
++    #[cfg(target_os = "linux")]
++    let mut devs: HashSet<Option<u64>> = HashSet::from([sys::dev_of(&md)]);
++    let mut stack = vec![(root.to_path_buf(), sys::dev_of(&md))];
++    #[cfg(target_os = "linux")]
++    let mut roots = sys::more_roots(root).into_iter();
++    loop {
++        #[cfg(target_os = "linux")]
++        if stack.is_empty() {
++            stack.extend(roots.by_ref().find_map(|p| {
++                let dev = sys::dev_of(&std::fs::symlink_metadata(&p).ok()?);
++                devs.insert(dev).then_some((p, dev))
++            }));
++        }
++        let Some((dir, dev)) = stack.pop() else { break };
+         if ctl.stopped() {
+             break;
+         }
+@@ -92,13 +130,18 @@ pub fn enumerate_counted(
+             let Ok(m) = ent.metadata() else { continue };
+             let p = ent.path();
+             if m.is_dir() {
+-                if !sys::is_reparse_dir(&m) && (dev.is_none() || sys::dev_of(&m) == dev) {
+-                    subdirs.push(p);
++                let of = sys::dev_of(&m);
++                #[cfg(target_os = "linux")]
++                let enter = of != dev && sys::enter(root, &p) && devs.insert(of);
++                #[cfg(not(target_os = "linux"))]
++                let enter = false;
++                if !sys::is_reparse_dir(&m) && (dev.is_none() || of == dev || enter) {
++                    subdirs.push((p, of));
+                 }
              } else if m.is_file() {
                  count.fetch_add(1, Ordering::Relaxed);
                  bytes.fetch_add(m.len(), Ordering::Relaxed);
@@ -2034,7 +2067,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
              }
          }
          subdirs.sort();
-@@ -108,7 +134,7 @@ pub fn enumerate_counted(
+@@ -108,7 +151,7 @@ pub fn enumerate_counted(
  }
  
  /// Step 1, with a counter of the files that it found.
@@ -2043,7 +2076,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
      let start = Instant::now();
      let progress = Progress::new(Phase::Find, 0, 0, ctl.clone());
      let files = enumerate_counted(root, progress.file_counter(), progress.byte_counter(), ctl);
-@@ -213,10 +239,28 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -213,10 +256,28 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
              ..Default::default()
          });
      }
@@ -2074,7 +2107,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
      let total: u64 = files.iter().map(|f| f.1).sum();
      ctl.message(&format!(
          "  Files to read: {}, {}.",
-@@ -281,10 +325,40 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -281,10 +342,40 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
      // Thus a large file gets the full bandwidth, and other large files do not change its time.
      // Small files need little bandwidth, so the other lanes read them at the same time. When
      // there are no more large files, the large-file lane also reads small files.
@@ -2116,7 +2149,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
      let (tx, rx) = mpsc::channel::<(Row, Option<ReadResult>)>();
      std::thread::scope(|s| {
          for lane in 0..parallel {
-@@ -293,6 +367,14 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -293,6 +384,14 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
              let (large, small, next_large, next_small) = (&large, &small, &next_large, &next_small);
              s.spawn(move || {
                  let mut q = sys::IoQueue::new(o.read.qd, o.read.chunk);
@@ -2131,7 +2164,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
                  loop {
                      if ctl.stopped() {
                          break;
-@@ -306,7 +388,15 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -306,7 +405,15 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                          small.get(next_small.fetch_add(1, Ordering::Relaxed))
                      };
                      let Some(&i) = pick else { break };
@@ -2148,7 +2181,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
                      if ctl.stopped() && row.status == "ERROR" {
                          break; // stopped during this file: no row, so --resume reads it again
                      }
-@@ -329,6 +419,9 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -329,6 +436,9 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                      if row.status == "ERROR" {
                          prog.add_error();
                      }
@@ -2158,7 +2191,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
                      if let Err(e) = w.scan_row(row.values(width)) {
                          write_err.get_or_insert(e);
                          ctl.request_stop();
-@@ -363,7 +456,8 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -363,7 +473,8 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
              ctl.paragraph(
                  2,
                  &format!(
@@ -2168,7 +2201,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
                      priority_words(o.read.measure_priority),
                      RECHECK_GAP.as_secs(),
                      o.read.allowance_ms
-@@ -371,7 +465,7 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -371,7 +482,7 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
              );
          }
          let mut round_start = Instant::now();
@@ -2177,7 +2210,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
              let todo: Vec<usize> = (0..to_check.len())
                  .filter(|&i| to_check[i].0.slow)
                  .collect();
-@@ -411,6 +505,12 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -411,6 +522,12 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                  fmt_bytes(bytes)
              ));
              round_start = Instant::now();
@@ -2190,7 +2223,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
              let prog = Progress::new(Phase::Recheck(round), todo.len() as u64, bytes, ctl.clone());
              let mut q = sys::IoQueue::new(o.read.qd, o.read.chunk);
              for &i in &todo {
-@@ -419,8 +519,14 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -419,8 +536,14 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                      break;
                  }
                  ctl.wait_while_paused();
@@ -2206,7 +2239,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
                  prog.add_file(row.size);
                  if row.slow {
                      prog.add_slow();
-@@ -434,13 +540,21 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -434,13 +557,21 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                  fmt_count(still as u64)
              ));
          }
@@ -2230,7 +2263,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
          if !to_check.is_empty() {
              ctl.message(&format!(
                  "  The check of {} did not finish. {} not in the report.",
-@@ -481,6 +595,43 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -481,6 +612,43 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
      Ok(outcome)
  }
  
@@ -2274,7 +2307,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
  fn fmt_duration(d: Duration) -> String {
      let s = d.as_secs();
      if s >= 3600 {
-@@ -570,6 +721,7 @@ impl Row {
+@@ -570,6 +738,7 @@ impl Row {
  fn after_wait_round(
      to_check: &mut [(Row, ReadResult)],
      vol: &VolumeInfo,
@@ -2282,7 +2315,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
      o: &ScanOptions,
      width: usize,
      ctl: &Arc<Control>,
-@@ -613,6 +765,7 @@ fn after_wait_round(
+@@ -613,6 +782,7 @@ fn after_wait_round(
          fmt_bytes(bytes)
      ));
      let start = Instant::now();
@@ -2290,7 +2323,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
      let prog = Progress::new(Phase::Recheck(3), todo.len() as u64, bytes, ctl.clone());
      let mut q = sys::IoQueue::new(o.read.qd, o.read.chunk);
      let (mut fast, mut still) = (0u64, 0u64);
-@@ -624,7 +777,10 @@ fn after_wait_round(
+@@ -624,7 +794,10 @@ fn after_wait_round(
          }
          ctl.wait_while_paused();
          let row = &mut to_check[i].0;
@@ -2302,7 +2335,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
              Ok(res) => {
                  if res.cached {
                      let _ = fill_result(row, &res);
-@@ -664,6 +820,7 @@ fn after_wait_round(
+@@ -664,6 +837,7 @@ fn after_wait_round(
  fn read_after_wait(
      row: &Row,
      vol: &VolumeInfo,
@@ -2310,7 +2343,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
      o: &ScanOptions,
      q: &mut sys::IoQueue,
      ctl: &Control,
-@@ -672,9 +829,10 @@ fn read_after_wait(
+@@ -672,9 +846,10 @@ fn read_after_wait(
      let mf = sys::open_meta(&path)?;
      let m = sys::meta(&mf)?;
      let l = sys::layout(&mf, &m, vol.block)?;
@@ -2324,7 +2357,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
      res.complete_read(m.size)?;
      Ok(res)
  }
-@@ -713,6 +871,7 @@ fn recheck(
+@@ -713,6 +888,7 @@ fn recheck(
      row: &mut Row,
      first: &mut ReadResult,
      vol: &VolumeInfo,
@@ -2332,7 +2365,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
      o: &ScanOptions,
      q: &mut sys::IoQueue,
      ctl: &Control,
-@@ -722,17 +881,77 @@ fn recheck(
+@@ -722,17 +898,77 @@ fn recheck(
          let mf = sys::open_meta(&path)?;
          let m = sys::meta(&mf)?;
          let l = sys::layout(&mf, &m, vol.block)?;
@@ -2415,7 +2448,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
  /// Step 3: put the result of one more read into the row.
  fn finish_recheck(
      row: &mut Row,
-@@ -757,10 +976,51 @@ fn finish_recheck(
+@@ -757,10 +993,51 @@ fn finish_recheck(
      }
  }
  
@@ -2467,7 +2500,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
      o: &ScanOptions,
      opts: &ReadOptions,
      q: &mut sys::IoQueue,
-@@ -777,7 +1037,10 @@ fn scan_one(
+@@ -777,7 +1054,10 @@ fn scan_one(
          let mf = sys::open_meta(path)?;
          let m = sys::meta(&mf)?;
          row.size = m.size;
@@ -2479,7 +2512,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
              row.status = "DUP_LINK".into();
              return Ok(());
          }
-@@ -785,15 +1048,21 @@ fn scan_one(
+@@ -785,15 +1065,21 @@ fn scan_one(
          let kind = Kind::classify(&m, &l);
          row.kind = kind.name().into();
          row.extents = l.on_disk().count();
@@ -2506,7 +2539,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
              check = Some(res);
          }
          Ok(())
-@@ -1072,4 +1341,16 @@ mod tests {
+@@ -1072,4 +1358,16 @@ mod tests {
          assert_eq!(none[14], "");
          assert_eq!(none[15], "");
      }
@@ -2524,7 +2557,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..0edea752e8dbed7fd0bc237283868ca9
 +    }
  }
 diff --git a/src/sys/linux.rs b/src/sys/linux.rs
-index c7283a2b616da8fe790271355c3d6105b3727c1b..462156b36818805b415533c50856ca82079f749f 100644
+index c7283a2b616da8fe790271355c3d6105b3727c1b..10b686f475483d529321d4696b6412f3e750a916 100644
 --- a/src/sys/linux.rs
 +++ b/src/sys/linux.rs
 @@ -4,10 +4,10 @@ use super::{MoveStats, RelocOptions};
@@ -2625,7 +2658,55 @@ index c7283a2b616da8fe790271355c3d6105b3727c1b..462156b36818805b415533c50856ca82
      let r = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) };
      if r == 0 {
          unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK) };
-@@ -314,7 +354,7 @@ impl Relocator {
+@@ -75,7 +115,47 @@ pub fn has_other_writers(p: &Path) -> Option<bool> {
+     }
+ }
+ 
++/// Own Backup: a file system whose files FIEMAP does not place on the disk, and that has a device
++/// number for each subvolume (btrfs). The program that knows it answers.
++pub struct Subvolumes {
++    /// More folders to walk, when the whole volume at `root` is scanned.
++    pub roots: fn(root: &Path) -> Vec<PathBuf>,
++    /// The walk goes on into this folder, though its device number is another.
++    pub enter: fn(root: &Path, folder: &Path) -> bool,
++    /// The places of a file; `None`: ask FIEMAP.
++    pub layout: fn(&File, &Meta) -> Option<io::Result<Layout>>,
++}
++
++pub static SUBVOLUMES: std::sync::OnceLock<Subvolumes> = std::sync::OnceLock::new();
++
++pub fn more_roots(root: &Path) -> Vec<PathBuf> {
++    SUBVOLUMES.get().map_or_else(Vec::new, |s| (s.roots)(root))
++}
++
++pub fn enter(root: &Path, folder: &Path) -> bool {
++    SUBVOLUMES.get().is_some_and(|s| (s.enter)(root, folder))
++}
++
++/// Own Backup: the device under a btrfs, for the packed data of its compressed files.
++pub fn open_volume_direct(vol: &VolumeInfo) -> io::Result<super::ReadHandle> {
++    if vol.fs != "btrfs" || SUBVOLUMES.get().is_none() {
++        return Err(io::Error::from(io::ErrorKind::Unsupported));
++    }
++    use std::os::unix::fs::OpenOptionsExt;
++    let file = std::fs::OpenOptions::new()
++        .read(true)
++        .custom_flags(libc::O_DIRECT)
++        .open(&vol.device)?;
++    Ok(super::ReadHandle {
++        file,
++        cached: false,
++    })
++}
++
+ pub fn layout(f: &File, m: &Meta, _block: u64) -> io::Result<Layout> {
++    if let Some(l) = SUBVOLUMES.get().and_then(|s| (s.layout)(f, m)) {
++        return l;
++    }
+     let mut l = Layout {
+         known: true,
+         ..Default::default()
+@@ -314,7 +394,7 @@ impl Relocator {
      ) -> io::Result<bool> {
          let bs = self.block;
          // MOVE_EXT requires the original to be open for reading and writing; nothing is written here
@@ -2634,7 +2715,7 @@ index c7283a2b616da8fe790271355c3d6105b3727c1b..462156b36818805b415533c50856ca82
          let checked = file.metadata()?;
          let reopened = orig.metadata()?;
          check_move_identity(
-@@ -343,6 +383,7 @@ impl Relocator {
+@@ -343,6 +423,7 @@ impl Relocator {
                      return Ok(false);
                  }
                  let len = (end - start).min(max);
@@ -2642,7 +2723,7 @@ index c7283a2b616da8fe790271355c3d6105b3727c1b..462156b36818805b415533c50856ca82
                  if unsafe {
                      libc::fallocate(
                          donor.as_raw_fd(),
-@@ -367,11 +408,23 @@ impl Relocator {
+@@ -367,11 +448,23 @@ impl Relocator {
                  let error = (result != 0).then(io::Error::last_os_error);
                  if error.is_none() && me.moved_len > 0 {
                      st.moved_bytes += me.moved_len * bs;
@@ -2666,7 +2747,7 @@ index c7283a2b616da8fe790271355c3d6105b3727c1b..462156b36818805b415533c50856ca82
                      failures += 1;
                      st.failures += 1;
                      if failures > 10
-@@ -395,6 +448,28 @@ impl Relocator {
+@@ -395,6 +488,28 @@ impl Relocator {
      }
  }
  
@@ -2695,7 +2776,7 @@ index c7283a2b616da8fe790271355c3d6105b3727c1b..462156b36818805b415533c50856ca82
  fn release_donor_range(donor: &File, offset: u64, len: u64) -> io::Result<()> {
      if unsafe {
          libc::fallocate(
-@@ -432,6 +507,42 @@ mod tests {
+@@ -432,6 +547,42 @@ mod tests {
          assert!(handle.cached);
      }
  
@@ -2739,7 +2820,7 @@ index c7283a2b616da8fe790271355c3d6105b3727c1b..462156b36818805b415533c50856ca82
      fn donor_ranges_release_blocks_without_root() {
          use std::io::{Read, Seek, SeekFrom, Write};
 diff --git a/src/sys/unix.rs b/src/sys/unix.rs
-index c63d76c09b923f93941c3ee0bd7bf637677560f7..fb780bf2a30a2cf0a22d661b022f4cbc7a192a36 100644
+index c63d76c09b923f93941c3ee0bd7bf637677560f7..8f4181fa2b6fd06731081726e2b44c935c275085 100644
 --- a/src/sys/unix.rs
 +++ b/src/sys/unix.rs
 @@ -11,6 +11,14 @@ use std::sync::mpsc::{channel, Receiver, Sender};
@@ -2766,7 +2847,7 @@ index c63d76c09b923f93941c3ee0bd7bf637677560f7..fb780bf2a30a2cf0a22d661b022f4cbc
  }
  
  /// Flush the checked file handle. Keep the same file ID as the move and read handles.
-@@ -121,6 +129,16 @@ pub fn is_reparse_dir(m: &std::fs::Metadata) -> bool {
+@@ -121,6 +129,17 @@ pub fn is_reparse_dir(m: &std::fs::Metadata) -> bool {
      m.file_type().is_symlink()
  }
  
@@ -2776,6 +2857,7 @@ index c63d76c09b923f93941c3ee0bd7bf637677560f7..fb780bf2a30a2cf0a22d661b022f4cbc
 +}
 +
 +/// Own Backup: see the Windows version. Not needed here: compressed files are not measured.
++#[cfg(not(target_os = "linux"))]
 +pub fn open_volume_direct(_vol: &VolumeInfo) -> io::Result<super::ReadHandle> {
 +    Err(io::Error::from(io::ErrorKind::Unsupported))
 +}

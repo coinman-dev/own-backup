@@ -115,7 +115,47 @@ pub fn has_other_writers(p: &Path) -> Option<bool> {
     }
 }
 
+/// Own Backup: a file system whose files FIEMAP does not place on the disk, and that has a device
+/// number for each subvolume (btrfs). The program that knows it answers.
+pub struct Subvolumes {
+    /// More folders to walk, when the whole volume at `root` is scanned.
+    pub roots: fn(root: &Path) -> Vec<PathBuf>,
+    /// The walk goes on into this folder, though its device number is another.
+    pub enter: fn(root: &Path, folder: &Path) -> bool,
+    /// The places of a file; `None`: ask FIEMAP.
+    pub layout: fn(&File, &Meta) -> Option<io::Result<Layout>>,
+}
+
+pub static SUBVOLUMES: std::sync::OnceLock<Subvolumes> = std::sync::OnceLock::new();
+
+pub fn more_roots(root: &Path) -> Vec<PathBuf> {
+    SUBVOLUMES.get().map_or_else(Vec::new, |s| (s.roots)(root))
+}
+
+pub fn enter(root: &Path, folder: &Path) -> bool {
+    SUBVOLUMES.get().is_some_and(|s| (s.enter)(root, folder))
+}
+
+/// Own Backup: the device under a btrfs, for the packed data of its compressed files.
+pub fn open_volume_direct(vol: &VolumeInfo) -> io::Result<super::ReadHandle> {
+    if vol.fs != "btrfs" || SUBVOLUMES.get().is_none() {
+        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    }
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(&vol.device)?;
+    Ok(super::ReadHandle {
+        file,
+        cached: false,
+    })
+}
+
 pub fn layout(f: &File, m: &Meta, _block: u64) -> io::Result<Layout> {
+    if let Some(l) = SUBVOLUMES.get().and_then(|s| (s.layout)(f, m)) {
+        return l;
+    }
     let mut l = Layout {
         known: true,
         ..Default::default()

@@ -46,6 +46,7 @@
       case 'external': return m.ssd_why_external();
       case 'unknown_type': return m.ssd_why_unknown_type();
       case 'file_system': return isWindows() ? m.ssd_why_file_system({ fs: fsName(v) }) : m.ssd_why_file_system_linux({ fs: fsName(v) });
+      case 'btrfs_layout': return m.ssd_why_btrfs_layout();
       default: return '';
     }
   }
@@ -170,25 +171,29 @@
    *  numbers; those that call for something to be done first are marked. */
   function warnings(p: SsdPreflight): { text: string; strong?: boolean }[] {
     const size = formatBytes(p.bytes);
+    // On btrfs what lies around the slow files moves with them.
+    const btrfs = selectedRow?.file_system === 'btrfs';
+    const write = formatBytes(p.write_bytes);
     const w: { text: string; strong?: boolean }[] = [];
-    w.push({ text: isWindows() ? m.ssd_pre_what({ count: p.files, size }) : m.ssd_pre_what_linux({ count: p.files, size }) });
+    if (btrfs) w.push({ text: m.ssd_pre_what_btrfs({ count: p.files, size, write }) }, { text: m.ssd_pre_verify_btrfs() });
+    else w.push({ text: isWindows() ? m.ssd_pre_what({ count: p.files, size }) : m.ssd_pre_what_linux({ count: p.files, size }) });
     w.push({ text: m.ssd_pre_time({ time: roughTime(p.secs) }) });
     const fresh = p.jobs.filter((j) => j.last_copy && Date.now() - Date.parse(j.last_copy) < 14 * DAY);
     if (p.jobs.length === 0) w.push({ text: m.ssd_pre_no_job({ volume: p.volume }), strong: true });
     else if (fresh.length === 0) w.push({ text: m.ssd_pre_old_copy({ jobs: jobList(p) }), strong: true });
     else w.push({ text: m.ssd_pre_copy({ jobs: jobList(p) }) });
     const grows = p.jobs.filter((j) => j.grows);
-    if (grows.length > 0) w.push({ text: m.ssd_pre_grows({ jobs: grows.map((j) => `«${j.name}»`).join(', '), size }) });
+    if (grows.length > 0) w.push({ text: m.ssd_pre_grows({ jobs: grows.map((j) => `«${j.name}»`).join(', '), size: write }) });
     if (p.shadow_copies) {
       // Windows makes room for its own; a snapshot of LVM that is full is lost.
       if (isWindows()) w.push({ text: m.ssd_pre_shadow({ count: p.shadow_copies }) });
-      else w.push({ text: m.ssd_pre_shadow_linux({ count: p.shadow_copies, size }), strong: true });
+      else w.push({ text: m.ssd_pre_shadow_linux({ count: p.shadow_copies, size: write }), strong: true });
     }
-    w.push({ text: m.ssd_pre_wear({ size }) });
+    w.push({ text: m.ssd_pre_wear({ size: write }) });
     if (selectedRow && p.bytes > selectedRow.used_bytes / 2) w.push({ text: m.ssd_pre_most({ percent: Math.min(100, Math.round((100 * p.bytes) / selectedRow.used_bytes)) }), strong: true });
     if (p.on_battery) w.push({ text: m.ssd_pre_battery(), strong: true });
     w.push({ text: m.ssd_pre_exclusive() });
-    w.push({ text: m.ssd_pre_left() });
+    w.push({ text: btrfs ? m.ssd_pre_left_btrfs() : m.ssd_pre_left() });
     return w;
   }
   const jobList = (p: SsdPreflight) =>
@@ -200,6 +205,7 @@
     protected: m.ssd_kept_protected,
     changed: m.ssd_kept_changed,
     kind: m.ssd_kept_kind,
+    space: m.ssd_kept_space,
     failed: m.ssd_kept_failed,
   };
   const reasonText = (code: string) => (REASONS[code] ?? m.ssd_kept_failed)();
@@ -303,7 +309,7 @@
                       {#if v.label}<span class="label">{v.label}</span>{/if}
                       {#if v.is_system}<span class="chip">{m.ssd_system()}</span>{/if}
                     </div>
-                    <div class="sub">{fsName(v)}</div>
+                    <div class="sub">{fsName(v)}{#if v.also.length}{` · ${m.ssd_also_mounted({ places: v.also.join(', ') })}`}{/if}</div>
                   </td>
                   <td>
                     {#each v.disks as d, i (i)}

@@ -134,6 +134,8 @@ mod lab {
     }
 
     async fn restored(c: &mut BackupClient, image: &str) -> Result<BTreeMap<PathBuf, (u64, u64)>> {
+        // A copy is in the activity a moment before it lets go of the slot.
+        tokio::time::sleep(Duration::from_secs(2)).await;
         #[cfg(windows)]
         {
             c.restore_volume(image, OTHER_SOURCE, &ArchiveSecret::default()).await?;
@@ -142,9 +144,15 @@ mod lab {
         }
         #[cfg(not(windows))]
         {
-            let keep = own_backup_common::engine_dto::IdentityChoice::Keep;
-            c.restore_volume_choosing(image, OTHER_SOURCE, Some(keep), &ArchiveSecret::default()).await?;
-            let mounted = tool("mount", &["-o", "ro", OTHER_SOURCE, OTHER_ROOT])?;
+            // The files lie in a subvolume of a btrfs, and two of one identity
+            // are not mounted at once.
+            use own_backup_common::engine_dto::IdentityChoice;
+            let (choice, options) = match std::env::var("OB_LAB_SUBVOL") {
+                Ok(s) => (IdentityChoice::Change, format!("ro,subvol={s}")),
+                Err(_) => (IdentityChoice::Keep, "ro".into()),
+            };
+            c.restore_volume_choosing(image, OTHER_SOURCE, Some(choice), &ArchiveSecret::default()).await?;
+            let mounted = tool("mount", &["-o", &options, OTHER_SOURCE, OTHER_ROOT])?;
             assert!(mounted.status.success(), "{mounted:?}");
             let found = contents(OTHER_ROOT);
             assert!(tool("umount", &[OTHER_ROOT])?.status.success());

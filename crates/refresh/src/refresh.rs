@@ -3,7 +3,8 @@
 //! For each file the library reads it whole and hashes it, asks the file
 //! system to move its data to free places (NTFS: `FSCTL_MOVE_FILE`, what the
 //! Windows defragmenter uses; ext4: `EXT4_IOC_MOVE_EXT`, what e4defrag uses),
-//! and reads it again: the same hash, or the run stops.
+//! and reads it again: the same hash, or the run stops. On btrfs the files
+//! are moved in another way ([`crate::btrfs`]).
 //! It leaves alone what another program may be writing. Nothing but the place
 //! of the data changes: no content, no times, no names.
 //!
@@ -44,10 +45,13 @@ pub struct Work {
     /// by us for the hash and by the system for the move, and once at the speed
     /// of new data.
     pub secs: f64,
+    /// What is written: the files; on btrfs all that lies in one chunk with
+    /// them.
+    pub write_bytes: u64,
 }
 
 /// New data on a SATA SSD, for the first estimate.
-const NEW_DATA_MBPS: f64 = 400.0;
+pub(crate) const NEW_DATA_MBPS: f64 = 400.0;
 
 impl Work {
     fn of(files: impl Iterator<Item = (u64, f64)>) -> Work {
@@ -62,6 +66,7 @@ impl Work {
             w.mbps = w.bytes as f64 / 1e6 / read;
         }
         w.secs = 2.0 * read + w.bytes as f64 / 1e6 / NEW_DATA_MBPS;
+        w.write_bytes = w.bytes;
         w
     }
 }
@@ -85,8 +90,20 @@ pub fn work(report: &Path, log: Option<&Path>) -> io::Result<Work> {
     })))
 }
 
+/// The same with what only the volume at `root` can tell: on btrfs a file is
+/// moved with all that lies around it.
+pub fn work_on(root: &Path, report: &Path, log: Option<&Path>) -> io::Result<Work> {
+    let work = work(report, log)?;
+    #[cfg(target_os = "linux")]
+    if work.files > 0 && crate::btrfs::device(root).is_some() {
+        return crate::btrfs_refresh::work(root, report, log, work);
+    }
+    let _ = root;
+    Ok(work)
+}
+
 /// A file that a stop left for the next run.
-fn unfinished(status: &str) -> bool {
+pub(crate) fn unfinished(status: &str) -> bool {
     matches!(status, "PARTIAL" | "SKIP_STOPPED")
 }
 
@@ -102,6 +119,7 @@ fn reason(status: &str) -> &'static str {
         // Read fast this time.
         "SKIP_FAST" => "fast",
         "SKIP_KIND" => "kind",
+        "SKIP_SPACE" => "space",
         _ => "failed",
     }
 }
@@ -111,7 +129,7 @@ fn reason(status: &str) -> &'static str {
 pub struct KeptFile {
     pub path: String,
     pub size: u64,
-    /// `busy`, `protected`, `changed`, `kind`, `failed`.
+    /// `busy`, `protected`, `changed`, `kind`, `space`, `failed`.
     pub reason: String,
     /// The library's words, English.
     pub detail: String,
@@ -167,7 +185,7 @@ pub fn cut_short(report: &Path, log: &Path) -> io::Result<RefreshSummary> {
     summary(report, log, RunStatus::Stopped)
 }
 
-fn summary(report: &Path, log: &Path, status: RunStatus) -> io::Result<RefreshSummary> {
+pub(crate) fn summary(report: &Path, log: &Path, status: RunStatus) -> io::Result<RefreshSummary> {
     let work = work(report, None)?;
     let rows = if log.exists() { read_refresh(log)? } else { Vec::new() };
     let mut s = RefreshSummary {
@@ -252,6 +270,8 @@ fn found(report: &Path, log: Option<&Path>) -> io::Result<Vec<(String, u64, Cell
 /// read, and that is the small ones.
 pub fn recall(root: &Path, report: &Path, log: Option<&Path>, within: Duration) -> io::Result<DiskMap> {
     use ssd_refresh::sys;
+    #[cfg(target_os = "linux")]
+    crate::btrfs::install();
     let mut map = crate::scan::volume_map(root)?;
     let block = sys::volume(root)?.block;
     let start = Instant::now();
@@ -329,6 +349,13 @@ pub fn run(
     map: Option<Arc<Mutex<DiskMap>>>,
     on_progress: Arc<dyn Fn(Progress) + Send + Sync>,
 ) -> io::Result<RefreshSummary> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::btrfs::install();
+        if crate::btrfs::open(root).is_ok_and(|f| crate::btrfs::is_btrfs(&f)) {
+            return crate::btrfs_refresh::run(root, report, log, resume, force, stop, map, on_progress);
+        }
+    }
     let ctl = Control::new(None);
     ctl.set_logger(Arc::new(|line: &str| {
         let line = line.trim_end();

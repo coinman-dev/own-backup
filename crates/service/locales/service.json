@@ -703,6 +703,10 @@
     "ru": "На томе %{volume} нет медленных файлов, которые можно обновить. Сначала проверьте скорость чтения.",
     "en": "Volume %{volume} has no slow files to refresh. Check the read speed first."
   },
+  "grpc_server.ssd_refresh_btrfs_busy": {
+    "ru": "На этом томе Btrfs уже идёт другая служебная операция (balance, добавление или удаление диска). Дождитесь её конца и повторите.",
+    "en": "Another maintenance operation is already running on this Btrfs volume (a balance, a device being added or removed). Wait for it to end and try again."
+  },
   "grpc_server.ssd_refresh_failing_disk": {
     "ru": "Диск сообщает о неисправности (%{detail}). Обновлять его данные нельзя: сделайте копию и замените диск.",
     "en": "The disk reports a failure (%{detail}). Its data must not be refreshed: make a copy and replace the disk."
