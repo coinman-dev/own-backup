@@ -25,6 +25,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -185,13 +186,43 @@ pub fn run() {
     if let Some(claimed) = claimed {
         claimed.listen(|message| {
             if message == "quit" {
-                glib::MainContext::default().invoke(gtk::main_quit);
+                leave();
             }
         });
     }
     Tray::start();
     gtk::main();
+    if replaced().is_some() && !LEAVES.load(Ordering::Relaxed) {
+        become_the_new_one();
+    }
     tracing::info!("tray: stopped");
+}
+
+/// The icon was asked to go: hidden from its menu, or switched off.
+static LEAVES: AtomicBool = AtomicBool::new(false);
+
+fn leave() {
+    LEAVES.store(true, Ordering::Relaxed);
+    glib::MainContext::default().invoke(gtk::main_quit);
+}
+
+/// The program that an update of the package put in the place of this one.
+fn replaced() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let installed = without_deleted_mark(&exe);
+    (installed != exe && installed.exists()).then_some(installed)
+}
+
+/// An icon started at login lives for days. After an update the old one would
+/// go on until the next login, asking the new service in the old way: it stood
+/// still while an SSD was refreshed (owner, 26.12). The process stays, so does
+/// what started it; its name for «one icon» is closed with its other files.
+fn become_the_new_one() {
+    use std::os::unix::process::CommandExt;
+    let Some(program) = replaced() else { return };
+    tracing::info!(program = %program.display(), "tray: the program was updated, starting the new one");
+    let error = std::process::Command::new(program).arg("--tray").exec();
+    tracing::error!(%error, "tray: the new one did not start");
 }
 
 /// Its own log beside the window's, as on Windows.
@@ -242,7 +273,7 @@ impl Tray {
             } else if event.id == hide_id {
                 // Until the next login or the next start of the window;
                 // switching the icon off for good is in the settings.
-                glib::MainContext::default().invoke(gtk::main_quit);
+                leave();
             }
         }));
         let tray = Rc::new(RefCell::new(Tray {
@@ -265,6 +296,11 @@ impl Tray {
             glib::ControlFlow::Continue
         });
         glib::timeout_add_local(POLL, move || {
+            if replaced().is_some() {
+                tray.borrow_mut().shown = None;
+                gtk::main_quit();
+                return glib::ControlFlow::Break;
+            }
             tray.borrow_mut().follow_service();
             glib::ControlFlow::Continue
         });
