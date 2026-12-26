@@ -133,6 +133,74 @@ fn wait_async(ptr: *mut c_void, what: &str, limit: Duration) -> Result<()> {
     Ok(())
 }
 
+/// How many shadow copies (restore points, copies of other programs) the
+/// volume has now. `volume`: its GUID path, `\\\\?\\Volume{…}\\`.
+///
+/// Moving files makes Windows keep their old clusters for these copies, and
+/// when their storage is full, it drops the oldest.
+pub fn count_shadow_copies(volume: &str) -> Result<usize> {
+    use windows::core::Interface;
+    use windows::Win32::Storage::Vss::{
+        IVssEnumObject, VSS_CTX_ALL, VSS_OBJECT_NONE, VSS_OBJECT_PROP, VSS_OBJECT_SNAPSHOT,
+    };
+    initialize_com()?;
+    let api = VssApi::load()?;
+    let mut components: *mut IVssBackupComponentsRaw = null_mut();
+    // SAFETY: documented entry point; the out pointer is valid.
+    let hr = unsafe { (api.create_backup_components)(&mut components) };
+    check(hr, "CreateVssBackupComponents")?;
+    if components.is_null() {
+        return Err(OwnBackupError::Vss("CreateVssBackupComponents returned null".into()));
+    }
+    struct Release(*mut IVssBackupComponentsRaw);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            // SAFETY: our only reference to a live COM object.
+            unsafe { ((*(*self.0).vtbl).release)(self.0 as *mut c_void) };
+        }
+    }
+    let session = Release(components);
+    let this = session.0 as *mut c_void;
+    // SAFETY: the vtable order is verified in vss_raw.rs; all arguments live
+    // through the calls, and the enumerator is released by its wrapper.
+    unsafe {
+        let vtbl = &*(*session.0).vtbl;
+        check((vtbl.initialize_for_backup)(this, std::ptr::null()), "InitializeForBackup")?;
+        check((vtbl.set_context)(this, VSS_CTX_ALL.0), "SetContext")?;
+        let mut found: *mut c_void = null_mut();
+        let hr = (vtbl.query)(
+            this,
+            GUID::zeroed(),
+            VSS_OBJECT_NONE.0,
+            VSS_OBJECT_SNAPSHOT.0,
+            &mut found,
+        );
+        check(hr, "Query")?;
+        if found.is_null() {
+            return Ok(0);
+        }
+        let found = IVssEnumObject::from_raw(found);
+        let mut count = 0;
+        loop {
+            let mut one = [VSS_OBJECT_PROP::default()];
+            let mut got = 0u32;
+            // S_FALSE with nothing more to give.
+            found
+                .Next(&mut one, &mut got)
+                .map_err(|e| OwnBackupError::Vss(format!("IVssEnumObject::Next: {e}")))?;
+            if got == 0 {
+                return Ok(count);
+            }
+            let mut snapshot = one[0].Obj.Snap;
+            let of = windows::core::PWSTR(snapshot.m_pwszOriginalVolumeName)
+                .to_string()
+                .unwrap_or_default();
+            count += usize::from(of.eq_ignore_ascii_case(volume));
+            (api.free_snapshot_properties)(&mut snapshot);
+        }
+    }
+}
+
 /// A live VSS shadow copy of one volume.
 pub struct VssSnapshotSession {
     components: *mut IVssBackupComponentsRaw,

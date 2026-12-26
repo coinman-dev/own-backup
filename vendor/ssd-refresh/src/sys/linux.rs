@@ -367,6 +367,9 @@ impl Relocator {
                 let error = (result != 0).then(io::Error::last_os_error);
                 if error.is_none() && me.moved_len > 0 {
                     st.moved_bytes += me.moved_len * bs;
+                    ctl.disk_event(&crate::control::DiskEvent::MovedPart {
+                        bytes: me.moved_len * bs,
+                    });
                     st.moves += 1;
                 }
                 // Free old blocks and unused allocation, also after a partial move or retry.

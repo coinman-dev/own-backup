@@ -7,8 +7,8 @@
   import { api } from '../lib/api';
   import { m } from '../lib/paraglide/messages';
   import { formatBytes, formatDate, formatDuration, formatTimeLeft } from '../lib/format';
-  import { ssd, ssdMap, listenSsd, loadLast, loadState, loadVolumes, startScan, stopScan } from '../lib/ssdStore.svelte';
-  import type { SsdLastBrief, SsdProgress, SsdVolumeRow } from '../lib/types';
+  import { ssd, ssdMap, listenSsd, loadLast, loadState, loadVolumes, askRefresh, startRefresh, startScan, stopScan } from '../lib/ssdStore.svelte';
+  import type { SsdLastBrief, SsdPreflight, SsdProgress, SsdVolumeRow } from '../lib/types';
   import SsdVolumeMap from '../components/SsdVolumeMap.svelte';
 
   const FS: Record<string, string> = {
@@ -32,6 +32,7 @@
     if (busy || v.unsuitable || ssd.selected === v.volume) return;
     ssd.selected = v.volume;
     ssd.last = null;
+    ssd.preflight = null;
     ssd.error = '';
     void loadLast(v.volume);
   }
@@ -50,6 +51,11 @@
 
   function lastText(l: SsdLastBrief | null): string {
     if (!l) return m.ssd_never();
+    if (l.refresh_status && l.refreshed_at) {
+      const what = { date: formatDate(l.refreshed_at), count: l.moved_files };
+      if (l.refresh_status === 'mismatch') return m.ssd_last_mismatch(what);
+      return l.refresh_status === 'stopped' ? m.ssd_last_refresh_stopped(what) : m.ssd_last_refreshed(what);
+    }
     const date = formatDate(l.finished_at);
     if (l.status === 'stopped') return m.ssd_last_stopped({ date });
     if (l.slow_files === 0) return m.ssd_last_clean({ date });
@@ -62,6 +68,8 @@
       case 'find': return m.ssd_stage_find();
       case 'read': return m.ssd_stage_read();
       case 'recheck': return m.ssd_stage_recheck();
+      case 'refresh':
+        return p.step === 'move' ? m.ssd_stage_move() : p.step === 'check' ? m.ssd_stage_compare() : m.ssd_stage_hash();
       default: return p.stage;
     }
   }
@@ -82,6 +90,12 @@
   function findingsText(p: SsdProgress | null): string {
     if (!p) return '';
     const parts: string[] = [];
+    if (p.stage === 'refresh') {
+      parts.push(m.ssd_count_moved({ count: p.moved }));
+      if (p.kept > 0) parts.push(m.ssd_count_kept({ count: p.kept }));
+      if (p.failed > 0) parts.push(m.ssd_count_failed({ count: p.failed }));
+      return parts.join(' · ');
+    }
     if (p.stage === 'read') parts.push(m.ssd_count_check({ count: p.check }));
     if (p.stage === 'recheck' || p.slow > 0) parts.push(m.ssd_count_slow({ count: p.slow }));
     if (p.errors > 0) parts.push(m.ssd_count_errors({ count: p.errors }));
@@ -109,11 +123,67 @@
   function hint(): string {
     if (!ssd.admin && !ssd.running) return '';
     if (ssd.running && ssd.running.volume !== ssd.selected) return m.ssd_other_running({ volume: ssd.running.volume });
+    if (ssd.preflight && !ssd.running) return m.ssd_pre_hint();
     if (ssd.waiting && !ssd.running) return m.ssd_stage_waiting();
     if (ssd.running) return stageText(ssd.running.progress);
     if (!selectedRow || selectedRow.unsuitable) return m.ssd_pick_hint();
+    if (unfinished) return m.ssd_resume_hint({ volume: selectedRow.volume });
+    if (canRefresh) return m.ssd_refresh_ready({ volume: selectedRow.volume, count: toRefresh?.slow_files ?? 0 });
     return m.ssd_ready_hint({ volume: selectedRow.volume });
   }
+
+  /** The last check of the selected volume, while nothing runs. */
+  const shownLast = $derived(ssd.last && ssd.last.volume === ssd.selected && !busy ? ssd.last : null);
+  const toRefresh = $derived(shownLast?.summary ?? null);
+  /** A refresh that was stopped can go on; one that is over needs a new
+   *  check first. */
+  const unfinished = $derived(shownLast?.refresh?.summary.status === 'stopped');
+  const canRefresh = $derived(!!toRefresh && toRefresh.slow_files > 0 && (!shownLast?.refresh || unfinished));
+
+  let agreed = $state(false);
+  function ask() {
+    agreed = false;
+    if (ssd.selected) void askRefresh(ssd.selected);
+  }
+
+  /** Hours are enough for a guess that is rough. */
+  function roughTime(secs: number): string {
+    return secs >= 7200 ? m.ssd_pre_hours({ count: Math.round(secs / 3600) }) : formatTimeLeft(Math.max(60, secs));
+  }
+
+  const DAY = 86_400_000;
+  /** What the person should know before the refresh, with this volume's
+   *  numbers; those that call for something to be done first are marked. */
+  function warnings(p: SsdPreflight): { text: string; strong?: boolean }[] {
+    const size = formatBytes(p.bytes);
+    const w: { text: string; strong?: boolean }[] = [];
+    w.push({ text: m.ssd_pre_what({ count: p.files, size }) });
+    w.push({ text: m.ssd_pre_time({ time: roughTime(p.secs) }) });
+    const fresh = p.jobs.filter((j) => j.last_copy && Date.now() - Date.parse(j.last_copy) < 14 * DAY);
+    if (p.jobs.length === 0) w.push({ text: m.ssd_pre_no_job({ volume: p.volume }), strong: true });
+    else if (fresh.length === 0) w.push({ text: m.ssd_pre_old_copy({ jobs: jobList(p) }), strong: true });
+    else w.push({ text: m.ssd_pre_copy({ jobs: jobList(p) }) });
+    const grows = p.jobs.filter((j) => j.grows);
+    if (grows.length > 0) w.push({ text: m.ssd_pre_grows({ jobs: grows.map((j) => `«${j.name}»`).join(', '), size }) });
+    if (p.shadow_copies) w.push({ text: m.ssd_pre_shadow({ count: p.shadow_copies }) });
+    w.push({ text: m.ssd_pre_wear({ size }) });
+    if (selectedRow && p.bytes > selectedRow.used_bytes / 2) w.push({ text: m.ssd_pre_most({ percent: Math.min(100, Math.round((100 * p.bytes) / selectedRow.used_bytes)) }), strong: true });
+    if (p.on_battery) w.push({ text: m.ssd_pre_battery(), strong: true });
+    w.push({ text: m.ssd_pre_exclusive() });
+    w.push({ text: m.ssd_pre_left() });
+    return w;
+  }
+  const jobList = (p: SsdPreflight) =>
+    p.jobs.map((j) => `«${j.name}» — ${j.last_copy ? formatDate(j.last_copy) : m.ssd_pre_never()}`).join('; ');
+
+  const REASONS: Record<string, () => string> = {
+    fast: m.ssd_kept_fast,
+    busy: m.ssd_kept_busy,
+    protected: m.ssd_kept_protected,
+    changed: m.ssd_kept_changed,
+    kind: m.ssd_kept_kind,
+    failed: m.ssd_kept_failed,
+  };
 
   const LEGEND = [
     { state: 0, token: '--map-free', label: m.ssd_legend_free, key: null },
@@ -122,6 +192,8 @@
     { state: 3, token: '--map-ok', label: m.ssd_legend_ok, key: 'ok' },
     { state: 4, token: '--map-check', label: m.ssd_legend_check, key: 'check' },
     { state: 5, token: '--map-slow', label: m.ssd_legend_slow, key: 'slow' },
+    { state: 6, token: '--map-moved', label: m.ssd_legend_moved, key: 'moved' },
+    { state: 7, token: '--map-still-slow', label: m.ssd_legend_still_slow, key: 'still_slow' },
   ] as const;
 
   // `ssdMap` is not reactive: `ssd.mapTick` says it changed.
@@ -151,7 +223,7 @@
       {/if}
     </div>
     <p class="lead">{m.ssd_lead()}</p>
-    <p class="lead later">{m.ssd_later()}</p>
+    <p class="lead later">{m.ssd_lead_refresh()}</p>
 
     {#if ssd.admin === false}
       <div class="elevate">
@@ -246,7 +318,7 @@
         {#if p && p.compressed_files > 0}
           <p class="muted small note">{m.ssd_compressed_skip({ count: p.compressed_files, size: formatBytes(p.compressed_bytes) })}</p>
         {/if}
-        <p class="muted small note">{m.ssd_goes_on()}</p>
+        <p class="muted small note">{ssd.running.mode === 'refresh' ? m.ssd_refresh_goes_on() : m.ssd_goes_on()}</p>
       </div>
     {/if}
 
@@ -259,7 +331,7 @@
         </div>
         <SsdVolumeMap bind:squareBytes tick={ssd.mapTick} live={!!ssd.running && ssd.running.volume === mapVolume} />
         <div class="legend">
-          {#each LEGEND.filter((l) => l.key !== 'skipped' || totals?.skipped) as l (l.state)}
+          {#each LEGEND.filter((l) => !['skipped', 'moved', 'still_slow'].includes(l.key ?? '') || (l.key && totals?.[l.key])) as l (l.state)}
             <span class="item">
               <i style:background={`var(${l.token})`}></i>
               {l.label()}
@@ -275,6 +347,62 @@
     {/if}
 
     {#if ssd.admin}
+      {#if ssd.preflight && ssd.preflight.volume === ssd.selected && !busy}
+        {@const p = ssd.preflight}
+        <div class="card warn">
+          <div class="cap">{p.resumes ? m.ssd_pre_title_resume({ volume: p.volume }) : m.ssd_pre_title({ volume: p.volume })}</div>
+          {#if p.health.status === 'failing'}
+            <div class="banner err">{m.ssd_failing_warn({ detail: p.health.detail })}</div>
+          {:else}
+            <ul>
+              {#each warnings(p) as w (w.text)}<li class:strong={w.strong}>{w.text}</li>{/each}
+            </ul>
+            <label class="agree"><input type="checkbox" bind:checked={agreed} />{m.ssd_pre_agree()}</label>
+          {/if}
+        </div>
+      {/if}
+
+      {#if shownLast?.refresh}
+        {@const r = shownLast.refresh}
+        {@const s = r.summary}
+        <div class="card result">
+          <div class="cap">{m.ssd_done_title({ volume: shownLast.volume })}</div>
+          <div class="when">{m.ssd_done_when({ date: formatDate(r.finished_at), duration: formatDuration(r.duration_secs) })}</div>
+          {#if s.status === 'mismatch'}
+            <div class="banner err">{m.ssd_done_mismatch({ files: s.damaged.join(', ') })}</div>
+          {:else if s.status === 'stopped'}
+            <div class="banner warn">{m.ssd_done_stopped({ done: s.done_files, total: s.total_files })}</div>
+          {/if}
+          <div class="stats">
+            <div><span class="k">{m.ssd_done_moved()}</span><span class="v">{s.moved_files > 0 ? `${s.moved_files} (${formatBytes(s.moved_bytes)})` : s.moved_files}</span></div>
+            {#if s.moved_files > 0}
+              <div><span class="k">{m.ssd_done_before()}</span><span class="v">{m.ssd_speed({ speed: Math.round(s.before_mbps) })}</span></div>
+              <div><span class="k">{m.ssd_done_after()}</span><span class="v">{m.ssd_speed({ speed: Math.round(s.after_mbps) })}</span></div>
+            {/if}
+            {#if s.still_slow > 0}<div><span class="k">{m.ssd_done_still_slow()}</span><span class="v bad">{s.still_slow}</span></div>{/if}
+            {#each Object.entries(s.kept) as [why, count] (why)}
+              <div><span class="k">{(REASONS[why] ?? m.ssd_kept_failed)()}</span><span class="v">{count}</span></div>
+            {/each}
+          </div>
+          {#if s.status === 'completed' && s.moved_files > 0}<p class="muted small note">{m.ssd_done_again()}</p>{/if}
+          {#if s.kept_files.length > 0}
+            <div class="cap top">{m.ssd_kept_title()}</div>
+            <table class="slow">
+              <thead><tr><th>{m.ssd_col_file()}</th><th class="num">{m.ssd_col_size()}</th><th>{m.ssd_col_reason()}</th></tr></thead>
+              <tbody>
+                {#each s.kept_files as f, i (i)}
+                  <tr>
+                    <td class="path" title={f.path}>{f.path}</td>
+                    <td class="num">{formatBytes(f.size)}</td>
+                    <td class="why-cell" title={f.detail}>{(REASONS[f.reason] ?? m.ssd_kept_failed)()}</td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          {/if}
+        </div>
+      {/if}
+
       {#if ssd.last && ssd.last.volume === ssd.selected && !ssd.running}
         {@const l = ssd.last}
         {@const s = l.summary}
@@ -352,6 +480,16 @@
       <button class="btn danger" disabled={ssd.cancelling} onclick={stopScan}>
         {ssd.cancelling ? m.ssd_stopping() : m.ssd_stop()}
       </button>
+    {:else if ssd.admin && ssd.preflight && !ssd.waiting}
+      <button class="btn outline" onclick={() => (ssd.preflight = null)}>{m.common_cancel()}</button>
+      <button
+        class="btn green"
+        disabled={!agreed || ssd.preflight.health.status === 'failing'}
+        onclick={() => ssd.preflight && startRefresh(ssd.preflight.volume)}>{ssd.preflight.resumes ? m.ssd_resume() : m.ssd_refresh_start()}</button
+      >
+    {:else if ssd.admin && canRefresh && !ssd.waiting}
+      <button class="btn outline" onclick={() => selectedRow && startScan(selectedRow.volume)}>{m.ssd_check_again()}</button>
+      <button class="btn green" disabled={ssd.asking} onclick={ask}>{unfinished ? m.ssd_resume_ask() : m.ssd_refresh_ask()}</button>
     {:else if ssd.admin && !ssd.waiting}
       <button
         class="btn green"
@@ -405,6 +543,11 @@
   .last { color: var(--text-secondary); }
 
   .warn ul { margin: 8px 0 0; padding-left: 20px; font-size: 13px; line-height: 1.5; color: var(--text); display: flex; flex-direction: column; gap: 4px; }
+
+  .warn li.strong { color: var(--warning-text); font-weight: 600; }
+  .agree { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 13px; color: var(--head); font-weight: 600; cursor: pointer; }
+  .agree input { width: auto; margin: 0; }
+  .why-cell { white-space: nowrap; }
 
   .progress .stage { font-size: 14px; font-weight: 600; color: var(--head); }
   .progress .bar { margin: 10px 0 8px; height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; }

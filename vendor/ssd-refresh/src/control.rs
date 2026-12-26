@@ -96,6 +96,8 @@ pub enum DiskEvent<'a> {
         before: &'a Layout,
         after: &'a Layout,
     },
+    /// Refresh moved this much more of the file of this thread.
+    MovedPart { bytes: u64 },
     /// What scan step 2, or one round of step 3, is going to do. Sent before its first file.
     Planned { stage: Stage, plan: ReadPlan },
     /// This thread takes up a file. `bytes` is what the plan counted for it; `None`: the plan

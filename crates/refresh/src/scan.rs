@@ -41,7 +41,7 @@ const LARGE_LEAD: Duration = Duration::from_millis(1500);
 /// and will be rewritten whole, reading on would tell nothing more. On the
 /// owner's old SATA SSD (H:, 2026-12-26: 793 of 977 files slow, 19 MB/s)
 /// step 2 took 1 h 35 min and the repeats of the library three times that.
-const SAMPLE: Sample = Sample {
+pub(crate) const SAMPLE: Sample = Sample {
     piece: 4 << 20,
     every: 32 << 20,
     enough: Some((3, Duration::from_secs(1))),
@@ -68,7 +68,7 @@ impl Default for Settings {
 /// Where a check is now, for the window.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Progress {
-    /// `find`, `read`, `settle` (the wait between two rounds), `recheck`.
+    /// `find`, `read`, `recheck`; `refresh`.
     pub stage: String,
     /// The round of step 3: 1, 2, or 3 after the wait; 0 in other stages.
     pub round: u8,
@@ -92,6 +92,17 @@ pub struct Progress {
     /// Files compressed by NTFS, when they are not measured; else 0.
     pub compressed_files: u64,
     pub compressed_bytes: u64,
+    /// A refresh (`stage`: `refresh`): what is done with the file now —
+    /// `read`, `move`, `check` — and the files moved, left where they were,
+    /// and failed so far.
+    #[serde(default)]
+    pub step: String,
+    #[serde(default)]
+    pub moved: u64,
+    #[serde(default)]
+    pub kept: u64,
+    #[serde(default)]
+    pub failed: u64,
 }
 
 impl Progress {
@@ -113,6 +124,7 @@ impl Progress {
             errors: u.errors,
             compressed_files: shown.compressed_files,
             compressed_bytes: shown.compressed_bytes,
+            ..Default::default()
         }
     }
 }
@@ -243,6 +255,22 @@ impl ScanSummary {
 /// whether a letter still names the volume checked before.
 pub fn volume_serial(root: &Path) -> Option<u64> {
     ssd_refresh::sys::volume(root).ok().map(|v| v.id)
+}
+
+/// What a refresh asks of the volume first.
+pub struct VolumeFacts {
+    pub is_system: bool,
+    pub free_bytes: u64,
+    pub health: Health,
+}
+
+pub fn volume_facts(root: &Path) -> io::Result<VolumeFacts> {
+    let v = ssd_refresh::sys::volume(root)?;
+    Ok(VolumeFacts {
+        is_system: v.is_system,
+        free_bytes: v.free_bytes,
+        health: Health::of(&v.health.status, v.health.model.as_deref()),
+    })
 }
 
 /// The map of the volume at `root` before anything is read: what is in use

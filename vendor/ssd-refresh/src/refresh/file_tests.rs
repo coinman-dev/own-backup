@@ -1,3 +1,4 @@
+use super::super::Earlier;
 use super::*;
 use crate::common::{Extent, Layout, Meta};
 use crate::reader::ExtentTiming;
@@ -63,6 +64,9 @@ enum Fault {
     BaselineMetaError,
     DataOpenError,
     LayoutError,
+    /// A stop during the read before, or after, the move.
+    StopInRead,
+    StopInPostRead,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,6 +249,11 @@ impl FileOps for Mock {
         if self.fault == Fault::Stop {
             self.ctl.request_stop();
         }
+        if self.fault == Fault::StopInRead
+            || self.fault == Fault::StopInPostRead && self.reads > 1
+        {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
         let post = self.reads > 1;
         let missing_hash =
             self.fault == Fault::MissingHash || (post && self.fault == Fault::PostMissingHash);
@@ -322,6 +331,8 @@ fn options() -> RefreshOptions {
         max_chunk_mb: 16,
         control_fraction: 0.0,
         read: ReadOptions::default(),
+        once: false,
+        compressed: false,
     }
 }
 
@@ -379,6 +390,7 @@ fn unsafe_baselines_never_call_move_even_with_force() {
             (Fault::PartialBaseline, "SKIP_INCOMPLETE"),
             (Fault::MissingHash, "SKIP_INCOMPLETE"),
             (Fault::Stop, "SKIP_STOPPED"),
+            (Fault::StopInRead, "SKIP_STOPPED"),
             (Fault::ReadError, "ERROR"),
         ] {
             let mut mock = Mock::new(fault, Control::new(None));
@@ -401,6 +413,45 @@ fn unsafe_baselines_never_call_move_even_with_force() {
             }
         }
     }
+}
+
+#[test]
+fn a_stop_before_the_check_is_made_up_for_by_the_next_run() {
+    let mut mock = Mock::new(Fault::StopInPostRead, Control::new(None));
+    let first = execute(&mut mock, &options());
+    assert_eq!((first.status.as_str(), mock.moves), ("PARTIAL", 1));
+    assert!(!first.sha_before.is_empty() && !first.meta_key.is_empty());
+
+    // What the next run knows from the log, and what it finds.
+    let again = |sha: &str, key: &str, fast: bool| {
+        let mut mock = Mock::new(Fault::None, Control::new(None));
+        mock.fast = fast;
+        let mut row = Row {
+            earlier: Some(Earlier {
+                sha: sha.into(),
+                meta_key: key.into(),
+                mbps: 20.0,
+            }),
+            ..Default::default()
+        };
+        let ctl = mock.ctl.clone();
+        let path = Path::new("synthetic.dat");
+        process_file(&mut mock, &options(), path, &mut row, &ctl, &|_| {}).unwrap();
+        (row, mock.moves)
+    };
+    // The move was complete: the data is the same and fast now.
+    let (row, moves) = again(&first.sha_before, &first.meta_key, true);
+    assert_eq!((row.status.as_str(), moves), ("OK", 0));
+    assert_eq!((row.before_mbps, row.sha_after), (20.0, row.sha_before));
+    // It was not: moved again.
+    let (row, moves) = again(&first.sha_before, &first.meta_key, false);
+    assert_eq!((row.status.as_str(), moves), ("OK", 1));
+    // Other data, and nobody wrote it: found before anything is moved.
+    let (row, moves) = again("00ff", &first.meta_key, false);
+    assert_eq!((row.status.as_str(), moves), ("MISMATCH", 0));
+    // Somebody wrote it since: nothing to compare with.
+    let (row, moves) = again("00ff", "another", false);
+    assert_eq!((row.status.as_str(), moves), ("OK", 1));
 }
 
 #[test]

@@ -505,6 +505,156 @@ impl<T: Eq + Hash> Estimator<T> {
     }
 }
 
+/// Bytes of finished files after which their own pace counts as much as what
+/// the check foretold.
+const REFRESH_TRUST: f64 = 2e9;
+
+/// The progress of a refresh: one file at a time, each read, moved and read
+/// again. How far a file is comes from the bytes of each of the three, and
+/// what they cost; how long the rest takes, from the files done so far.
+pub struct RefreshEstimator {
+    /// Seconds per byte that the check foretold.
+    foretold: f64,
+    /// Files done: seconds, bytes and their number, and a line through them.
+    /// The library counts a file a little later, once its log is on the
+    /// disk, and the number shown would go back for that moment.
+    done: (f64, f64),
+    files: u64,
+    line: Line,
+    /// Seconds and bytes of each part: reading, moving, checking.
+    parts: [(f64, f64); 3],
+    file: Option<RefreshFile>,
+    speed: f64,
+    speed_at: (f64, f64),
+    bytes: f64,
+    shown: Option<(f64, f64)>,
+    percent: f64,
+}
+
+struct RefreshFile {
+    size: f64,
+    since: f64,
+    mark: f64,
+    part: usize,
+    bytes: [f64; 3],
+}
+
+impl RefreshEstimator {
+    /// `bytes` to move, which takes `secs` by the check.
+    pub fn new(bytes: u64, secs: f64) -> Self {
+        RefreshEstimator {
+            foretold: secs / bytes.max(1) as f64,
+            done: (0.0, 0.0),
+            files: 0,
+            line: Line::default(),
+            parts: [(0.0, 0.0); 3],
+            file: None,
+            speed: 0.0,
+            speed_at: (0.0, 0.0),
+            bytes: 0.0,
+            shown: None,
+            percent: 0.0,
+        }
+    }
+
+    pub fn event(&mut self, now: f64, event: &DiskEvent<'_>) {
+        match *event {
+            DiskEvent::FileStarted { bytes, .. } => {
+                self.file = Some(RefreshFile {
+                    size: bytes.unwrap_or(0) as f64,
+                    since: now,
+                    mark: now,
+                    part: 0,
+                    bytes: [0.0; 3],
+                });
+            }
+            DiskEvent::Arrived { bytes } | DiskEvent::MovedPart { bytes } => {
+                let Some(f) = &mut self.file else { return };
+                f.part = match event {
+                    DiskEvent::MovedPart { .. } => 1,
+                    _ if f.part > 0 => 2,
+                    _ => 0,
+                };
+                let part = &mut self.parts[f.part];
+                part.0 += now - f.mark;
+                part.1 += bytes as f64;
+                f.mark = now;
+                f.bytes[f.part] += bytes as f64;
+                self.bytes += bytes as f64;
+            }
+            DiskEvent::FileDone { .. } => {
+                let Some(f) = self.file.take() else { return };
+                self.done.0 += now - f.since;
+                self.done.1 += f.size;
+                self.files += 1;
+                self.line.add(now, 3600.0, f.size, now - f.since);
+            }
+            _ => {}
+        }
+    }
+
+    /// The share of the file in work that is behind, by time.
+    fn share(&self) -> f64 {
+        let Some(f) = self.file.as_ref().filter(|f| f.size > 0.0) else { return 0.0 };
+        // A packed file has fewer bytes on the disk than its size: what the
+        // read brought is all there is for the other two.
+        let whole = if f.part > 0 { f.bytes[0].max(1.0) } else { f.size };
+        // Not known yet: moved at the slow pace of the read, and checked, now
+        // that it is new, ten times as fast.
+        let known = |i: usize| (self.parts[i].1 > 0.0).then(|| self.parts[i].0 / self.parts[i].1);
+        let read = known(0).unwrap_or(1.0);
+        let cost = |i: usize| known(i).unwrap_or([read, read, read / 10.0][i]);
+        let all: f64 = (0..3).map(cost).sum();
+        let behind: f64 = (0..3).map(|i| cost(i) * (f.bytes[i] / whole).min(1.0)).sum();
+        if all > 0.0 { behind / all } else { 0.0 }
+    }
+
+    pub fn shown(&mut self, now: f64, u: &ProgressUpdate) -> crate::scan::Progress {
+        let dt = now - self.speed_at.0;
+        if dt >= 0.2 {
+            let current = (self.bytes - self.speed_at.1) / 1e6 / dt;
+            self.speed += (current - self.speed) * (1.0 - (-dt / 3.0).exp());
+            self.speed_at = (now, self.bytes);
+        }
+        let share = self.share();
+        let size = self.file.as_ref().map_or(0.0, |f| f.size);
+        let left_bytes = (u.total_bytes as f64 - self.done.1 - size * share).max(0.0);
+        let left_files = (u.total_files.saturating_sub(self.files) as f64 - share).max(0.0);
+        let trust = self.done.1 / (self.done.1 + REFRESH_TRUST);
+        let own = self.line.cost(left_files, left_bytes).unwrap_or(0.0);
+        let raw = own * trust + self.foretold * left_bytes * (1.0 - trust);
+        let value = match self.shown {
+            Some((value, at)) => {
+                let dt = (now - at).max(0.0);
+                let expected = (value - dt).max(0.0);
+                expected + (raw - expected) * (1.0 - (-dt / SMOOTH).exp())
+            }
+            None => raw,
+        };
+        self.shown = Some((value, now));
+        self.percent = self.percent.max(100.0 * now / (now + value).max(0.001)).min(99.9);
+        let step = match &self.file {
+            Some(f) => ["read", "move", "check"][f.part],
+            None => "",
+        };
+        crate::scan::Progress {
+            stage: u.stage.as_str().into(),
+            files_done: self.files,
+            total_files: u.total_files,
+            bytes_done: ((self.done.1 + size * share) as u64).min(u.total_bytes),
+            total_bytes: u.total_bytes,
+            mbps: self.speed,
+            eta_secs: Some(value.round().max(1.0) as u64),
+            percent: Some(self.percent),
+            step: step.into(),
+            moved: u.moved,
+            kept: u.skipped,
+            failed: u.failed,
+            ..Default::default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -791,6 +941,49 @@ mod tests {
         e.event(0, 10.0, &DiskEvent::Planned { stage: Stage::Recheck, plan });
         let left = e.round_left(0.0);
         assert!((2.0..2.1).contains(&left), "{left}");
+    }
+
+    #[test]
+    fn a_refresh_is_foretold_from_the_check_and_then_from_its_own_pace() {
+        // Ten files of 1 GB; the check foretold 100 s each, they take 50: 20
+        // to read, 28 to move, 2 to check.
+        let gb = 1000 * MB;
+        let mut e = RefreshEstimator::new(10 * gb, 1000.0);
+        let mut u = ProgressUpdate {
+            stage: Stage::Refresh,
+            total_files: 10,
+            total_bytes: 10 * gb,
+            ..Default::default()
+        };
+        let mut now = 0.0;
+        let mut log = Vec::new();
+        for i in 0..10u64 {
+            e.event(now, &DiskEvent::FileStarted { bytes: Some(gb), large: true });
+            for (part, secs) in [(0, 20.0), (1, 28.0), (2, 2.0)] {
+                for _ in 0..20 {
+                    now += secs / 20.0;
+                    let bytes = gb / 20;
+                    e.event(now, &if part == 1 { DiskEvent::MovedPart { bytes } } else { DiskEvent::Arrived { bytes } });
+                    log.push((now, e.shown(now, &u)));
+                }
+            }
+            e.event(now, &DiskEvent::FileDone { again: false });
+            // Before the library has counted it.
+            assert_eq!(e.shown(now, &u).bytes_done, (i + 1) * gb);
+            u.files_done = i + 1;
+            u.bytes_done += gb;
+        }
+        assert_eq!(now.round(), 500.0);
+        let at = |t: f64| log.iter().find(|(at, _)| *at >= t).unwrap().1.clone();
+        assert!((900..=1000).contains(&at(1.0).eta_secs.unwrap()));
+        let half = at(250.0);
+        assert!((250..=380).contains(&half.eta_secs.unwrap()), "{half:?}");
+        let end = at(450.0);
+        assert!((45..=75).contains(&end.eta_secs.unwrap()), "{end:?}");
+        assert_eq!((at(10.0).step, at(30.0).step, at(49.0).step), ("read".into(), "move".into(), "check".into()));
+        let bytes: Vec<u64> = log.iter().map(|l| l.1.bytes_done).collect();
+        assert!(bytes.windows(2).all(|w| w[0] <= w[1] + gb / 20), "it does not jump back");
+        assert_eq!(*bytes.last().unwrap(), 10 * gb);
     }
 
     #[test]

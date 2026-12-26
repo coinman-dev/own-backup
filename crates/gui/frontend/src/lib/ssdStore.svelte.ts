@@ -6,7 +6,7 @@
 import { listen } from '@tauri-apps/api/event';
 import { api } from './api';
 import { ensurePlatform, isWindows } from './platformStore.svelte';
-import type { SsdEvent, SsdLastBrief, SsdLastScan, SsdMapSnapshot, SsdMapTotals, SsdProgress, SsdVolumeRow } from './types';
+import type { SsdEvent, SsdLastBrief, SsdLastScan, SsdMapSnapshot, SsdMapTotals, SsdPreflight, SsdProgress, SsdVolumeRow } from './types';
 
 export const ssd = $state({
   /** The window is an administrator's; `null` until the service said. */
@@ -16,12 +16,16 @@ export const ssd = $state({
   /** The volume whose check or result is shown. */
   selected: null as string | null,
   /** The check under way, this window's or not. */
-  running: null as { volume: string; started_at: string; progress: SsdProgress | null } | null,
+  running: null as { mode: 'scan' | 'refresh'; volume: string; started_at: string; progress: SsdProgress | null } | null,
   /** «Проверить» was pressed here and the check has not started yet: it
    *  waits for the machine's slot (half a minute at most, then the service
    *  says what holds it). */
   waiting: null as string | null,
   cancelling: false,
+  /** What a refresh of `selected` would do: its warnings are shown, and
+   *  nothing starts before the person agrees. */
+  preflight: null as SsdPreflight | null,
+  asking: false,
   /** The last check of `selected`, with its slowest files. */
   last: null as SsdLastScan | null,
   /** The check that ended while this window was open, in short: all that a
@@ -93,7 +97,7 @@ export function loadState(quiet = false): Promise<void> {
     .then((s) => {
       ssd.admin = s.admin;
       if (s.running) {
-        ssd.running = { volume: s.running.volume, started_at: s.running.started_at, progress: s.running.progress };
+        ssd.running = { mode: s.running.mode, volume: s.running.volume, started_at: s.running.started_at, progress: s.running.progress };
         ssd.selected = s.running.volume;
         setMap(s.running.volume, s.running.map);
       } else {
@@ -111,13 +115,34 @@ export function loadState(quiet = false): Promise<void> {
 }
 
 /** Check `volume`; returns when the check ends. */
-export async function startScan(volume: string): Promise<void> {
+export const startScan = (volume: string) => start(volume, api.ssdScan);
+
+/** Move the slow files of `volume`'s last check, or go on where a stop left;
+ *  returns when it ends. */
+export const startRefresh = (volume: string) => start(volume, api.ssdRefresh);
+
+/** Ask what a refresh of `volume` would do, and show the warnings. */
+export async function askRefresh(volume: string): Promise<void> {
+  ssd.error = '';
+  ssd.asking = true;
+  try {
+    const facts = await api.ssdPreflight(volume);
+    if (ssd.selected === volume && !ssd.running) ssd.preflight = facts;
+  } catch (e) {
+    ssd.error = String(e);
+  } finally {
+    ssd.asking = false;
+  }
+}
+
+async function start(volume: string, run: (volume: string) => Promise<SsdLastScan>): Promise<void> {
+  ssd.preflight = null;
   ssd.error = '';
   ssd.selected = volume;
   ssd.waiting = volume;
   ssd.cancelling = false;
   try {
-    const last = await api.ssdScan(volume);
+    const last = await run(volume);
     if (ssd.selected === volume) ssd.last = last;
   } catch (e) {
     ssd.error = String(e);
@@ -159,7 +184,8 @@ export async function listenSsd(): Promise<void> {
     }
     if (ev.phase === 'started') {
       ssd.waiting = null;
-      ssd.running = { volume: ev.volume, started_at: ev.started_at, progress: null };
+      ssd.preflight = null;
+      ssd.running = { mode: ev.mode, volume: ev.volume, started_at: ev.started_at, progress: null };
       ssd.selected = ev.volume;
       ssd.last = null;
       ssd.ended = null;

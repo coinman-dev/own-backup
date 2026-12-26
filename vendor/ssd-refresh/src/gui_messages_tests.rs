@@ -143,6 +143,8 @@ fn run_all(cli: bool) -> Runs {
         max_chunk_mb: 16,
         control_fraction: 0.0,
         read: ReadOptions::default(),
+        once: false,
+        compressed: false,
     };
     let result = refresh::run(&opts, control(cli, &lines)).unwrap();
     assert_eq!(result.status, RunStatus::Stopped);

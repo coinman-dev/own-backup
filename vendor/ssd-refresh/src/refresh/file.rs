@@ -2,7 +2,7 @@
 use super::{in_control_group, RefreshOptions, Row, Run};
 use crate::common::{hex, Kind, Layout, Meta};
 use crate::control::{Control, DiskEvent};
-use crate::reader::{read_file_confirmed, ReadOptions, ReadResult};
+use crate::reader::{read_file, read_file_confirmed, ReadOptions, ReadResult};
 use crate::sys::ReadHandle;
 use crate::sys::{self, MoveStats, Relocator};
 use std::io;
@@ -23,6 +23,10 @@ trait FileOps {
         meta: &Meta,
         layout: &Layout,
     ) -> io::Result<(ReadResult, bool)>;
+    /// Own Backup: which kinds of files are moved.
+    fn movable(&self, kind: Kind) -> bool {
+        kind.movable()
+    }
     fn can_move(&self) -> bool;
     fn relocate(
         &mut self,
@@ -40,6 +44,8 @@ struct SystemOps<'a> {
     read: &'a ReadOptions,
     ctl: &'a Control,
     block: u64,
+    once: bool,
+    volume: Option<&'a ReadHandle>,
 }
 
 impl FileOps for SystemOps<'_> {
@@ -77,10 +83,30 @@ impl FileOps for SystemOps<'_> {
         meta: &Meta,
         layout: &Layout,
     ) -> io::Result<(ReadResult, bool)> {
+        // Own Backup: of a compressed file the packed data, from the volume. Windows reads such a
+        // file through its cache, also unbuffered; that would show the data from before the move.
+        let packed;
+        let (file, size, layout) = match self.volume {
+            Some(volume) if meta.compressed => {
+                packed = layout.of_volume();
+                (volume, packed.1, &packed.0)
+            }
+            _ => (file, meta.size, layout),
+        };
         sys::set_read_priority(self.q, file, self.read.measure_priority);
+        if self.once {
+            let res = read_file(
+                self.q, file, size, layout, true, true, self.read, self.ctl,
+            )?;
+            let slow = res.is_slow();
+            return Ok((res, slow));
+        }
         read_file_confirmed(
-            self.q, file, meta.size, layout, true, true, self.read, self.ctl,
+            self.q, file, size, layout, true, true, self.read, self.ctl,
         )
+    }
+    fn movable(&self, kind: Kind) -> bool {
+        kind.movable() || kind == Kind::Compressed && self.volume.is_some()
     }
     fn can_move(&self) -> bool {
         self.reloc.is_some()
@@ -112,6 +138,8 @@ pub(super) fn process(
         read: &run.o.read,
         ctl: &run.ctl,
         block: run.vol_block,
+        once: run.o.once,
+        volume: run.volume.as_ref(),
     };
     process_file(&mut ops, run.o, path, row, &run.ctl, log)
 }
@@ -228,7 +256,7 @@ fn process_file<O: FileOps>(
         }
     };
     let kind = Kind::classify(&m1, &l1);
-    if !kind.movable() {
+    if !ops.movable(kind) {
         skip(row, "SKIP_KIND", kind.name());
         return Ok(());
     }
@@ -272,7 +300,14 @@ fn process_file<O: FileOps>(
     if !checked_meta(ops, &data, &m1, row) || !checked_meta(ops, &mf, &m1, row) {
         return Ok(());
     }
-    let (pre, first_slow) = ops.read(&data, &m1, &l1)?;
+    let (pre, first_slow) = match ops.read(&data, &m1, &l1) {
+        // Own Backup: `ReadOptions::interrupt`.
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+            skip(row, "SKIP_STOPPED", "The run stopped before the move.");
+            return Ok(());
+        }
+        read => read?,
+    };
     if pre.cached {
         skip(
             row,
@@ -284,8 +319,8 @@ fn process_file<O: FileOps>(
     row.before_mbps = pre.mbps();
     row.before_slow = pre.is_slow();
     row.before_first_slow = first_slow;
-    row.sha_before = pre.sha256.map(|h| hex(&h)).unwrap_or_default();
-    if pre.short_read || pre.sha256.is_none() || pre.file_bytes != m1.size {
+    row.sha_before = sha_text(&pre, &m1);
+    if pre.sha256.is_none() || pre.complete_read(m1.size).is_err() {
         skip(
             row,
             "SKIP_INCOMPLETE",
@@ -297,6 +332,30 @@ fn process_file<O: FileOps>(
         return Ok(());
     }
     row.meta_key = m1.key();
+    // Own Backup: the last run stopped in this file before it could compare. No program wrote it
+    // since, so it must have the data of before that move.
+    let mut moved_earlier = false;
+    if let Some(earlier) = row.earlier.take().filter(|e| e.meta_key == row.meta_key) {
+        if earlier.sha != row.sha_before {
+            row.status = "MISMATCH".into();
+            row.detail = format!(
+                "The SHA-256 before the move in an earlier run was {}. Keep the files and log.",
+                earlier.sha
+            );
+            return Ok(());
+        }
+        moved_earlier = !pre.is_slow();
+        if moved_earlier {
+            row.after_mbps = std::mem::replace(&mut row.before_mbps, earlier.mbps);
+            row.before_slow = true;
+            row.sha_after = row.sha_before.clone();
+        }
+    }
+    if moved_earlier {
+        row.status = "OK".into();
+        row.detail = "Moved in an earlier run. The data is the same.".into();
+        return Ok(());
+    }
     if !o.force && !pre.is_slow() {
         skip(row, "SKIP_FAST", "The file is not slow now.");
         return Ok(());
@@ -328,7 +387,7 @@ fn process_file<O: FileOps>(
         }
     }
     let move_layout = ops.layout(&mf, &m1)?;
-    if !Kind::classify(&m1, &move_layout).movable() {
+    if !ops.movable(Kind::classify(&m1, &move_layout)) {
         skip(
             row,
             "SKIP_CHANGED",
@@ -355,13 +414,31 @@ fn process_file<O: FileOps>(
             row.detail = e.to_string();
         }
     }
-    if let Err(error) = finish_move(ops, path, row, &mf, &data, &m1, complete, &move_layout, ctl) {
+    let finished = finish_move(ops, path, row, &mf, &data, &m1, complete, &move_layout, ctl);
+    if let Err(error) = finished {
+        // Own Backup: stopped in the read after the move. The next run compares.
+        if error.kind() == io::ErrorKind::Interrupted {
+            row.status = "PARTIAL".into();
+            row.detail += "The run stopped before the check after the move.";
+            row.meta_key = m1.key();
+            return Ok(());
+        }
         row.status = "VERIFY_FAILED".into();
         row.meta_key.clear();
         row.detail +=
             &format!("Cannot check data after the move: {error}. Keep the files and log.");
     }
     Ok(())
+}
+
+/// Own Backup: the SHA-256 for the log; of a compressed file it is one of its packed data.
+fn sha_text(read: &ReadResult, m: &Meta) -> String {
+    let packed = m.compressed && read.source.as_ref().is_some_and(|s| s.layout.on_volume);
+    let sha = read.sha256.map(|h| hex(&h)).unwrap_or_default();
+    match packed && !sha.is_empty() {
+        true => format!("packed:{sha}"),
+        false => sha,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -388,8 +465,8 @@ fn finish_move<O: FileOps>(
     row.after_mbps = post.mbps();
     row.after_slow = post.is_slow();
     row.after_first_slow = first_slow;
-    row.sha_after = post.sha256.map(|h| hex(&h)).unwrap_or_default();
-    if post.short_read || post.sha256.is_none() || post.file_bytes != m2.size {
+    row.sha_after = sha_text(&post, &m2);
+    if post.sha256.is_none() || post.complete_read(m2.size).is_err() {
         row.meta_key.clear();
         row.status = "VERIFY_FAILED".into();
         row.detail += "The read after the move is incomplete. Keep the files and log.";

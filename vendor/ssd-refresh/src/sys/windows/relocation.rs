@@ -247,6 +247,9 @@ impl Relocator {
                 self.map.mark(lcn, cnt as u64);
                 v += cnt as u64;
                 st.moved_bytes += cnt as u64 * cs;
+                ctl.disk_event(&crate::control::DiskEvent::MovedPart {
+                    bytes: cnt as u64 * cs,
+                });
                 st.moves += 1;
                 self.total_moves += 1;
                 continue;

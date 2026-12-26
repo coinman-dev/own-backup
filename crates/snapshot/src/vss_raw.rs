@@ -98,7 +98,9 @@ pub struct IVssBackupComponentsVtbl {
     /// 40: GetSnapshotProperties(VSS_ID, VSS_SNAPSHOT_PROP *)
     pub get_snapshot_properties:
         unsafe extern "system" fn(*mut c_void, GUID, *mut VSS_SNAPSHOT_PROP) -> HRESULT,
-    pub query: usize, // 41
+    /// 41: Query(VSS_ID, VSS_OBJECT_TYPE, VSS_OBJECT_TYPE, IVssEnumObject **)
+    pub query:
+        unsafe extern "system" fn(*mut c_void, GUID, i32, i32, *mut *mut c_void) -> HRESULT,
     /// 42: IsVolumeSupported(VSS_ID, VSS_PWSZ, BOOL *)
     pub is_volume_supported:
         unsafe extern "system" fn(*mut c_void, GUID, *const u16, *mut i32) -> HRESULT,

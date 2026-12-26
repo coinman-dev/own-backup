@@ -557,7 +557,8 @@ pub struct CleanupSummary {
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct SsdRefreshSummary {
-    /// `scan` — the speed check, which changes nothing; `refresh` later.
+    /// `scan` — the speed check, which changes nothing; `refresh` — the slow
+    /// files moved to new places.
     pub mode: String,
     /// The volume: `C:`.
     pub volume: String,
@@ -571,6 +572,15 @@ pub struct SsdRefreshSummary {
     pub slow_bytes: u64,
     /// Bytes read.
     pub read_bytes: u64,
+    /// A refresh: files moved, their size, their speed before and after
+    /// (MB/s), files left where they were, and files whose data could not be
+    /// confirmed after the move.
+    pub moved_files: u64,
+    pub moved_bytes: u64,
+    pub before_mbps: f64,
+    pub after_mbps: f64,
+    pub kept_files: u64,
+    pub damaged_files: u64,
 }
 
 /// A single completed (or failed) run — feeds the dashboard and Activity.

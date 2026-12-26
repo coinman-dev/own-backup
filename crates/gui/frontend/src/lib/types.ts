@@ -1550,6 +1550,10 @@ export interface SsdLastBrief {
   total_files: number;
   slow_files: number;
   slow_file_bytes: number;
+  /** The refresh made from it: `completed`, `stopped`, `mismatch`. */
+  refreshed_at: string | null;
+  refresh_status: string | null;
+  moved_files: number;
 }
 
 export interface SsdVolumeRow {
@@ -1566,7 +1570,7 @@ export interface SsdVolumeRow {
 }
 
 /** `find`, `read`, `settle` (the wait between rounds), `recheck`. */
-export type SsdStage = 'find' | 'read' | 'settle' | 'recheck' | string;
+export type SsdStage = 'find' | 'read' | 'recheck' | 'refresh' | string;
 
 export interface SsdProgress {
   stage: SsdStage;
@@ -1590,6 +1594,12 @@ export interface SsdProgress {
   /** Compressed by NTFS: their speed cannot be measured. */
   compressed_files: number;
   compressed_bytes: number;
+  /** A refresh: what is done with the file now — `read`, `move`, `check` —
+   *  and the files moved, left where they were, and failed so far. */
+  step: string;
+  moved: number;
+  kept: number;
+  failed: number;
 }
 
 /** Bytes of the volume in each state of the map. */
@@ -1673,9 +1683,65 @@ export interface SsdLastScan {
   duration_secs: number;
   report: string;
   summary: SsdScanSummary;
+  /** The refresh made from this check. */
+  refresh: SsdLastRefresh | null;
+}
+
+/** A file a refresh left where it was. */
+export interface SsdKeptFile {
+  path: string;
+  size: number;
+  /** `busy`, `protected`, `changed`, `kind`, `failed`. */
+  reason: string;
+  detail: string;
+}
+
+export interface SsdRefreshResult {
+  /** `completed`, `stopped` (it can go on), `mismatch`. */
+  status: string;
+  total_files: number;
+  done_files: number;
+  total_bytes: number;
+  moved_files: number;
+  moved_bytes: number;
+  before_mbps: number;
+  after_mbps: number;
+  still_slow: number;
+  /** Files left where they were, by reason (also `fast`). */
+  kept: Record<string, number>;
+  kept_files: SsdKeptFile[];
+  /** Files whose data could not be confirmed after the move. */
+  damaged: string[];
+}
+
+export interface SsdLastRefresh {
+  started_at: string;
+  finished_at: string;
+  duration_secs: number;
+  log: string;
+  summary: SsdRefreshResult;
+}
+
+/** What a refresh would do, for the warnings before it. */
+export interface SsdPreflight {
+  volume: string;
+  files: number;
+  bytes: number;
+  mbps: number;
+  secs: number;
+  /** Goes on with a refresh that was stopped. */
+  resumes: boolean;
+  is_system: boolean;
+  free_bytes: number;
+  health: SsdHealth;
+  jobs: { name: string; last_copy: string | null; grows: boolean }[];
+  /** `null`: Windows did not say. */
+  shadow_copies: number | null;
+  on_battery: boolean;
 }
 
 export interface SsdRunning {
+  mode: 'scan' | 'refresh';
   volume: string;
   started_at: string;
   progress: SsdProgress;
@@ -1690,13 +1756,13 @@ export interface SsdState {
 
 /** `ssd-refresh-progress`. */
 export type SsdEvent =
-  | { phase: 'started'; volume: string; started_at: string; map: SsdMapSnapshot }
+  | { phase: 'started'; mode: 'scan' | 'refresh'; volume: string; started_at: string; map: SsdMapSnapshot }
   | { phase: 'progress'; volume: string; progress: SsdProgress; map: SsdMapChanges }
   | { phase: 'finished'; volume: string; last: SsdLastBrief | null; error: string };
 
 /** What an SSD check found, in «Активность» (`operation: 'ssd_refresh'`). */
 export interface SsdRefreshSummary {
-  /** `scan` — the speed check. */
+  /** `scan` — the speed check; `refresh` — the slow files moved. */
   mode: string;
   volume: string;
   files: number;
@@ -1706,4 +1772,11 @@ export interface SsdRefreshSummary {
   slow_file_bytes: number;
   slow_bytes: number;
   read_bytes: number;
+  /** `mode: 'refresh'`. */
+  moved_files: number;
+  moved_bytes: number;
+  before_mbps: number;
+  after_mbps: number;
+  kept_files: number;
+  damaged_files: number;
 }

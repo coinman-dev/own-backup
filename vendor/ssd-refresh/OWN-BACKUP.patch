@@ -127,7 +127,7 @@ index 75dc9c9cfdd4183224bfbf4e51a5d39ab6392ef6..abee01ed21635b4bcdf5b7cfd4e7ec1d
  pub enum SmartStatus {
      Healthy,
 diff --git a/src/control.rs b/src/control.rs
-index e001e99c4e5923e079d0b267e2e35c4bdc592571..5353f2b134fcf4915a02aa90a0a5c5c4a0675c1a 100644
+index e001e99c4e5923e079d0b267e2e35c4bdc592571..a283ef5b5feeb0bb42b85150a80073e4e46683c7 100644
 --- a/src/control.rs
 +++ b/src/control.rs
 @@ -5,9 +5,11 @@
@@ -143,7 +143,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..5353f2b134fcf4915a02aa90a0a5c5c4
  use std::sync::{Arc, Mutex};
  use std::time::{Duration, Instant};
  
-@@ -74,6 +76,96 @@ pub struct ProgressUpdate {
+@@ -74,6 +76,98 @@ pub struct ProgressUpdate {
  
  pub type ProgressReporter = Arc<dyn Fn(ProgressUpdate) + Send + Sync>;
  
@@ -167,6 +167,8 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..5353f2b134fcf4915a02aa90a0a5c5c4
 +        before: &'a Layout,
 +        after: &'a Layout,
 +    },
++    /// Refresh moved this much more of the file of this thread.
++    MovedPart { bytes: u64 },
 +    /// What scan step 2, or one round of step 3, is going to do. Sent before its first file.
 +    Planned { stage: Stage, plan: ReadPlan },
 +    /// This thread takes up a file. `bytes` is what the plan counted for it; `None`: the plan
@@ -240,7 +242,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..5353f2b134fcf4915a02aa90a0a5c5c4
  pub struct Control {
      key_paused: AtomicBool,
      stop: AtomicBool,
-@@ -85,6 +177,9 @@ pub struct Control {
+@@ -85,6 +179,9 @@ pub struct Control {
      reporter: Mutex<Option<ProgressReporter>>,
      confirmer: Mutex<Option<Confirmer>>,
      cli: AtomicBool,
@@ -250,7 +252,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..5353f2b134fcf4915a02aa90a0a5c5c4
  }
  
  impl Control {
-@@ -100,9 +195,50 @@ impl Control {
+@@ -100,9 +197,50 @@ impl Control {
              reporter: Mutex::new(None),
              confirmer: Mutex::new(None),
              cli: AtomicBool::new(false),
@@ -301,7 +303,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..5353f2b134fcf4915a02aa90a0a5c5c4
      /// The command line calls this. Then `cli_note` shows its text.
      pub fn set_cli(&self) {
          self.cli.store(true, Ordering::Relaxed);
-@@ -204,6 +340,56 @@ mod tests {
+@@ -204,6 +342,56 @@ mod tests {
          lines
      }
  
@@ -386,7 +388,7 @@ index 92110838087c3f1d0aa596e6c6b1cbf3a34e4f56..38d3b818c59e8c90b8b3656343bb424c
              drop(writer);
              let text = std::fs::read_to_string(&path).unwrap();
 diff --git a/src/gui_messages_tests.rs b/src/gui_messages_tests.rs
-index 8c56c8d59dda8807d2e03318a1db659b4a956943..0590ed1a4ef9d34653f7e0ae3dc7165439f0f264 100644
+index 8c56c8d59dda8807d2e03318a1db659b4a956943..2fb7746283bcfbfb82743025532a941d364778b9 100644
 --- a/src/gui_messages_tests.rs
 +++ b/src/gui_messages_tests.rs
 @@ -74,6 +74,10 @@ fn scan_options(root: &Path, out: PathBuf) -> scan::ScanOptions {
@@ -400,6 +402,15 @@ index 8c56c8d59dda8807d2e03318a1db659b4a956943..0590ed1a4ef9d34653f7e0ae3dc71654
      }
  }
  
+@@ -139,6 +143,8 @@ fn run_all(cli: bool) -> Runs {
+         max_chunk_mb: 16,
+         control_fraction: 0.0,
+         read: ReadOptions::default(),
++        once: false,
++        compressed: false,
+     };
+     let result = refresh::run(&opts, control(cli, &lines)).unwrap();
+     assert_eq!(result.status, RunStatus::Stopped);
 diff --git a/src/progress.rs b/src/progress.rs
 index 1d171683e64ee8df3d9f49f4afd533ec226ff272..53ac16035a4d00cc8a27bf2e20b780a95927a9a2 100644
 --- a/src/progress.rs
@@ -470,7 +481,7 @@ index 1d171683e64ee8df3d9f49f4afd533ec226ff272..53ac16035a4d00cc8a27bf2e20b780a9
      fn eta_uses_bytes_when_total_is_known() {
          // 25% of the bytes in 10 s: 30 s are left.
 diff --git a/src/reader.rs b/src/reader.rs
-index 4609b4d01d742bfa4f688beacd09b7decd488e83..d101d388472dce0d79c2fcd70fcef29986c0aac2 100644
+index 4609b4d01d742bfa4f688beacd09b7decd488e83..21af7612dd4e4288b16ea8917cdb0514c35705fd 100644
 --- a/src/reader.rs
 +++ b/src/reader.rs
 @@ -2,7 +2,7 @@
@@ -482,16 +493,20 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..d101d388472dce0d79c2fcd70fcef299
  use crate::sys::IoQueue;
  use crate::sys::ReadHandle;
  use sha2::{Digest, Sha256};
-@@ -25,6 +25,55 @@ pub struct ReadOptions {
+@@ -25,6 +25,59 @@ pub struct ReadOptions {
      /// Priority of re-checks and of the before/after reads of refresh. VeryLow is throttled by the
      /// system and gives misleading timings.
      pub measure_priority: Priority,
 +    /// Own Backup: judge a file by pieces spread over its whole length. `None` = read all of it
-+    /// and time each extent as one piece, as upstream.
++    /// and time each extent as one piece, as upstream. A read with a hash reads all of the file
++    /// also then, but it times pieces of `Sample::piece` bytes, so that both judge alike.
 +    pub sample: Option<Sample>,
 +    /// Own Backup: read only the pieces at these offsets in the file, of those that would be
 +    /// read. For a second read of the slow ones (`ReadResult::keep_faster_pieces`).
 +    pub only: Option<Vec<u64>>,
++    /// Own Backup: a stop request ends the read with `ErrorKind::Interrupted`. A large slow file
++    /// takes an hour.
++    pub interrupt: bool,
 +}
 +
 +/// Own Backup: which pieces of a file are read. Each continuous part of the file on the disk
@@ -538,16 +553,17 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..d101d388472dce0d79c2fcd70fcef299
  }
  
  impl Default for ReadOptions {
-@@ -36,6 +85,8 @@ impl Default for ReadOptions {
+@@ -36,6 +89,9 @@ impl Default for ReadOptions {
              allowance_ms: 2.0,
              io_priority: Priority::VeryLow,
              measure_priority: Priority::Normal,
 +            sample: None,
 +            only: None,
++            interrupt: false,
          }
      }
  }
-@@ -71,11 +122,14 @@ pub struct ReadResult {
+@@ -71,11 +127,14 @@ pub struct ReadResult {
      pub source: Option<ReadSource>,
      pub disk_bytes: u64,
      /// File bytes read, including holes but excluding alignment padding.
@@ -562,7 +578,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..d101d388472dce0d79c2fcd70fcef299
  }
  
  #[derive(Clone, Debug, PartialEq, Eq)]
-@@ -97,6 +151,11 @@ impl ReadResult {
+@@ -97,6 +156,11 @@ impl ReadResult {
          self.extents.iter().any(|e| e.slow)
      }
      pub fn slow_bytes(&self) -> u64 {
@@ -574,7 +590,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..d101d388472dce0d79c2fcd70fcef299
          self.extents
              .iter()
              .filter(|e| e.slow)
-@@ -147,7 +206,28 @@ impl ReadResult {
+@@ -147,7 +211,28 @@ impl ReadResult {
          mark_slow(&mut self.extents, opt);
      }
  
@@ -603,14 +619,15 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..d101d388472dce0d79c2fcd70fcef299
          if self.short_read || self.file_bytes != size {
              return Err(io::Error::new(
                  io::ErrorKind::UnexpectedEof,
-@@ -297,19 +377,52 @@ pub fn read_file(
+@@ -297,19 +382,56 @@ pub fn read_file(
  ) -> io::Result<ReadResult> {
      // Cached reads can check data, but cannot measure disk speed.
      let measure = measure && !f.cached;
 -    let meta = crate::sys::meta(f)?;
-+    // Own Backup: `f` is then the volume, which has no size and no ID of a file.
++    // Own Backup: `f` is then the volume, which has no size and no ID of a file. A hash is one
++    // of the data on the disk, without the gaps between its places.
 +    let (id, now) = if layout.on_volume {
-+        if !measure || hash {
++        if !measure {
 +            return Err(io::Error::from(io::ErrorKind::Unsupported));
 +        }
 +        ((0, 0), size)
@@ -641,6 +658,9 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..d101d388472dce0d79c2fcd70fcef299
 +        Some(sample) => sample_segments(parts, end, sample, &mut res),
 +        None => build_segments(parts, end, measure, &mut res),
 +    };
++    if let (true, true, Some(sample)) = (hash, measure, opt.sample) {
++        segs = split_segments(&segs, sample.piece, &mut res);
++    }
 +    if let Some(only) = &opt.only {
 +        segs.retain(|s| s.extent.is_some() && only.contains(&s.offset));
 +        res.extents.retain(|e| only.contains(&e.offset));
@@ -661,7 +681,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..d101d388472dce0d79c2fcd70fcef299
  
      let chunk = opt.chunk as u64;
      let mut chunks = Vec::new();
-@@ -344,6 +457,9 @@ pub fn read_file(
+@@ -344,6 +466,9 @@ pub fn read_file(
      let mut done = 0usize;
      let mut inflight = 0usize;
      let mut err: Option<io::Error> = None;
@@ -671,7 +691,18 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..d101d388472dce0d79c2fcd70fcef299
  
      while done < chunks.len() {
          // keep the queue full
-@@ -368,7 +484,12 @@ pub fn read_file(
+@@ -351,6 +476,10 @@ pub fn read_file(
+             if !can_issue(&chunks, next, done) {
+                 break;
+             }
++            if opt.interrupt && ctl.stopped() {
++                err = Some(io::Error::from(io::ErrorKind::Interrupted));
++                break;
++            }
+             if ctl.is_paused() {
+                 if inflight > 0 {
+                     break; // let requests already sent finish before pausing
+@@ -368,7 +497,12 @@ pub fn read_file(
              if let Some(e) = c.extent {
                  first_issue[e].get_or_insert(now);
              }
@@ -685,7 +716,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..d101d388472dce0d79c2fcd70fcef299
                  Ok(()) => {
                      inflight += 1;
                      next += 1;
-@@ -402,6 +523,11 @@ pub fn read_file(
+@@ -402,6 +536,11 @@ pub fn read_file(
              if let Some(e) = c.extent {
                  last_done[e] = Some(last_done[e].map_or(ts, |t| t.max(ts)));
                  res.disk_bytes += (n as u64).min(c.len);
@@ -697,7 +728,21 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..d101d388472dce0d79c2fcd70fcef299
              }
              if c.offset < size {
                  let want = c.len.min(size - c.offset);
-@@ -418,6 +544,29 @@ pub fn read_file(
+@@ -410,7 +549,12 @@ pub fn read_file(
+                     res.short_read = true;
+                 }
+                 if let Some(h) = hasher.as_mut() {
+-                    h.update(&q.buf(slot)[..(n as u64).min(want) as usize]);
++                    let data = &q.buf(slot)[..(n as u64).min(want) as usize];
++                    if layout.on_volume {
++                        hash_places(h, data, c.offset, layout);
++                    } else {
++                        h.update(data);
++                    }
+                 }
+             }
+             done += 1;
+@@ -418,6 +562,29 @@ pub fn read_file(
          if err.is_some() && inflight == 0 {
              break;
          }
@@ -727,7 +772,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..d101d388472dce0d79c2fcd70fcef299
      }
      if let Some(e) = err {
          return Err(e);
-@@ -435,6 +584,16 @@ pub fn read_file(
+@@ -435,6 +602,16 @@ pub fn read_file(
      }
      if measure {
          mark_slow(&mut res.extents, opt);
@@ -744,7 +789,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..d101d388472dce0d79c2fcd70fcef299
      }
      res.sha256 = hasher.map(|h| h.finalize().into());
      Ok(res)
-@@ -512,10 +671,393 @@ fn build_segments(layout: &Layout, end: u64, measure: bool, res: &mut ReadResult
+@@ -512,10 +689,462 @@ fn build_segments(layout: &Layout, end: u64, measure: bool, res: &mut ReadResult
      segs
  }
  
@@ -842,6 +887,48 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..d101d388472dce0d79c2fcd70fcef299
 +        }
 +    }
 +    segs
++}
++
++/// Own Backup: all of `segs`, each timed one in pieces of `piece` bytes, timed alone.
++fn split_segments(segs: &[Seg], piece: u64, res: &mut ReadResult) -> Vec<Seg> {
++    let pieces = Sample {
++        piece,
++        every: piece,
++        enough: None,
++    };
++    let whole = std::mem::take(&mut res.extents);
++    let mut out = Vec::new();
++    for s in segs {
++        let Some(e) = s.extent else {
++            out.push(*s);
++            continue;
++        };
++        for (start, end) in pieces.pieces(s.len) {
++            out.push(Seg {
++                offset: s.offset + start,
++                len: end - start,
++                extent: Some(res.extents.len()),
++            });
++            res.extents.push(ExtentTiming {
++                offset: s.offset + start,
++                bytes: end - start,
++                physical: whole[e].physical.map(|p| p + start),
++                ..Default::default()
++            });
++        }
++    }
++    out
++}
++
++/// Own Backup: hashes of `data`, which starts at `from` in the row of `Layout::of_volume`, what
++/// belongs to the file, and not the gaps.
++fn hash_places(h: &mut Sha256, data: &[u8], from: u64, layout: &Layout) {
++    let to = from + data.len() as u64;
++    let first = layout.extents.partition_point(|x| x.logical + x.len <= from);
++    for x in layout.extents[first..].iter().take_while(|x| x.logical < to) {
++        let (a, b) = (x.logical.max(from), (x.logical + x.len).min(to));
++        h.update(&data[(a - from) as usize..(b - from) as usize]);
++    }
 +}
 +
  #[cfg(test)]
@@ -986,24 +1073,43 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..d101d388472dce0d79c2fcd70fcef299
 +        let mut queue = IoQueue::new(4, 1 << 20);
 +        let layout = extents(&[(size, true)]);
 +        let ctl = Control::new(None);
-+        let mut read = |opt: &ReadOptions| {
-+            read_file(&mut queue, &file, size, &layout, true, false, opt, &ctl).unwrap()
++        let read = |queue: &mut IoQueue, opt: &ReadOptions| {
++            read_file(queue, &file, size, &layout, true, false, opt, &ctl).unwrap()
 +        };
-+        let res = read(&opt(Some((2, Duration::ZERO))));
++        let res = read(&mut queue, &opt(Some((2, Duration::ZERO))));
 +        assert_eq!((res.cut, res.extents.len(), res.disk_bytes), (true, 2, 8 * MIB));
 +        res.complete_read(size).unwrap();
 +        assert!(res.is_slow());
 +        assert_eq!(res.slow_bytes(), size, "the rest of the file counts too");
 +        // Slow, but not for long: all pieces are read.
-+        let res = read(&opt(Some((2, Duration::from_secs(3600)))));
++        let res = read(&mut queue, &opt(Some((2, Duration::from_secs(3600)))));
 +        assert_eq!((res.cut, res.extents.len()), (false, 4));
++
++        // With a hash all is read, and the pieces are timed alone.
++        let hashed = {
++            let opt = opt(Some((2, Duration::ZERO)));
++            read_file(&mut queue, &file, size, &layout, true, true, &opt, &ctl).unwrap()
++        };
++        assert_eq!((hashed.cut, hashed.extents.len()), (false, 25));
++        assert_eq!((hashed.disk_bytes, hashed.file_bytes), (size, size));
++        let zeroes: [u8; 32] = Sha256::digest(vec![0u8; size as usize]).into();
++        assert_eq!(hashed.sha256, Some(zeroes));
++        let stop = Control::new(None);
++        stop.request_stop();
++        let stopping = ReadOptions {
++            interrupt: true,
++            ..opt(None)
++        };
++        let e = read_file(&mut queue, &file, size, &layout, true, true, &stopping, &stop);
++        assert_eq!(e.unwrap_err().kind(), io::ErrorKind::Interrupted);
 +
 +        // The second read of two of them, and what is kept of both.
 +        let mut first = res;
-+        let again = read(&ReadOptions {
++        let two = ReadOptions {
 +            only: Some(vec![32 * MIB, 96 * MIB]),
 +            ..opt(None)
-+        });
++        };
++        let again = read(&mut queue, &two);
 +        again.complete_read(size).unwrap();
 +        let offsets: Vec<u64> = again.extents.iter().map(|e| e.offset / MIB).collect();
 +        assert_eq!((offsets, again.disk_bytes), (vec![32, 96], 8 * MIB));
@@ -1068,7 +1174,8 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..d101d388472dce0d79c2fcd70fcef299
 +
 +        // A file stands for the volume: shorter than the places, so a read elsewhere is seen.
 +        let path = std::env::temp_dir().join(format!("ssd-reader-vol-{}.dat", std::process::id()));
-+        std::fs::write(&path, vec![1u8; 164 * KIB as usize]).unwrap();
++        let disk: Vec<u8> = (0..164 * KIB).map(|i| (i / 4096) as u8).collect();
++        std::fs::write(&path, &disk).unwrap();
 +        let mut volume = crate::sys::open_direct(&path).unwrap();
 +        volume.cached = false;
 +        let opt = ReadOptions {
@@ -1091,7 +1198,14 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..d101d388472dce0d79c2fcd70fcef299
 +        let mut past = layout.clone();
 +        past.extents[3].physical = Some(160 * KIB);
 +        assert!(read(&past, true, false).unwrap().complete_read(256 * KIB).is_err());
-+        assert!(read(&layout, true, true).is_err(), "no hash of packed data");
++        // The hash is of the data in the order of the file, wherever it lies.
++        let hashed = read(&layout, true, true).unwrap();
++        let mut h = Sha256::new();
++        for (from, len) in [(100, 32), (132, 12), (160, 4), (40, 8)] {
++            h.update(&disk[(from * KIB) as usize..((from + len) * KIB) as usize]);
++        }
++        assert_eq!(hashed.sha256, Some(h.finalize().into()));
++        assert!(read(&layout, false, false).is_err(), "only a measured read");
 +        std::fs::remove_file(path).unwrap();
 +    }
 +
@@ -1131,14 +1245,14 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..d101d388472dce0d79c2fcd70fcef299
 +        // The file changed its size under the scan: not complete.
 +        assert!(read(false, size + 5000).complete_read(size + 5000).is_err());
 +        let whole = read(true, size);
-+        assert_eq!((whole.extents.len(), whole.disk_bytes), (1, size));
++        assert_eq!((whole.extents.len(), whole.disk_bytes), (37, size));
 +        std::fs::remove_file(path).unwrap();
 +    }
 +
      #[test]
      fn cached_reads_hash_data_without_disk_measurements() {
          use std::io::Write;
-@@ -563,6 +1105,100 @@ mod tests {
+@@ -563,6 +1192,100 @@ mod tests {
          std::fs::remove_file(path).unwrap();
      }
  
@@ -1240,36 +1354,194 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..d101d388472dce0d79c2fcd70fcef299
      fn file_byte_count_includes_holes_without_alignment_padding() {
          use crate::common::Extent;
 diff --git a/src/refresh/file.rs b/src/refresh/file.rs
-index 39401f7d562eaf4d8223763c6d75a3b73bdab6c0..61ac5fc56f3e6363be7d12caadb722ae2167b841 100644
+index 39401f7d562eaf4d8223763c6d75a3b73bdab6c0..abf225bc9bda7a5db597c8862a9c3c095b7ad0dd 100644
 --- a/src/refresh/file.rs
 +++ b/src/refresh/file.rs
-@@ -1,7 +1,7 @@
+@@ -1,8 +1,8 @@
  //! Per-file checks and moves. Mocks use the same operation order as the system adapter.
  use super::{in_control_group, RefreshOptions, Row, Run};
  use crate::common::{hex, Kind, Layout, Meta};
 -use crate::control::Control;
+-use crate::reader::{read_file_confirmed, ReadOptions, ReadResult};
 +use crate::control::{Control, DiskEvent};
- use crate::reader::{read_file_confirmed, ReadOptions, ReadResult};
++use crate::reader::{read_file, read_file_confirmed, ReadOptions, ReadResult};
  use crate::sys::ReadHandle;
  use crate::sys::{self, MoveStats, Relocator};
-@@ -355,7 +355,7 @@ fn process_file<O: FileOps>(
+ use std::io;
+@@ -23,6 +23,10 @@ trait FileOps {
+         meta: &Meta,
+         layout: &Layout,
+     ) -> io::Result<(ReadResult, bool)>;
++    /// Own Backup: which kinds of files are moved.
++    fn movable(&self, kind: Kind) -> bool {
++        kind.movable()
++    }
+     fn can_move(&self) -> bool;
+     fn relocate(
+         &mut self,
+@@ -40,6 +44,8 @@ struct SystemOps<'a> {
+     read: &'a ReadOptions,
+     ctl: &'a Control,
+     block: u64,
++    once: bool,
++    volume: Option<&'a ReadHandle>,
+ }
+ 
+ impl FileOps for SystemOps<'_> {
+@@ -77,11 +83,31 @@ impl FileOps for SystemOps<'_> {
+         meta: &Meta,
+         layout: &Layout,
+     ) -> io::Result<(ReadResult, bool)> {
++        // Own Backup: of a compressed file the packed data, from the volume. Windows reads such a
++        // file through its cache, also unbuffered; that would show the data from before the move.
++        let packed;
++        let (file, size, layout) = match self.volume {
++            Some(volume) if meta.compressed => {
++                packed = layout.of_volume();
++                (volume, packed.1, &packed.0)
++            }
++            _ => (file, meta.size, layout),
++        };
+         sys::set_read_priority(self.q, file, self.read.measure_priority);
++        if self.once {
++            let res = read_file(
++                self.q, file, size, layout, true, true, self.read, self.ctl,
++            )?;
++            let slow = res.is_slow();
++            return Ok((res, slow));
++        }
+         read_file_confirmed(
+-            self.q, file, meta.size, layout, true, true, self.read, self.ctl,
++            self.q, file, size, layout, true, true, self.read, self.ctl,
+         )
+     }
++    fn movable(&self, kind: Kind) -> bool {
++        kind.movable() || kind == Kind::Compressed && self.volume.is_some()
++    }
+     fn can_move(&self) -> bool {
+         self.reloc.is_some()
+     }
+@@ -112,6 +138,8 @@ pub(super) fn process(
+         read: &run.o.read,
+         ctl: &run.ctl,
+         block: run.vol_block,
++        once: run.o.once,
++        volume: run.volume.as_ref(),
+     };
+     process_file(&mut ops, run.o, path, row, &run.ctl, log)
+ }
+@@ -228,7 +256,7 @@ fn process_file<O: FileOps>(
+         }
+     };
+     let kind = Kind::classify(&m1, &l1);
+-    if !kind.movable() {
++    if !ops.movable(kind) {
+         skip(row, "SKIP_KIND", kind.name());
+         return Ok(());
+     }
+@@ -272,7 +300,14 @@ fn process_file<O: FileOps>(
+     if !checked_meta(ops, &data, &m1, row) || !checked_meta(ops, &mf, &m1, row) {
+         return Ok(());
+     }
+-    let (pre, first_slow) = ops.read(&data, &m1, &l1)?;
++    let (pre, first_slow) = match ops.read(&data, &m1, &l1) {
++        // Own Backup: `ReadOptions::interrupt`.
++        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
++            skip(row, "SKIP_STOPPED", "The run stopped before the move.");
++            return Ok(());
++        }
++        read => read?,
++    };
+     if pre.cached {
+         skip(
+             row,
+@@ -284,8 +319,8 @@ fn process_file<O: FileOps>(
+     row.before_mbps = pre.mbps();
+     row.before_slow = pre.is_slow();
+     row.before_first_slow = first_slow;
+-    row.sha_before = pre.sha256.map(|h| hex(&h)).unwrap_or_default();
+-    if pre.short_read || pre.sha256.is_none() || pre.file_bytes != m1.size {
++    row.sha_before = sha_text(&pre, &m1);
++    if pre.sha256.is_none() || pre.complete_read(m1.size).is_err() {
+         skip(
+             row,
+             "SKIP_INCOMPLETE",
+@@ -297,6 +332,30 @@ fn process_file<O: FileOps>(
+         return Ok(());
+     }
+     row.meta_key = m1.key();
++    // Own Backup: the last run stopped in this file before it could compare. No program wrote it
++    // since, so it must have the data of before that move.
++    let mut moved_earlier = false;
++    if let Some(earlier) = row.earlier.take().filter(|e| e.meta_key == row.meta_key) {
++        if earlier.sha != row.sha_before {
++            row.status = "MISMATCH".into();
++            row.detail = format!(
++                "The SHA-256 before the move in an earlier run was {}. Keep the files and log.",
++                earlier.sha
++            );
++            return Ok(());
++        }
++        moved_earlier = !pre.is_slow();
++        if moved_earlier {
++            row.after_mbps = std::mem::replace(&mut row.before_mbps, earlier.mbps);
++            row.before_slow = true;
++            row.sha_after = row.sha_before.clone();
++        }
++    }
++    if moved_earlier {
++        row.status = "OK".into();
++        row.detail = "Moved in an earlier run. The data is the same.".into();
++        return Ok(());
++    }
+     if !o.force && !pre.is_slow() {
+         skip(row, "SKIP_FAST", "The file is not slow now.");
+         return Ok(());
+@@ -328,7 +387,7 @@ fn process_file<O: FileOps>(
+         }
+     }
+     let move_layout = ops.layout(&mf, &m1)?;
+-    if !Kind::classify(&m1, &move_layout).movable() {
++    if !ops.movable(Kind::classify(&m1, &move_layout)) {
+         skip(
+             row,
+             "SKIP_CHANGED",
+@@ -355,7 +414,15 @@ fn process_file<O: FileOps>(
              row.detail = e.to_string();
          }
      }
 -    if let Err(error) = finish_move(ops, path, row, &mf, &data, &m1, complete) {
-+    if let Err(error) = finish_move(ops, path, row, &mf, &data, &m1, complete, &move_layout, ctl) {
++    let finished = finish_move(ops, path, row, &mf, &data, &m1, complete, &move_layout, ctl);
++    if let Err(error) = finished {
++        // Own Backup: stopped in the read after the move. The next run compares.
++        if error.kind() == io::ErrorKind::Interrupted {
++            row.status = "PARTIAL".into();
++            row.detail += "The run stopped before the check after the move.";
++            row.meta_key = m1.key();
++            return Ok(());
++        }
          row.status = "VERIFY_FAILED".into();
          row.meta_key.clear();
          row.detail +=
-@@ -364,6 +364,7 @@ fn process_file<O: FileOps>(
+@@ -364,6 +431,17 @@ fn process_file<O: FileOps>(
      Ok(())
  }
  
++/// Own Backup: the SHA-256 for the log; of a compressed file it is one of its packed data.
++fn sha_text(read: &ReadResult, m: &Meta) -> String {
++    let packed = m.compressed && read.source.as_ref().is_some_and(|s| s.layout.on_volume);
++    let sha = read.sha256.map(|h| hex(&h)).unwrap_or_default();
++    match packed && !sha.is_empty() {
++        true => format!("packed:{sha}"),
++        false => sha,
++    }
++}
++
 +#[allow(clippy::too_many_arguments)]
  fn finish_move<O: FileOps>(
      ops: &mut O,
      path: &Path,
-@@ -372,9 +373,16 @@ fn finish_move<O: FileOps>(
+@@ -372,16 +450,23 @@ fn finish_move<O: FileOps>(
      data: &O::Handle,
      m1: &Meta,
      complete: bool,
@@ -1286,11 +1558,47 @@ index 39401f7d562eaf4d8223763c6d75a3b73bdab6c0..61ac5fc56f3e6363be7d12caadb722ae
      row.ext_after = l2.on_disk().count();
      let (post, first_slow) = ops.read(data, &m2, &l2)?;
      row.after_mbps = post.mbps();
+     row.after_slow = post.is_slow();
+     row.after_first_slow = first_slow;
+-    row.sha_after = post.sha256.map(|h| hex(&h)).unwrap_or_default();
+-    if post.short_read || post.sha256.is_none() || post.file_bytes != m2.size {
++    row.sha_after = sha_text(&post, &m2);
++    if post.sha256.is_none() || post.complete_read(m2.size).is_err() {
+         row.meta_key.clear();
+         row.status = "VERIFY_FAILED".into();
+         row.detail += "The read after the move is incomplete. Keep the files and log.";
 diff --git a/src/refresh/file_tests.rs b/src/refresh/file_tests.rs
-index 7de621401a2b347f5e283cbe4247f218fe552674..4f791009b656c8ff2b1fe34c7e228fb061cc92ff 100644
+index 7de621401a2b347f5e283cbe4247f218fe552674..e80a1620a84c76037889764c0c043e221f5c7e76 100644
 --- a/src/refresh/file_tests.rs
 +++ b/src/refresh/file_tests.rs
-@@ -264,6 +264,7 @@ impl FileOps for Mock {
+@@ -1,3 +1,4 @@
++use super::super::Earlier;
+ use super::*;
+ use crate::common::{Extent, Layout, Meta};
+ use crate::reader::ExtentTiming;
+@@ -63,6 +64,9 @@ enum Fault {
+     BaselineMetaError,
+     DataOpenError,
+     LayoutError,
++    /// A stop during the read before, or after, the move.
++    StopInRead,
++    StopInPostRead,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -245,6 +249,11 @@ impl FileOps for Mock {
+         if self.fault == Fault::Stop {
+             self.ctl.request_stop();
+         }
++        if self.fault == Fault::StopInRead
++            || self.fault == Fault::StopInPostRead && self.reads > 1
++        {
++            return Err(io::Error::from(io::ErrorKind::Interrupted));
++        }
+         let post = self.reads > 1;
+         let missing_hash =
+             self.fault == Fault::MissingHash || (post && self.fault == Fault::PostMissingHash);
+@@ -264,6 +273,7 @@ impl FileOps for Mock {
          let result = ReadResult {
              cached: self.fault == Fault::Cached,
              source: None,
@@ -1298,7 +1606,70 @@ index 7de621401a2b347f5e283cbe4247f218fe552674..4f791009b656c8ff2b1fe34c7e228fb0
              file_bytes: if self.fault == Fault::PartialBaseline
                  || (post && self.fault == Fault::PostPartial)
              {
-@@ -558,3 +559,40 @@ fn safety_skips_can_be_retried_with_resume() {
+@@ -321,6 +331,8 @@ fn options() -> RefreshOptions {
+         max_chunk_mb: 16,
+         control_fraction: 0.0,
+         read: ReadOptions::default(),
++        once: false,
++        compressed: false,
+     }
+ }
+ 
+@@ -378,6 +390,7 @@ fn unsafe_baselines_never_call_move_even_with_force() {
+             (Fault::PartialBaseline, "SKIP_INCOMPLETE"),
+             (Fault::MissingHash, "SKIP_INCOMPLETE"),
+             (Fault::Stop, "SKIP_STOPPED"),
++            (Fault::StopInRead, "SKIP_STOPPED"),
+             (Fault::ReadError, "ERROR"),
+         ] {
+             let mut mock = Mock::new(fault, Control::new(None));
+@@ -402,6 +415,45 @@ fn unsafe_baselines_never_call_move_even_with_force() {
+     }
+ }
+ 
++#[test]
++fn a_stop_before_the_check_is_made_up_for_by_the_next_run() {
++    let mut mock = Mock::new(Fault::StopInPostRead, Control::new(None));
++    let first = execute(&mut mock, &options());
++    assert_eq!((first.status.as_str(), mock.moves), ("PARTIAL", 1));
++    assert!(!first.sha_before.is_empty() && !first.meta_key.is_empty());
++
++    // What the next run knows from the log, and what it finds.
++    let again = |sha: &str, key: &str, fast: bool| {
++        let mut mock = Mock::new(Fault::None, Control::new(None));
++        mock.fast = fast;
++        let mut row = Row {
++            earlier: Some(Earlier {
++                sha: sha.into(),
++                meta_key: key.into(),
++                mbps: 20.0,
++            }),
++            ..Default::default()
++        };
++        let ctl = mock.ctl.clone();
++        let path = Path::new("synthetic.dat");
++        process_file(&mut mock, &options(), path, &mut row, &ctl, &|_| {}).unwrap();
++        (row, mock.moves)
++    };
++    // The move was complete: the data is the same and fast now.
++    let (row, moves) = again(&first.sha_before, &first.meta_key, true);
++    assert_eq!((row.status.as_str(), moves), ("OK", 0));
++    assert_eq!((row.before_mbps, row.sha_after), (20.0, row.sha_before));
++    // It was not: moved again.
++    let (row, moves) = again(&first.sha_before, &first.meta_key, false);
++    assert_eq!((row.status.as_str(), moves), ("OK", 1));
++    // Other data, and nobody wrote it: found before anything is moved.
++    let (row, moves) = again("00ff", &first.meta_key, false);
++    assert_eq!((row.status.as_str(), moves), ("MISMATCH", 0));
++    // Somebody wrote it since: nothing to compare with.
++    let (row, moves) = again("00ff", "another", false);
++    assert_eq!((row.status.as_str(), moves), ("OK", 1));
++}
++
+ #[test]
+ fn stable_normal_and_sparse_files_use_the_checked_move_handle() {
+     for sparse in [false, true] {
+@@ -558,3 +610,40 @@ fn safety_skips_can_be_retried_with_resume() {
          assert!(!crate::refresh::FINAL.contains(&status), "{status}");
      }
  }
@@ -1339,6 +1710,135 @@ index 7de621401a2b347f5e283cbe4247f218fe552674..4f791009b656c8ff2b1fe34c7e228fb0
 +        }
 +    }
 +}
+diff --git a/src/refresh.rs b/src/refresh.rs
+index e966f3ac09c3350a1bb62e945c7a0d00d44a1a07..d876939aa30d25899c651e4fb18cc26bf48b6ce3 100644
+--- a/src/refresh.rs
++++ b/src/refresh.rs
+@@ -7,13 +7,13 @@
+ //! programs on the same file correct.
+ 
+ use crate::common::{agree, count_of, fmt_bytes, fmt_count, path_rank, unix_now, Kind, Priority};
+-use crate::control::Control;
++use crate::control::{Control, DiskEvent};
+ use crate::csv::{self, CsvWriter};
+ use crate::outcome::{RefreshOutcome, RunStatus};
+ use crate::progress::{Phase, Progress};
+ use crate::reader::ReadOptions;
+ use crate::sys::{self, MoveStats, RelocOptions, Relocator};
+-use std::collections::HashSet;
++use std::collections::{HashMap, HashSet};
+ use std::io;
+ use std::path::{Path, PathBuf};
+ use std::sync::Arc;
+@@ -34,6 +34,22 @@ pub struct RefreshOptions {
+     /// Later, `verify` compares writing again with reading only.
+     pub control_fraction: f64,
+     pub read: ReadOptions,
++    /// Own Backup: do not repeat a slow read. The scan has decided, and on a slow disk the
++    /// second whole read of each file takes many hours. False = as upstream.
++    pub once: bool,
++    /// Own Backup: move files compressed by NTFS too (`FSCTL_MOVE_FILE` moves them like others).
++    /// Their data is read from the volume, as `ScanOptions::compressed` does, and the SHA-256 is
++    /// of the packed data (`packed:` in the log). False = as upstream.
++    pub compressed: bool,
++}
++
++/// Own Backup: what the log knows of a file whose move a stop cut short: the data then, to
++/// compare with the data now.
++#[derive(Clone, Debug)]
++struct Earlier {
++    sha: String,
++    meta_key: String,
++    mbps: f64,
+ }
+ 
+ pub use crate::report::REFRESH_HEADER as HEADER;
+@@ -77,7 +93,10 @@ pub fn run(o: &RefreshOptions, ctl: Arc<Control>) -> io::Result<RefreshOutcome>
+     let picked: Vec<(String, u64)> = crate::report::read_scan(&o.from)?
+         .into_iter()
+         .filter(|r| r.status == "OK" && (o.select_all || r.slow))
+-        .filter(|r| Kind::parse(&r.kind).is_some_and(Kind::movable))
++        .filter(|r| {
++            Kind::parse(&r.kind)
++                .is_some_and(|k| k.movable() || o.compressed && k == Kind::Compressed)
++        })
+         .map(|r| (r.path, r.size))
+         .collect();
+     ctl.message(&format!(
+@@ -145,6 +164,7 @@ pub fn run(o: &RefreshOptions, ctl: Arc<Control>) -> io::Result<RefreshOutcome>
+     }
+ 
+     let mut done = HashSet::new();
++    let mut earlier = HashMap::new();
+     // A log of an older version has fewer columns. --resume then writes only those columns,
+     // so that all rows have the same columns.
+     let mut width = HEADER.len();
+@@ -183,6 +203,15 @@ pub fn run(o: &RefreshOptions, ctl: Arc<Control>) -> io::Result<RefreshOutcome>
+         for r in crate::report::read_refresh(&o.out)? {
+             if FINAL.contains(&r["status"].as_str()) {
+                 done.insert(r["path"].clone());
++            } else if r["status"] == "PARTIAL" && !r["sha_before"].is_empty() {
++                earlier.insert(
++                    r["path"].clone(),
++                    Earlier {
++                        sha: r["sha_before"].clone(),
++                        meta_key: r.get("meta_key").cloned().unwrap_or_default(),
++                        mbps: r["before_mbps"].parse().unwrap_or(0.0),
++                    },
++                );
+             }
+         }
+         ctl.message(&format!(
+@@ -311,6 +340,11 @@ pub fn run(o: &RefreshOptions, ctl: Arc<Control>) -> io::Result<RefreshOutcome>
+             ctl: ctl.clone(),
+             reloc,
+             q: sys::IoQueue::new(o.read.qd, o.read.chunk),
++            volume: match o.compressed {
++                true => sys::open_volume_direct(&vol).ok(),
++                false => None,
++            },
++            earlier,
+         };
+         let mut w = CsvWriter::from_locked(locked_out, &HEADER[..width], o.resume)?;
+         let prog = Progress::new(
+@@ -429,7 +463,13 @@ fn process_files(
+             outcome.status = RunStatus::Stopped;
+             break;
+         }
++        // Own Backup: for the estimate of the time left.
++        ctl.disk_event(&DiskEvent::FileStarted {
++            bytes: Some(*size),
++            large: true,
++        });
+         let mut row = process(Path::new(path), &|m: &str| prog.log(m));
++        ctl.disk_event(&DiskEvent::FileDone { again: false });
+         let volume_lost = !matches!(
+             row.status.as_str(),
+             "OK" | "CHANGED" | "DRYRUN" | "CONTROL" | "MISMATCH" | "VERIFY_FAILED"
+@@ -517,10 +557,15 @@ struct Run<'a> {
+     ctl: Arc<Control>,
+     reloc: Option<Relocator>,
+     q: sys::IoQueue,
++    /// Own Backup: to read compressed files from. `None`: they are not moved.
++    volume: Option<sys::ReadHandle>,
++    earlier: HashMap<String, Earlier>,
+ }
+ 
+ #[derive(Default)]
+ struct Row {
++    /// Own Backup: an earlier run that a stop cut short in this file.
++    earlier: Option<Earlier>,
+     path: String,
+     size: u64,
+     status: String,
+@@ -585,6 +630,7 @@ impl Run<'_> {
+     fn process(&mut self, path: &Path, log: &dyn Fn(&str)) -> Row {
+         let mut row = Row {
+             path: path.to_string_lossy().into_owned(),
++            earlier: self.earlier.get(&*path.to_string_lossy()).cloned(),
+             ..Default::default()
+         };
+         if let Err(e) = self.process_inner(path, &mut row, log) {
 diff --git a/src/scan.rs b/src/scan.rs
 index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..672bfcd99243bba80f0f6b5bff2b6c20483a57a9 100644
 --- a/src/scan.rs
@@ -1900,6 +2400,20 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..672bfcd99243bba80f0f6b5bff2b6c20
 +        mix(&mut []);
 +    }
  }
+diff --git a/src/sys/linux.rs b/src/sys/linux.rs
+index c7283a2b616da8fe790271355c3d6105b3727c1b..3493033dca488c6f5a6a8719104bbcd6e53b37f6 100644
+--- a/src/sys/linux.rs
++++ b/src/sys/linux.rs
+@@ -367,6 +367,9 @@ impl Relocator {
+                 let error = (result != 0).then(io::Error::last_os_error);
+                 if error.is_none() && me.moved_len > 0 {
+                     st.moved_bytes += me.moved_len * bs;
++                    ctl.disk_event(&crate::control::DiskEvent::MovedPart {
++                        bytes: me.moved_len * bs,
++                    });
+                     st.moves += 1;
+                 }
+                 // Free old blocks and unused allocation, also after a partial move or retry.
 diff --git a/src/sys/unix.rs b/src/sys/unix.rs
 index c63d76c09b923f93941c3ee0bd7bf637677560f7..bff2a7a2a0ead52aa382cdf924b30c7876011f35 100644
 --- a/src/sys/unix.rs
@@ -1971,10 +2485,20 @@ index 60a021578b88530438ab1422e76b6a669a61e8dc..7270e5f0b0b89c7869906f6bfd00c19c
  }
  
 diff --git a/src/sys/windows/relocation.rs b/src/sys/windows/relocation.rs
-index f9e87b26cf78027a34300ee46624a79e146db88d..e1f4c37aaff07c0ff9dae06c4e100deea32b61f3 100644
+index f9e87b26cf78027a34300ee46624a79e146db88d..c499a2fa7e610ca51c4ba89b70b1a77f46cba79f 100644
 --- a/src/sys/windows/relocation.rs
 +++ b/src/sys/windows/relocation.rs
-@@ -333,6 +333,61 @@ fn volume_bitmap(vol: &File, total: u64) -> io::Result<Vec<u8>> {
+@@ -247,6 +247,9 @@ impl Relocator {
+                 self.map.mark(lcn, cnt as u64);
+                 v += cnt as u64;
+                 st.moved_bytes += cnt as u64 * cs;
++                ctl.disk_event(&crate::control::DiskEvent::MovedPart {
++                    bytes: cnt as u64 * cs,
++                });
+                 st.moves += 1;
+                 self.total_moves += 1;
+                 continue;
+@@ -333,6 +336,61 @@ fn volume_bitmap(vol: &File, total: u64) -> io::Result<Vec<u8>> {
      }
  }
  

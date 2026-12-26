@@ -4946,8 +4946,14 @@ impl BackupService for BackupServiceImpl {
                 .map_err(blocking)?;
                 return json_reply(&rows);
             }
-            Op::Scan { volume } => named(&volume)?,
+            Op::Preflight { volume } => {
+                let volume = named(&volume)?;
+                return json_reply(&self.ssd_preflight(volume).await?);
+            }
+            Op::Scan { volume } => (named(&volume)?, false),
+            Op::Refresh { volume } => (named(&volume)?, true),
         };
+        let (volume, refresh) = volume;
         let disks = machine_disks().await?;
         let row = tokio::task::spawn_blocking(move || volume_rows(&disks, &disk_kind))
             .await
@@ -4965,9 +4971,31 @@ impl BackupService for BackupServiceImpl {
                 tr!("grpc_server.ssd_refresh_unsuitable", volume = volume).into_owned(),
             ));
         }
-        let what = tr!("grpc_server.busy_ssd_check").into_owned();
+        // A disk that says it fails is copied and replaced, not written to.
+        let to_move = match refresh {
+            false => None,
+            true => {
+                let facts = self.ssd_preflight(volume.clone()).await?;
+                if facts.health.status == "failing" {
+                    return Err(Status::failed_precondition(
+                        tr!("grpc_server.ssd_refresh_failing_disk", detail = facts.health.detail)
+                            .into_owned(),
+                    ));
+                }
+                if facts.work.files == 0 {
+                    return Err(Status::failed_precondition(
+                        tr!("grpc_server.ssd_refresh_nothing", volume = volume).into_owned(),
+                    ));
+                }
+                self.ssd_last(volume.clone()).await?
+            }
+        };
+        let what = match refresh {
+            true => tr!("grpc_server.busy_ssd_refresh").into_owned(),
+            false => tr!("grpc_server.busy_ssd_check").into_owned(),
+        };
         let slot = self.reserve(&what, &volume).await?;
-        info!(%volume, "gRPC: SsdRefresh scan");
+        info!(%volume, refresh, "gRPC: SsdRefresh");
         // A task of its own, not this call's: the check takes hours, and a
         // window closed meanwhile drops the call — the check must still end
         // in the activity and in the event a reopened window waits for.
@@ -4981,9 +5009,12 @@ impl BackupService for BackupServiceImpl {
                 tokio::task::spawn_blocking(move || {
                     let _slot = slot;
                     let _awake = keep_awake(&what);
-                    ssd.scan(&volume, &|| token.is_cancelled(), &|e| {
-                        emit_engine(&events, "ssd_refresh", e)
-                    })
+                    let cancelled = || token.is_cancelled();
+                    let emit = |e: &EventDto| emit_engine(&events, "ssd_refresh", e);
+                    match to_move {
+                        Some(last) => ssd.refresh(last, &cancelled, &emit),
+                        None => ssd.scan(&volume, &cancelled, &emit),
+                    }
                 })
                 .await
                 .map_err(|e| e.to_string())
@@ -4999,11 +5030,13 @@ impl BackupService for BackupServiceImpl {
                     status = %last.summary.status,
                     files = last.summary.total_files,
                     slow = last.summary.slow_files,
+                    moved = last.refresh.as_ref().map(|r| r.summary.moved_files),
+                    refresh,
                     "SSD check finished"
                 ),
                 Err(e) => tracing::error!(%volume, error = %e, "SSD check failed"),
             }
-            let mut run = activity_record(&volume, started, &result, token.is_cancelled());
+            let mut run = activity_record(&volume, started, &result, token.is_cancelled(), refresh);
             if let Err(e) = state.store.record_run(run.clone()) {
                 tracing::error!(error = %e, "the SSD check could not be recorded in the activity");
             }
@@ -5037,6 +5070,67 @@ impl BackupService for BackupServiceImpl {
                 tr!("grpc_server.ssd_refresh_failed", error = e).into_owned(),
             )),
         }
+    }
+}
+
+impl BackupServiceImpl {
+    /// The last check of `volume`, if it is still that volume.
+    async fn ssd_last(
+        &self,
+        volume: String,
+    ) -> Result<Option<crate::ssd_refresh::LastScan>, Status> {
+        let ssd = self.state.ssd.clone();
+        tokio::task::spawn_blocking(move || {
+            let root = format!("{volume}\\");
+            let id = own_backup_refresh::scan::volume_serial(std::path::Path::new(&root));
+            ssd.last(&volume, id)
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))
+    }
+
+    /// What a refresh of `volume` would do, and what the person should know
+    /// before it (PLAN §6в, the warnings).
+    async fn ssd_preflight(&self, volume: String) -> Result<crate::ssd_refresh::Preflight, Status> {
+        use crate::ssd_refresh::{jobs_of_volume, on_battery, Preflight};
+        let Some(last) = self.ssd_last(volume.clone()).await? else {
+            return Err(Status::failed_precondition(
+                tr!("grpc_server.ssd_refresh_nothing", volume = volume).into_owned(),
+            ));
+        };
+        let (ssd, store) = (self.state.ssd.clone(), self.state.store.clone());
+        tokio::task::spawn_blocking(move || {
+            let work = ssd.work(&last)?;
+            let facts = own_backup_refresh::scan::volume_facts(std::path::Path::new(&format!(
+                "{volume}\\"
+            )))?;
+            use own_backup_backup::source_identity::extents_of_source;
+            let here = extents_of_source(&format!(r"\\.\{volume}")).unwrap_or_default();
+            let same = |source: &str| {
+                extents_of_source(source)
+                    .is_some_and(|there| there.iter().any(|a| here.iter().any(|b| a.overlaps(b))))
+            };
+            let last_copy = |id: &str| store.last_success(id).map(|r| r.finished_at);
+            #[cfg(windows)]
+            let shadow_copies = own_backup_backup::volume_win::volume_root_for_path(&format!("{volume}\\"))
+                .and_then(|v| own_backup_snapshot::count_shadow_copies(&v).ok());
+            #[cfg(not(windows))]
+            let shadow_copies = None;
+            Ok(Preflight {
+                work,
+                resumes: last.refresh.as_ref().is_some_and(|r| r.unfinished()),
+                is_system: facts.is_system,
+                free_bytes: facts.free_bytes,
+                health: facts.health,
+                jobs: jobs_of_volume(&volume, &store.list(), &last_copy, &same),
+                shadow_copies,
+                on_battery: on_battery(),
+                volume,
+            })
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?
+        .map_err(|e: std::io::Error| Status::internal(e.to_string()))
     }
 }
 

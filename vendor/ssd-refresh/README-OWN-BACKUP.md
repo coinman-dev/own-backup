@@ -93,6 +93,18 @@ Changes (2026-12-25):
   pieces of the other files on the check list (`ReadOptions::only`). A stop
   keeps what is decided. On a slow SATA SSD (793 of 977 files) the rounds of
   upstream would have taken about three times as long as step 2 (1 h 35 min).
+- `src/refresh.rs`, `src/refresh/file.rs`, `src/reader.rs`, `src/control.rs`,
+  `src/sys/linux.rs`, `src/sys/windows/relocation.rs`: the refresh on a disk
+  where each file takes minutes. `RefreshOptions::once` — one whole read before
+  the move, not two. A read with a hash and `ReadOptions::sample` times the same
+  pieces as the scan, so both judge alike. `ReadOptions::interrupt` — a stop
+  ends a read at once; a file cut short is `PARTIAL`, and the run that continues
+  compares it with the SHA-256 of before that move (`MISMATCH` if nobody wrote
+  it since). `RefreshOptions::compressed` — files compressed by NTFS are moved
+  too; what is hashed is their packed data on the volume (`packed:` in the log,
+  which `verify` does not know yet), because Windows reads such files through
+  its cache. `DiskEvent::MovedPart`, `FileStarted` and `FileDone` tell how far a
+  refresh is. All off by default.
 - Tests for the observer in `src/control.rs`, `src/progress.rs`,
   `src/reader.rs` and `src/refresh/file_tests.rs`; the new fields in
   `src/gui_messages_tests.rs` and in a test of `src/verify.rs`.

@@ -1,0 +1,561 @@
+//! The refresh: `ssd_refresh::refresh::run` over the slow files of a check.
+//!
+//! For each file the library reads it whole and hashes it, asks NTFS to move
+//! its clusters to free places (`FSCTL_MOVE_FILE`, what the Windows
+//! defragmenter uses), and reads it again: the same hash, or the run stops.
+//! It leaves alone what another program may be writing. Nothing but the place
+//! of the data changes: no content, no times, no names.
+//!
+//! A run can take a day on a slow disk, so it may be stopped at any moment
+//! and continued later from its log ([`run`] with `resume`): files that are
+//! done are not read again, and one that was cut short is compared with the
+//! hash of before the stop.
+//!
+//! [`run`] must be called on a thread of its own: see [`prepare`].
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use ssd_refresh::common::{Kind, Priority};
+use ssd_refresh::control::{Control, DiskEvent, ProgressUpdate, Stage};
+use ssd_refresh::outcome::RunStatus;
+use ssd_refresh::reader::{ReadOptions, Sample};
+use ssd_refresh::refresh::RefreshOptions;
+use ssd_refresh::report::{read_refresh, read_scan};
+
+use crate::estimate::RefreshEstimator;
+use crate::map::DiskMap;
+use crate::scan::{Progress, SAMPLE};
+
+/// How many files that stayed as they were are named in the result.
+const KEPT_LISTED: usize = 200;
+
+/// The slow files of a report: what a refresh would move.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct Work {
+    pub files: usize,
+    pub bytes: u64,
+    /// How fast they were read, all together (MB/s); 0: not known.
+    pub mbps: f64,
+    /// Seconds a refresh takes, roughly: each is read at that speed twice,
+    /// by us for the hash and by Windows for the move, and once at the speed
+    /// of new data.
+    pub secs: f64,
+}
+
+/// New data on a SATA SSD, for the first estimate.
+const NEW_DATA_MBPS: f64 = 400.0;
+
+impl Work {
+    fn of(files: impl Iterator<Item = (u64, f64)>) -> Work {
+        let mut w = Work::default();
+        let mut read = 0.0;
+        for (bytes, mbps) in files {
+            w.files += 1;
+            w.bytes += bytes;
+            read += bytes as f64 / 1e6 / mbps.max(0.1);
+        }
+        if read > 0.0 {
+            w.mbps = w.bytes as f64 / 1e6 / read;
+        }
+        w.secs = 2.0 * read + w.bytes as f64 / 1e6 / NEW_DATA_MBPS;
+        w
+    }
+}
+
+/// What a refresh from `report` would move. `log`: of an unfinished run, whose
+/// done files are left out.
+pub fn work(report: &Path, log: Option<&Path>) -> io::Result<Work> {
+    let done: std::collections::HashSet<String> = match log {
+        Some(log) if log.exists() => read_refresh(log)?
+            .into_iter()
+            .filter(|r| !unfinished(&r["status"]))
+            .map(|mut r| r.remove("path").unwrap_or_default())
+            .collect(),
+        _ => Default::default(),
+    };
+    let files = read_scan(report)?;
+    Ok(Work::of(files.iter().filter_map(|r| {
+        let kind = Kind::parse(&r.kind)?;
+        let moves = kind.movable() || kind == Kind::Compressed;
+        (r.status == "OK" && r.slow && moves && !done.contains(&r.path)).then_some((r.size, r.mbps))
+    })))
+}
+
+/// A file that a stop left for the next run.
+fn unfinished(status: &str) -> bool {
+    matches!(status, "PARTIAL" | "SKIP_STOPPED")
+}
+
+/// Why a file stayed where it was, for the window to say in its own words.
+fn reason(status: &str) -> &'static str {
+    match status {
+        // Another program has it open for writing, or that cannot be told.
+        "SKIP_BUSY" | "SKIP_WRITERS_UNKNOWN" => "busy",
+        // Even the service may not write to it: files of Windows itself.
+        "SKIP_FLUSH" => "protected",
+        "SKIP_CHANGED" | "SKIP_IDENTITY" | "SKIP_MISSING" => "changed",
+        // Read fast this time.
+        "SKIP_FAST" => "fast",
+        "SKIP_KIND" => "kind",
+        _ => "failed",
+    }
+}
+
+/// A file that stayed where it was.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct KeptFile {
+    pub path: String,
+    pub size: u64,
+    /// `busy`, `protected`, `changed`, `kind`, `failed`.
+    pub reason: String,
+    /// The library's words, English.
+    pub detail: String,
+}
+
+/// What a refresh did, over all its parts when it was stopped and continued.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RefreshSummary {
+    /// `completed`, `stopped`, or `mismatch`: the data of a file is not what
+    /// it was before the move, and nothing more was moved.
+    pub status: String,
+    /// Files that were to be moved, and of them handled.
+    pub total_files: usize,
+    pub done_files: usize,
+    pub total_bytes: u64,
+    pub moved_files: usize,
+    pub moved_bytes: u64,
+    /// The moved files: their speed before and right after (MB/s), and how
+    /// many still have a slow place.
+    pub before_mbps: f64,
+    pub after_mbps: f64,
+    pub still_slow: usize,
+    /// Files that stayed where they were, by [`KeptFile::reason`]; and some
+    /// of them (not those that were fast).
+    pub kept: BTreeMap<String, usize>,
+    pub kept_files: Vec<KeptFile>,
+    /// The files whose data could not be confirmed after the move.
+    pub damaged: Vec<String>,
+}
+
+/// What a refresh had done when it ended without a word: the service was
+/// killed, or the power went. From its log; it can go on.
+pub fn cut_short(report: &Path, log: &Path) -> io::Result<RefreshSummary> {
+    summary(report, log, RunStatus::Stopped)
+}
+
+fn summary(report: &Path, log: &Path, status: RunStatus) -> io::Result<RefreshSummary> {
+    let work = work(report, None)?;
+    let rows = if log.exists() { read_refresh(log)? } else { Vec::new() };
+    let mut s = RefreshSummary {
+        total_files: work.files,
+        total_bytes: work.bytes,
+        ..Default::default()
+    };
+    let (mut before, mut after) = (0.0, 0.0);
+    for r in &rows {
+        let number = |k: &str| r[k].parse::<f64>().unwrap_or(0.0);
+        let status = r["status"].as_str();
+        if unfinished(status) {
+            continue;
+        }
+        s.done_files += 1;
+        match status {
+            "OK" | "CHANGED" => {
+                let size = r["size"].parse::<u64>().unwrap_or(0);
+                s.moved_files += 1;
+                s.moved_bytes += size;
+                before += size as f64 / 1e6 / number("before_mbps").max(0.1);
+                after += size as f64 / 1e6 / number("after_mbps").max(0.1);
+                s.still_slow += usize::from(r["after_slow"] == "1");
+            }
+            "MISMATCH" | "VERIFY_FAILED" => s.damaged.push(r["path"].clone()),
+            _ => {
+                let why = reason(status);
+                *s.kept.entry(why.into()).or_default() += 1;
+                if why != "fast" && s.kept_files.len() < KEPT_LISTED {
+                    s.kept_files.push(KeptFile {
+                        path: r["path"].clone(),
+                        size: r["size"].parse().unwrap_or(0),
+                        reason: why.into(),
+                        detail: r["detail"].clone(),
+                    });
+                }
+            }
+        }
+    }
+    if before > 0.0 && after > 0.0 {
+        s.before_mbps = s.moved_bytes as f64 / 1e6 / before;
+        s.after_mbps = s.moved_bytes as f64 / 1e6 / after;
+    }
+    s.status = if !s.damaged.is_empty() {
+        "mismatch"
+    } else if status == RunStatus::Stopped || s.done_files < s.total_files {
+        "stopped"
+    } else {
+        "completed"
+    }
+    .into();
+    Ok(s)
+}
+
+/// Turns on the rights the library asks for, for the whole process. The
+/// caller then takes `SeRestorePrivilege` away from the thread that calls
+/// [`run`]: with it, files that nobody may write are opened for writing past
+/// their rights, and the library, tested without it, would move files it is
+/// meant to leave alone.
+pub fn prepare() {
+    ssd_refresh::sys::enable_privileges();
+}
+
+fn options(root: &Path, report: &Path, log: &Path, resume: bool, force: bool) -> RefreshOptions {
+    RefreshOptions {
+        from: PathBuf::from(report),
+        out: PathBuf::from(log),
+        select_all: force,
+        force,
+        // The window has asked; the library wants the volume named.
+        confirm: ssd_refresh::sys::volume(root).ok().map(|v| ssd_refresh::sys::volume_label(&v)),
+        allow_system_volume: true,
+        resume,
+        dry_run: false,
+        stop_after: 0,
+        max_chunk_mb: 16,
+        control_fraction: 0.0,
+        read: ReadOptions {
+            io_priority: Priority::Normal,
+            // Judged by the same pieces as in the check, but all of them.
+            sample: Some(Sample {
+                enough: None,
+                ..SAMPLE
+            }),
+            interrupt: true,
+            ..ReadOptions::default()
+        },
+        once: true,
+        compressed: true,
+    }
+}
+
+/// Move the slow files of `report` (a check of the volume at `root`) to new
+/// places, writing the library's log to `log`: a new file, or with `resume`
+/// that of the run to continue. `force`: all files of the report, slow or
+/// not — for tests. The rest as in [`crate::scan::run`].
+#[allow(clippy::too_many_arguments)]
+pub fn run(
+    root: &Path,
+    report: &Path,
+    log: &Path,
+    resume: bool,
+    force: bool,
+    stop: &(dyn Fn() -> bool + Sync),
+    map: Option<Arc<Mutex<DiskMap>>>,
+    on_progress: Arc<dyn Fn(Progress) + Send + Sync>,
+) -> io::Result<RefreshSummary> {
+    let ctl = Control::new(None);
+    ctl.set_logger(Arc::new(|line: &str| {
+        let line = line.trim_end();
+        if !line.trim().is_empty() {
+            tracing::info!(target: "ssd_refresh", "{line}");
+        }
+    }));
+    let start = Instant::now();
+    let todo = work(report, resume.then_some(log))?;
+    let estimate = Arc::new(Mutex::new(RefreshEstimator::new(todo.bytes, todo.secs)));
+    {
+        let estimate = estimate.clone();
+        ctl.set_progress_reporter(Arc::new(move |u: ProgressUpdate| {
+            if u.stage == Stage::Refresh {
+                let shown = estimate.lock().unwrap().shown(start.elapsed().as_secs_f64(), &u);
+                on_progress(shown);
+            }
+        }));
+    }
+    {
+        let map = map.clone();
+        ctl.set_disk_observer(Arc::new(move |event: &DiskEvent<'_>| {
+            estimate.lock().unwrap().event(start.elapsed().as_secs_f64(), event);
+            if let Some(map) = &map {
+                map.lock().unwrap().event(std::thread::current().id(), 0, event);
+            }
+        }));
+    }
+    let options = options(root, report, log, resume, force);
+    if stop() {
+        ctl.request_stop();
+    }
+    let done = AtomicBool::new(false);
+    let outcome = std::thread::scope(|s| {
+        s.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                if stop() {
+                    ctl.request_stop();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let r = ssd_refresh::refresh::run(&options, ctl.clone());
+        done.store(true, Ordering::Relaxed);
+        r
+    });
+    if let Some(Ok(mut m)) = map.as_ref().map(|m| m.lock()) {
+        m.finish();
+    }
+    match outcome?.status {
+        status @ (RunStatus::Completed | RunStatus::Stopped | RunStatus::DataMismatch) => {
+            summary(report, log, status)
+        }
+        other => Err(io::Error::other(format!("the refresh could not run: {other:?}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, header: &[&str], rows: &[&[(&str, &str)]]) {
+        let mut text = header.join(",") + "\n";
+        for row in rows {
+            let cell = |h: &&str| row.iter().find(|(k, _)| k == h).map_or("0", |(_, v)| *v);
+            text += &(header.iter().map(cell).collect::<Vec<_>>().join(",") + "\n");
+        }
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn scan_row<'a>(path: &'a str, kind: &'a str, slow: &'a str, mbps: &'a str) -> Vec<(&'a str, &'a str)> {
+        vec![
+            ("path", path),
+            ("size", "100000000"),
+            ("kind", kind),
+            ("status", "OK"),
+            ("slow", slow),
+            ("mbps", mbps),
+            ("error", ""),
+            ("sha256", ""),
+        ]
+    }
+
+    #[test]
+    fn the_work_is_the_slow_files_and_what_a_stopped_run_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (report, log) = (dir.path().join("r.csv"), dir.path().join("l.csv"));
+        let rows = [
+            scan_row("a", "normal", "1", "20"),
+            scan_row("b", "compressed", "1", "20"),
+            scan_row("c", "normal", "1", "50"),
+            scan_row("fast", "normal", "0", "500"),
+            scan_row("link", "shared", "1", "20"),
+        ];
+        let rows: Vec<&[(&str, &str)]> = rows.iter().map(Vec::as_slice).collect();
+        write(&report, &ssd_refresh::report::SCAN_HEADER, &rows);
+        let w = work(&report, None).unwrap();
+        assert_eq!((w.files, w.bytes), (3, 300_000_000));
+        assert!((w.mbps - 25.0).abs() < 0.01, "{w:?}");
+        assert!((w.secs - 24.75).abs() < 0.01, "{w:?}");
+
+        let row = |path, status, before, after, after_slow| {
+            vec![
+                ("path", path),
+                ("size", "100000000"),
+                ("status", status),
+                ("before_mbps", before),
+                ("after_mbps", after),
+                ("after_slow", after_slow),
+                ("writers", "0"),
+                ("detail", "words"),
+            ]
+        };
+        let rows = [row("a", "OK", "20", "500", "0"), row("b", "PARTIAL", "20", "0", "0")];
+        let rows: Vec<&[(&str, &str)]> = rows.iter().map(Vec::as_slice).collect();
+        write(&log, &ssd_refresh::report::REFRESH_HEADER, &rows);
+        assert_eq!(work(&report, Some(&log)).unwrap().files, 2);
+        let s = summary(&report, &log, RunStatus::Stopped).unwrap();
+        assert_eq!((s.status.as_str(), s.done_files, s.total_files), ("stopped", 1, 3));
+        assert_eq!(cut_short(&report, &log).unwrap(), s);
+        assert_eq!(cut_short(&report, &dir.path().join("none.csv")).unwrap().total_files, 3);
+
+        // Continued: `b` moved, `c` in use.
+        let rows = [
+            row("a", "OK", "20", "500", "0"),
+            row("b", "PARTIAL", "20", "0", "0"),
+            row("b", "OK", "20", "250", "1"),
+            row("c", "SKIP_BUSY", "0", "0", "0"),
+        ];
+        let rows: Vec<&[(&str, &str)]> = rows.iter().map(Vec::as_slice).collect();
+        write(&log, &ssd_refresh::report::REFRESH_HEADER, &rows);
+        assert_eq!(work(&report, Some(&log)).unwrap(), Work::default());
+        let s = summary(&report, &log, RunStatus::Completed).unwrap();
+        assert_eq!((s.status.as_str(), s.done_files), ("completed", 3));
+        assert_eq!((s.moved_files, s.moved_bytes, s.still_slow), (2, 200_000_000, 1));
+        assert!((s.before_mbps - 20.0).abs() < 0.01 && (s.after_mbps - 333.33).abs() < 0.01);
+        assert_eq!(s.kept, BTreeMap::from([("busy".to_string(), 1)]));
+        assert_eq!(s.kept_files[0].path, "c");
+
+        // Data that is not what it was outweighs everything else.
+        let rows = [row("a", "MISMATCH", "20", "500", "0")];
+        let rows: Vec<&[(&str, &str)]> = rows.iter().map(Vec::as_slice).collect();
+        write(&log, &ssd_refresh::report::REFRESH_HEADER, &rows);
+        let s = summary(&report, &log, RunStatus::DataMismatch).unwrap();
+        assert_eq!((s.status.as_str(), s.damaged), ("mismatch", vec!["a".to_string()]));
+    }
+
+    /// Real moves on the NTFS volume of `OB_SSD_MOVE_DIR`, an empty folder:
+    /// plain, small, packed, sparse and fragmented files, one that is being
+    /// written, one that is held open. Everything is moved that may be, and
+    /// every byte is what it was; stopped in the middle, it goes on.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "native: moves files, needs administrator rights and an empty folder"]
+    fn files_are_moved_and_keep_their_data() {
+        use ssd_refresh::sys;
+        use std::io::Write;
+        let Ok(dir) = std::env::var("OB_SSD_MOVE_DIR") else { return };
+        let dir = PathBuf::from(dir);
+        let data = dir.join("data");
+        std::fs::create_dir(&data).unwrap();
+        let mut state = 7u64;
+        let mut noise = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    (state >> 56) as u8
+                })
+                .collect()
+        };
+        let put = |name: &str, bytes: &[u8]| {
+            let path = data.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::File::options().write(true).open(&path).unwrap().sync_all().unwrap();
+        };
+        put("large.bin", &noise(100 << 20));
+        (0..200).for_each(|i| put(&format!("small{i}.bin"), &noise(5000 + i * 700)));
+        // Two files that grow in turn: neither lies in one piece.
+        {
+            let mut two = ["odd.bin", "even.bin"].map(|n| std::fs::File::create(data.join(n)).unwrap());
+            for _ in 0..200 {
+                for f in &mut two {
+                    f.write_all(&noise(100_000)).unwrap();
+                    f.sync_all().unwrap();
+                }
+            }
+        }
+        let run_tool = |args: &[&std::ffi::OsStr]| {
+            let out = std::process::Command::new(args[0]).args(&args[1..]).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stdout));
+        };
+        let packed = data.join("packed");
+        std::fs::create_dir(&packed).unwrap();
+        run_tool(&["compact.exe".as_ref(), "/c".as_ref(), packed.as_ref()]);
+        let half: Vec<u8> = noise(30 << 20).iter().enumerate().map(|(i, b)| if i % 65536 < 20000 { *b } else { 0 }).collect();
+        put("packed/half.bin", &half);
+        (0..50).for_each(|i| put(&format!("packed/small{i}.bin"), &half[i * 65536..][..40_000 + i * 3000]));
+        // A hole in the middle.
+        let holes = data.join("sparse.bin");
+        std::fs::File::create(&holes).unwrap();
+        run_tool(&["fsutil.exe".as_ref(), "sparse".as_ref(), "setflag".as_ref(), holes.as_ref()]);
+        {
+            use std::io::{Seek, SeekFrom};
+            let mut f = std::fs::File::options().write(true).open(&holes).unwrap();
+            f.write_all(&noise(3 << 20)).unwrap();
+            f.seek(SeekFrom::Start(50 << 20)).unwrap();
+            f.write_all(&noise(3 << 20)).unwrap();
+            f.sync_all().unwrap();
+        }
+        put("read-only.bin", &noise(2 << 20));
+        let mut rights = std::fs::metadata(data.join("read-only.bin")).unwrap().permissions();
+        rights.set_readonly(true);
+        std::fs::set_permissions(data.join("read-only.bin"), rights).unwrap();
+        put("held.bin", &noise(2 << 20));
+
+        let files = |dir: &Path| -> Vec<PathBuf> {
+            let mut all = Vec::new();
+            let mut dirs = vec![dir.to_path_buf()];
+            while let Some(d) = dirs.pop() {
+                for e in std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path()) {
+                    if e.is_dir() { dirs.push(e) } else { all.push(e) }
+                }
+            }
+            all.sort();
+            all
+        };
+        let vol = sys::volume(&data).unwrap();
+        // Path: its bytes, times and places.
+        let look = || -> BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime, Vec<u64>)> {
+            files(&data)
+                .into_iter()
+                .map(|p| {
+                    let f = sys::open_meta(&p).unwrap();
+                    let m = sys::meta(&f).unwrap();
+                    let places = sys::layout(&f, &m, vol.block).unwrap();
+                    let places = places.on_disk().filter_map(|e| e.physical).collect();
+                    let time = std::fs::metadata(&p).unwrap().modified().unwrap();
+                    (p.clone(), (std::fs::read(&p).unwrap(), time, places))
+                })
+                .collect()
+        };
+        let before = look();
+
+        let report = dir.join("scan.csv");
+        let settings = crate::scan::Settings::default();
+        let found = crate::scan::run(&data, &report, &settings, &|| false, None, Arc::new(|_| {})).unwrap();
+        println!("SCAN files {} measured {} errors {}", found.total_files, found.measured_files, found.error_files);
+
+        prepare();
+        let log = dir.join("move.csv");
+        let map = Arc::new(Mutex::new(crate::scan::volume_map(&data).unwrap()));
+        let used = map.lock().unwrap().snapshot().totals.used;
+        let held = std::fs::File::options().write(true).open(data.join("held.bin")).unwrap();
+        // Stopped after a while, and continued: the large file is among the
+        // first, so the stop comes in the middle of one.
+        let moved = Arc::new(Mutex::new(0u64));
+        let seen = moved.clone();
+        let stop = {
+            let moved = moved.clone();
+            move || *moved.lock().unwrap() > 40 << 20
+        };
+        let on_progress = Arc::new(move |p: Progress| {
+            *seen.lock().unwrap() = p.bytes_done;
+            println!("  {} {} {}/{} eta {:?} {:?} %", p.step, p.moved, p.bytes_done >> 20, p.total_bytes >> 20, p.eta_secs, p.percent.map(|p| p.round()));
+        });
+        let first = run(&data, &report, &log, false, true, &stop, Some(map.clone()), on_progress).unwrap();
+        println!("STOPPED {first:?}");
+        assert_eq!(look().values().map(|f| &f.0).collect::<Vec<_>>(), before.values().map(|f| &f.0).collect::<Vec<_>>());
+        let start = Instant::now();
+        let s = run(&data, &report, &log, true, true, &|| false, Some(map.clone()), Arc::new(|_| {})).unwrap();
+        println!("DONE in {:.1} s {s:?}", start.elapsed().as_secs_f64());
+        drop(held);
+        let after = look();
+        assert!(before.keys().eq(after.keys()));
+        let mut stayed = Vec::new();
+        for (path, (bytes, time, places)) in &before {
+            let now = &after[path];
+            assert!(*bytes == now.0, "other data in {}", path.display());
+            assert_eq!(*time, now.1, "{}", path.display());
+            if places.iter().any(|p| now.2.contains(p)) {
+                stayed.push(path.file_name().unwrap().to_string_lossy().into_owned());
+            }
+        }
+        println!("STAYED {stayed:?}");
+        assert_eq!(s.kept.get("busy"), Some(&1), "the file held open");
+        assert!(stayed.contains(&"held.bin".to_string()) && stayed.len() <= 3);
+        assert!(s.damaged.is_empty() && !s.kept.contains_key("failed"), "{s:?}");
+        let rows = read_refresh(&log).unwrap();
+        let of = |name: &str| rows.iter().find(|r| r["path"].ends_with(name)).unwrap();
+        for name in ["large.bin", "odd.bin", "half.bin", "sparse.bin"] {
+            assert_eq!(of(name)["status"], "OK", "{name}: {}", of(name)["detail"]);
+        }
+        assert!(of("half.bin")["sha_after"].starts_with("packed:"));
+        let t = map.lock().unwrap().snapshot().totals;
+        println!("MAP used {used} -> {t:?}");
+        // The rest of the large file read fast after the stop and stayed.
+        assert!(t.moved > 80 << 20);
+        assert!((t.used + t.moved + t.still_slow).abs_diff(used) < 4 << 20, "nothing is lost or counted twice");
+    }
+}

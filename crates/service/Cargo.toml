@@ -51,6 +51,7 @@ windows = { version = "0.58", features = [
     "Win32_System_SystemInformation",
     "Win32_System_RemoteDesktop",
     "Win32_System_Pipes",
+    "Win32_System_Power",
     # ssd_refresh.rs: the reports' folder, made with its own DACL.
     "Win32_Storage_FileSystem",
     "Win32_UI_Shell",

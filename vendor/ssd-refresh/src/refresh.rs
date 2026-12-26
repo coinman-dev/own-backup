@@ -7,13 +7,13 @@
 //! programs on the same file correct.
 
 use crate::common::{agree, count_of, fmt_bytes, fmt_count, path_rank, unix_now, Kind, Priority};
-use crate::control::Control;
+use crate::control::{Control, DiskEvent};
 use crate::csv::{self, CsvWriter};
 use crate::outcome::{RefreshOutcome, RunStatus};
 use crate::progress::{Phase, Progress};
 use crate::reader::ReadOptions;
 use crate::sys::{self, MoveStats, RelocOptions, Relocator};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,6 +34,22 @@ pub struct RefreshOptions {
     /// Later, `verify` compares writing again with reading only.
     pub control_fraction: f64,
     pub read: ReadOptions,
+    /// Own Backup: do not repeat a slow read. The scan has decided, and on a slow disk the
+    /// second whole read of each file takes many hours. False = as upstream.
+    pub once: bool,
+    /// Own Backup: move files compressed by NTFS too (`FSCTL_MOVE_FILE` moves them like others).
+    /// Their data is read from the volume, as `ScanOptions::compressed` does, and the SHA-256 is
+    /// of the packed data (`packed:` in the log). False = as upstream.
+    pub compressed: bool,
+}
+
+/// Own Backup: what the log knows of a file whose move a stop cut short: the data then, to
+/// compare with the data now.
+#[derive(Clone, Debug)]
+struct Earlier {
+    sha: String,
+    meta_key: String,
+    mbps: f64,
 }
 
 pub use crate::report::REFRESH_HEADER as HEADER;
@@ -77,7 +93,10 @@ pub fn run(o: &RefreshOptions, ctl: Arc<Control>) -> io::Result<RefreshOutcome> 
     let picked: Vec<(String, u64)> = crate::report::read_scan(&o.from)?
         .into_iter()
         .filter(|r| r.status == "OK" && (o.select_all || r.slow))
-        .filter(|r| Kind::parse(&r.kind).is_some_and(Kind::movable))
+        .filter(|r| {
+            Kind::parse(&r.kind)
+                .is_some_and(|k| k.movable() || o.compressed && k == Kind::Compressed)
+        })
         .map(|r| (r.path, r.size))
         .collect();
     ctl.message(&format!(
@@ -145,6 +164,7 @@ pub fn run(o: &RefreshOptions, ctl: Arc<Control>) -> io::Result<RefreshOutcome> 
     }
 
     let mut done = HashSet::new();
+    let mut earlier = HashMap::new();
     // A log of an older version has fewer columns. --resume then writes only those columns,
     // so that all rows have the same columns.
     let mut width = HEADER.len();
@@ -183,6 +203,15 @@ pub fn run(o: &RefreshOptions, ctl: Arc<Control>) -> io::Result<RefreshOutcome> 
         for r in crate::report::read_refresh(&o.out)? {
             if FINAL.contains(&r["status"].as_str()) {
                 done.insert(r["path"].clone());
+            } else if r["status"] == "PARTIAL" && !r["sha_before"].is_empty() {
+                earlier.insert(
+                    r["path"].clone(),
+                    Earlier {
+                        sha: r["sha_before"].clone(),
+                        meta_key: r.get("meta_key").cloned().unwrap_or_default(),
+                        mbps: r["before_mbps"].parse().unwrap_or(0.0),
+                    },
+                );
             }
         }
         ctl.message(&format!(
@@ -311,6 +340,11 @@ pub fn run(o: &RefreshOptions, ctl: Arc<Control>) -> io::Result<RefreshOutcome> 
             ctl: ctl.clone(),
             reloc,
             q: sys::IoQueue::new(o.read.qd, o.read.chunk),
+            volume: match o.compressed {
+                true => sys::open_volume_direct(&vol).ok(),
+                false => None,
+            },
+            earlier,
         };
         let mut w = CsvWriter::from_locked(locked_out, &HEADER[..width], o.resume)?;
         let prog = Progress::new(
@@ -429,7 +463,13 @@ fn process_files(
             outcome.status = RunStatus::Stopped;
             break;
         }
+        // Own Backup: for the estimate of the time left.
+        ctl.disk_event(&DiskEvent::FileStarted {
+            bytes: Some(*size),
+            large: true,
+        });
         let mut row = process(Path::new(path), &|m: &str| prog.log(m));
+        ctl.disk_event(&DiskEvent::FileDone { again: false });
         let volume_lost = !matches!(
             row.status.as_str(),
             "OK" | "CHANGED" | "DRYRUN" | "CONTROL" | "MISMATCH" | "VERIFY_FAILED"
@@ -517,10 +557,15 @@ struct Run<'a> {
     ctl: Arc<Control>,
     reloc: Option<Relocator>,
     q: sys::IoQueue,
+    /// Own Backup: to read compressed files from. `None`: they are not moved.
+    volume: Option<sys::ReadHandle>,
+    earlier: HashMap<String, Earlier>,
 }
 
 #[derive(Default)]
 struct Row {
+    /// Own Backup: an earlier run that a stop cut short in this file.
+    earlier: Option<Earlier>,
     path: String,
     size: u64,
     status: String,
@@ -585,6 +630,7 @@ impl Run<'_> {
     fn process(&mut self, path: &Path, log: &dyn Fn(&str)) -> Row {
         let mut row = Row {
             path: path.to_string_lossy().into_owned(),
+            earlier: self.earlier.get(&*path.to_string_lossy()).cloned(),
             ..Default::default()
         };
         if let Err(e) = self.process_inner(path, &mut row, log) {

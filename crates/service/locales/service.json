@@ -694,5 +694,21 @@
   "grpc_server.busy_ssd_check": {
     "ru": "проверка скорости SSD",
     "en": "SSD speed check"
+  },
+  "grpc_server.busy_ssd_refresh": {
+    "ru": "обновление данных SSD",
+    "en": "refreshing the data of an SSD"
+  },
+  "grpc_server.ssd_refresh_nothing": {
+    "ru": "На томе %{volume} нет медленных файлов, которые можно обновить. Сначала проверьте скорость чтения.",
+    "en": "Volume %{volume} has no slow files to refresh. Check the read speed first."
+  },
+  "grpc_server.ssd_refresh_failing_disk": {
+    "ru": "Диск сообщает о неисправности (%{detail}). Обновлять его данные нельзя: сделайте копию и замените диск.",
+    "en": "The disk reports a failure (%{detail}). Its data must not be refreshed: make a copy and replace the disk."
+  },
+  "grpc_server.ssd_refresh_mismatch": {
+    "ru": "После переноса содержимое не удалось подтвердить: %{files}. Восстановите эти файлы из резервной копии.",
+    "en": "The data could not be confirmed after the move: %{files}. Restore these files from a backup."
   }
 }

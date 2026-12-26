@@ -26,11 +26,15 @@ pub struct ReadOptions {
     /// system and gives misleading timings.
     pub measure_priority: Priority,
     /// Own Backup: judge a file by pieces spread over its whole length. `None` = read all of it
-    /// and time each extent as one piece, as upstream.
+    /// and time each extent as one piece, as upstream. A read with a hash reads all of the file
+    /// also then, but it times pieces of `Sample::piece` bytes, so that both judge alike.
     pub sample: Option<Sample>,
     /// Own Backup: read only the pieces at these offsets in the file, of those that would be
     /// read. For a second read of the slow ones (`ReadResult::keep_faster_pieces`).
     pub only: Option<Vec<u64>>,
+    /// Own Backup: a stop request ends the read with `ErrorKind::Interrupted`. A large slow file
+    /// takes an hour.
+    pub interrupt: bool,
 }
 
 /// Own Backup: which pieces of a file are read. Each continuous part of the file on the disk
@@ -87,6 +91,7 @@ impl Default for ReadOptions {
             measure_priority: Priority::Normal,
             sample: None,
             only: None,
+            interrupt: false,
         }
     }
 }
@@ -377,9 +382,10 @@ pub fn read_file(
 ) -> io::Result<ReadResult> {
     // Cached reads can check data, but cannot measure disk speed.
     let measure = measure && !f.cached;
-    // Own Backup: `f` is then the volume, which has no size and no ID of a file.
+    // Own Backup: `f` is then the volume, which has no size and no ID of a file. A hash is one
+    // of the data on the disk, without the gaps between its places.
     let (id, now) = if layout.on_volume {
-        if !measure || hash {
+        if !measure {
             return Err(io::Error::from(io::ErrorKind::Unsupported));
         }
         ((0, 0), size)
@@ -406,6 +412,9 @@ pub fn read_file(
         Some(sample) => sample_segments(parts, end, sample, &mut res),
         None => build_segments(parts, end, measure, &mut res),
     };
+    if let (true, true, Some(sample)) = (hash, measure, opt.sample) {
+        segs = split_segments(&segs, sample.piece, &mut res);
+    }
     if let Some(only) = &opt.only {
         segs.retain(|s| s.extent.is_some() && only.contains(&s.offset));
         res.extents.retain(|e| only.contains(&e.offset));
@@ -465,6 +474,10 @@ pub fn read_file(
         // keep the queue full
         while err.is_none() && next < chunks.len() && next - done < qd {
             if !can_issue(&chunks, next, done) {
+                break;
+            }
+            if opt.interrupt && ctl.stopped() {
+                err = Some(io::Error::from(io::ErrorKind::Interrupted));
                 break;
             }
             if ctl.is_paused() {
@@ -536,7 +549,12 @@ pub fn read_file(
                     res.short_read = true;
                 }
                 if let Some(h) = hasher.as_mut() {
-                    h.update(&q.buf(slot)[..(n as u64).min(want) as usize]);
+                    let data = &q.buf(slot)[..(n as u64).min(want) as usize];
+                    if layout.on_volume {
+                        hash_places(h, data, c.offset, layout);
+                    } else {
+                        h.update(data);
+                    }
                 }
             }
             done += 1;
@@ -767,6 +785,48 @@ fn sample_segments(layout: &Layout, end: u64, sample: Sample, res: &mut ReadResu
     segs
 }
 
+/// Own Backup: all of `segs`, each timed one in pieces of `piece` bytes, timed alone.
+fn split_segments(segs: &[Seg], piece: u64, res: &mut ReadResult) -> Vec<Seg> {
+    let pieces = Sample {
+        piece,
+        every: piece,
+        enough: None,
+    };
+    let whole = std::mem::take(&mut res.extents);
+    let mut out = Vec::new();
+    for s in segs {
+        let Some(e) = s.extent else {
+            out.push(*s);
+            continue;
+        };
+        for (start, end) in pieces.pieces(s.len) {
+            out.push(Seg {
+                offset: s.offset + start,
+                len: end - start,
+                extent: Some(res.extents.len()),
+            });
+            res.extents.push(ExtentTiming {
+                offset: s.offset + start,
+                bytes: end - start,
+                physical: whole[e].physical.map(|p| p + start),
+                ..Default::default()
+            });
+        }
+    }
+    out
+}
+
+/// Own Backup: hashes of `data`, which starts at `from` in the row of `Layout::of_volume`, what
+/// belongs to the file, and not the gaps.
+fn hash_places(h: &mut Sha256, data: &[u8], from: u64, layout: &Layout) {
+    let to = from + data.len() as u64;
+    let first = layout.extents.partition_point(|x| x.logical + x.len <= from);
+    for x in layout.extents[first..].iter().take_while(|x| x.logical < to) {
+        let (a, b) = (x.logical.max(from), (x.logical + x.len).min(to));
+        h.update(&data[(a - from) as usize..(b - from) as usize]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -909,24 +969,43 @@ mod tests {
         let mut queue = IoQueue::new(4, 1 << 20);
         let layout = extents(&[(size, true)]);
         let ctl = Control::new(None);
-        let mut read = |opt: &ReadOptions| {
-            read_file(&mut queue, &file, size, &layout, true, false, opt, &ctl).unwrap()
+        let read = |queue: &mut IoQueue, opt: &ReadOptions| {
+            read_file(queue, &file, size, &layout, true, false, opt, &ctl).unwrap()
         };
-        let res = read(&opt(Some((2, Duration::ZERO))));
+        let res = read(&mut queue, &opt(Some((2, Duration::ZERO))));
         assert_eq!((res.cut, res.extents.len(), res.disk_bytes), (true, 2, 8 * MIB));
         res.complete_read(size).unwrap();
         assert!(res.is_slow());
         assert_eq!(res.slow_bytes(), size, "the rest of the file counts too");
         // Slow, but not for long: all pieces are read.
-        let res = read(&opt(Some((2, Duration::from_secs(3600)))));
+        let res = read(&mut queue, &opt(Some((2, Duration::from_secs(3600)))));
         assert_eq!((res.cut, res.extents.len()), (false, 4));
+
+        // With a hash all is read, and the pieces are timed alone.
+        let hashed = {
+            let opt = opt(Some((2, Duration::ZERO)));
+            read_file(&mut queue, &file, size, &layout, true, true, &opt, &ctl).unwrap()
+        };
+        assert_eq!((hashed.cut, hashed.extents.len()), (false, 25));
+        assert_eq!((hashed.disk_bytes, hashed.file_bytes), (size, size));
+        let zeroes: [u8; 32] = Sha256::digest(vec![0u8; size as usize]).into();
+        assert_eq!(hashed.sha256, Some(zeroes));
+        let stop = Control::new(None);
+        stop.request_stop();
+        let stopping = ReadOptions {
+            interrupt: true,
+            ..opt(None)
+        };
+        let e = read_file(&mut queue, &file, size, &layout, true, true, &stopping, &stop);
+        assert_eq!(e.unwrap_err().kind(), io::ErrorKind::Interrupted);
 
         // The second read of two of them, and what is kept of both.
         let mut first = res;
-        let again = read(&ReadOptions {
+        let two = ReadOptions {
             only: Some(vec![32 * MIB, 96 * MIB]),
             ..opt(None)
-        });
+        };
+        let again = read(&mut queue, &two);
         again.complete_read(size).unwrap();
         let offsets: Vec<u64> = again.extents.iter().map(|e| e.offset / MIB).collect();
         assert_eq!((offsets, again.disk_bytes), (vec![32, 96], 8 * MIB));
@@ -991,7 +1070,8 @@ mod tests {
 
         // A file stands for the volume: shorter than the places, so a read elsewhere is seen.
         let path = std::env::temp_dir().join(format!("ssd-reader-vol-{}.dat", std::process::id()));
-        std::fs::write(&path, vec![1u8; 164 * KIB as usize]).unwrap();
+        let disk: Vec<u8> = (0..164 * KIB).map(|i| (i / 4096) as u8).collect();
+        std::fs::write(&path, &disk).unwrap();
         let mut volume = crate::sys::open_direct(&path).unwrap();
         volume.cached = false;
         let opt = ReadOptions {
@@ -1014,7 +1094,14 @@ mod tests {
         let mut past = layout.clone();
         past.extents[3].physical = Some(160 * KIB);
         assert!(read(&past, true, false).unwrap().complete_read(256 * KIB).is_err());
-        assert!(read(&layout, true, true).is_err(), "no hash of packed data");
+        // The hash is of the data in the order of the file, wherever it lies.
+        let hashed = read(&layout, true, true).unwrap();
+        let mut h = Sha256::new();
+        for (from, len) in [(100, 32), (132, 12), (160, 4), (40, 8)] {
+            h.update(&disk[(from * KIB) as usize..((from + len) * KIB) as usize]);
+        }
+        assert_eq!(hashed.sha256, Some(h.finalize().into()));
+        assert!(read(&layout, false, false).is_err(), "only a measured read");
         std::fs::remove_file(path).unwrap();
     }
 
@@ -1054,7 +1141,7 @@ mod tests {
         // The file changed its size under the scan: not complete.
         assert!(read(false, size + 5000).complete_read(size + 5000).is_err());
         let whole = read(true, size);
-        assert_eq!((whole.extents.len(), whole.disk_bytes), (1, size));
+        assert_eq!((whole.extents.len(), whole.disk_bytes), (37, size));
         std::fs::remove_file(path).unwrap();
     }
 

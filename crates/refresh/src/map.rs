@@ -133,6 +133,9 @@ pub struct DiskMap {
     is_dirty: Vec<bool>,
     /// The pieces of the files that may be read again, by their first place.
     files: HashMap<u64, Vec<Piece>>,
+    /// The new places of the file a thread moved last, until its speed there
+    /// is known.
+    moved: HashMap<ThreadId, Vec<Piece>>,
     /// Cells each reading thread is in now.
     current: HashMap<ThreadId, Vec<u32>>,
     /// How many times changes were taken.
@@ -160,6 +163,7 @@ impl DiskMap {
             dirty: Vec::new(),
             is_dirty: vec![false; cells],
             files: HashMap::new(),
+            moved: HashMap::new(),
             current: HashMap::new(),
             seq: 0,
         }
@@ -248,6 +252,15 @@ impl DiskMap {
                         self.apply(&pieces, true);
                         self.files.insert(key, pieces);
                     }
+                    // The read after a move: the new place is slow as well.
+                    Stage::Refresh => {
+                        let slow = pieces.iter().any(|p| p.2);
+                        if let Some(mut moved) = self.moved.remove(&thread).filter(|_| slow) {
+                            self.apply(&moved, false);
+                            moved.iter_mut().for_each(|p| p.state = Cell::StillSlow);
+                            self.apply(&moved, true);
+                        }
+                    }
                     // Round 3 and the stages of a refresh and a later
                     // verification: not drawn by the speed check.
                     _ => {}
@@ -266,7 +279,11 @@ impl DiskMap {
                     .collect();
                 self.apply(&pieces, true);
             }
-            // A refresh; and the events for the estimate of the time left.
+            DiskEvent::Moved { before, after } => {
+                let moved = self.relocate(before, after);
+                self.moved.insert(thread, moved);
+            }
+            // The events for the estimate of the time left.
             _ => {}
         }
     }
@@ -385,6 +402,48 @@ impl DiskMap {
         cells
     }
 
+    /// The data of a file left the places it no longer has, and is in new
+    /// ones. After a move cut short part of it is where it was.
+    fn relocate(&mut self, before: &Layout, after: &Layout) -> Vec<Piece> {
+        for (start, len) in without(before, after) {
+            let end = start.saturating_add(len).min(self.volume_bytes);
+            let mut at = start.min(end);
+            while at < end {
+                let cell = (at / self.cell_bytes) as usize;
+                let cell_end = ((cell as u64 + 1) * self.cell_bytes).min(end);
+                let bytes = &mut self.bytes[cell];
+                let mut left = cell_end - at;
+                // What of the cell nothing is known about: after a restart of
+                // the service, all but what was moved since.
+                let known: u64 = bytes[Cell::Skipped as usize..].iter().sum();
+                let mut unknown = bytes[Cell::Used as usize].saturating_sub(known);
+                let used = &mut bytes[Cell::Used as usize];
+                *used = used.saturating_sub(left);
+                // Which file a byte of the cell was of is not kept: a slow
+                // file is what leaves, and what was moved here stays.
+                let rest = [Cell::StillSlow, Cell::Ok, Cell::Skipped, Cell::Moved];
+                for state in [Cell::Slow, Cell::Check, Cell::Used].into_iter().chain(rest) {
+                    let has = match state {
+                        Cell::Used => &mut unknown,
+                        state => &mut bytes[state as usize],
+                    };
+                    let taken = left.min(*has);
+                    *has -= taken;
+                    left -= taken;
+                }
+                self.touch(cell);
+                at = cell_end;
+            }
+        }
+        let piece = |state| move |(start, len)| Piece { start, len, state };
+        let new = without(after, before);
+        let used: Vec<Piece> = new.iter().copied().map(piece(Cell::Used)).collect();
+        let moved: Vec<Piece> = new.into_iter().map(piece(Cell::Moved)).collect();
+        self.apply(&used, true);
+        self.apply(&moved, true);
+        moved
+    }
+
     /// Add (`add`) or take off the bytes of `pieces`.
     fn apply(&mut self, pieces: &[Piece], add: bool) {
         for p in pieces {
@@ -413,6 +472,36 @@ impl DiskMap {
             self.dirty.push(cell as u32);
         }
     }
+}
+
+/// The places on the disk of `a` that are not places of `b`: start and length.
+fn without(a: &Layout, b: &Layout) -> Vec<(u64, u64)> {
+    let places = |l: &Layout| {
+        let mut p: Vec<(u64, u64)> = l
+            .on_disk()
+            .filter_map(|e| e.physical.map(|p| (p, p + e.len)))
+            .collect();
+        p.sort_unstable();
+        p
+    };
+    let (a, b) = (places(a), places(b));
+    let mut out = Vec::new();
+    let mut from = 0;
+    for (mut start, end) in a {
+        while from < b.len() && b[from].1 <= start {
+            from += 1;
+        }
+        for &(s, e) in b[from..].iter().take_while(|x| x.0 < end) {
+            if s > start {
+                out.push((start, s - start));
+            }
+            start = start.max(e);
+        }
+        if start < end {
+            out.push((start, end - start));
+        }
+    }
+    out
 }
 
 /// Set bits in `[from, to)` of a bitmap, least significant bit first.
@@ -626,6 +715,56 @@ mod tests {
         map.event(std::thread::current().id(), 0, &event);
         let t = map.snapshot().totals;
         assert_eq!((t.ok, t.check, t.slow), (10 * MIB, 0, 30 * MIB));
+    }
+
+    #[test]
+    fn a_moved_file_leaves_its_place_and_colours_the_new_one() {
+        let mut map = DiskMap::with_cells(64 * MIB, 64);
+        map.mark_used(&[0xFF], 8, MIB);
+        let me = std::thread::current().id();
+        read(&mut map, Stage::Read, 0, &[timing(0, MIB, false)]);
+        let slow = ExtentTiming { offset: 0, ..timing(2 * MIB, 4 * MIB, true) };
+        let before = layout(&[(2 * MIB, 4 * MIB)]);
+        let (extents, cut) = ([slow], true);
+        map.event(me, 0, &DiskEvent::Read { stage: Stage::Read, extents: &extents, layout: &before, cut });
+        assert_eq!(&map.snapshot().cells[..8], "31555511");
+        // A stop left its first MiB behind.
+        let after = layout(&[(2 * MIB, MIB), (20 * MIB, 3 * MIB)]);
+        map.event(me, 0, &DiskEvent::Moved { before: &before, after: &after });
+        let snap = map.snapshot();
+        assert_eq!(&snap.cells[..8], "31500011");
+        assert_eq!(&snap.cells[19..24], "06660");
+        let t = snap.totals;
+        assert_eq!((t.ok, t.slow, t.moved, t.used), (MIB, MIB, 3 * MIB, 3 * MIB));
+        // Slow in its new place as well.
+        read(&mut map, Stage::Refresh, 0, &[timing(20 * MIB, 3 * MIB, true)]);
+        assert_eq!(&map.snapshot().cells[19..24], "07770");
+        // Without a check before it, a file beside the moved one leaves too:
+        // the moved one keeps its colour.
+        let mut map = DiskMap::with_cells(64 * MIB, 4);
+        map.mark_used(&[0xFF, 0xFF], 16, MIB);
+        for (from, to) in [(0, 20), (1, 21)] {
+            let (before, after) = (layout(&[(from * MIB, MIB)]), layout(&[(to * MIB, MIB)]));
+            map.event(me, 0, &DiskEvent::Moved { before: &before, after: &after });
+        }
+        let (before, after) = (layout(&[(20 * MIB, MIB)]), layout(&[(22 * MIB, MIB)]));
+        map.event(me, 0, &DiskEvent::Moved { before: &before, after: &after });
+        let t = map.snapshot().totals;
+        assert_eq!((t.moved, t.used), (2 * MIB, 14 * MIB));
+        let mut map = DiskMap::with_cells(64 * MIB, 64);
+        read(&mut map, Stage::Read, 0, &[timing(0, MIB, false)]);
+        // The read before a move says nothing.
+        read(&mut map, Stage::Refresh, 0, &[timing(0, MIB, true)]);
+        assert_eq!(&map.snapshot().cells[..1], "3");
+    }
+
+    #[test]
+    fn places_of_one_layout_that_another_does_not_have() {
+        let l = |p: &[(u64, u64)]| layout(p);
+        assert_eq!(without(&l(&[(0, 10)]), &l(&[])), [(0, 10)]);
+        assert_eq!(without(&l(&[(0, 10)]), &l(&[(0, 10)])), []);
+        assert_eq!(without(&l(&[(20, 10), (0, 10)]), &l(&[(5, 2), (25, 100)])), [(0, 5), (7, 3), (20, 5)]);
+        assert_eq!(without(&l(&[(0, 4), (4, 4)]), &l(&[(2, 4)])), [(0, 2), (6, 2)]);
     }
 
     #[test]

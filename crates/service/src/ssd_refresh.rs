@@ -21,8 +21,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use own_backup_common::disk::{DiskInfo, DiskKind};
+use own_backup_common::tr;
 use own_backup_common::types::FileSystem;
 use own_backup_refresh::map::{DiskMap, MapChanges, MapSnapshot};
+use own_backup_refresh::refresh::{RefreshSummary, Work};
 use own_backup_refresh::scan::{Progress, ScanSummary, Settings};
 use own_backup_refresh::suitability::{self, Unsuitable};
 use serde::{Deserialize, Serialize};
@@ -37,7 +39,12 @@ pub enum Request {
     Last { volume: String },
     /// Check the read speed of the volume (`"C:"`); returns when it ends.
     Scan { volume: String },
-    /// Stop the check that runs.
+    /// What a refresh of the volume would do, for the warnings before it.
+    Preflight { volume: String },
+    /// Move the slow files its last check found to new places; or go on with
+    /// the refresh that was stopped. Returns when it ends.
+    Refresh { volume: String },
+    /// Stop the check or the refresh that runs.
     Cancel,
     /// The check that runs, with the whole map: for a window that opens in
     /// the middle of one.
@@ -77,6 +84,10 @@ pub struct LastBrief {
     pub total_files: usize,
     pub slow_files: usize,
     pub slow_file_bytes: u64,
+    /// The refresh made from it: when it ended, how, and the files it moved.
+    pub refreshed_at: Option<String>,
+    pub refresh_status: Option<String>,
+    pub moved_files: usize,
 }
 
 /// The last check of a volume, kept in the private folder.
@@ -93,6 +104,60 @@ pub struct LastScan {
     /// refresh starts from.
     pub report: String,
     pub summary: ScanSummary,
+    /// The refresh made from this check, if any.
+    #[serde(default)]
+    pub refresh: Option<LastRefresh>,
+}
+
+/// A refresh, with all its parts when it was stopped and continued.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LastRefresh {
+    pub started_at: String,
+    pub finished_at: String,
+    /// Of all parts together, without the time between them.
+    pub duration_secs: f64,
+    /// The library's log, a file name in the private folder.
+    pub log: String,
+    /// It runs, or the service ended in the middle of it: the summary is
+    /// that of before this part.
+    #[serde(default)]
+    pub under_way: bool,
+    pub summary: RefreshSummary,
+}
+
+impl LastRefresh {
+    /// It was stopped and may go on. Not after data that did not match.
+    pub fn unfinished(&self) -> bool {
+        self.summary.status == "stopped"
+    }
+}
+
+/// A job that copies the volume, in [`Preflight`].
+#[derive(Debug, Clone, Serialize)]
+pub struct JobOfVolume {
+    pub name: String,
+    /// Its last good copy; `None`: it has none.
+    pub last_copy: Option<String>,
+    /// Its next copy stores what changed: all that is moved.
+    pub grows: bool,
+}
+
+/// What the window shows before a refresh, for the person to decide on.
+#[derive(Debug, Clone, Serialize)]
+pub struct Preflight {
+    pub volume: String,
+    #[serde(flatten)]
+    pub work: Work,
+    /// Goes on with a refresh that was stopped.
+    pub resumes: bool,
+    pub is_system: bool,
+    pub free_bytes: u64,
+    pub health: own_backup_refresh::scan::Health,
+    pub jobs: Vec<JobOfVolume>,
+    /// Shadow copies of the volume; `None`: could not be asked.
+    pub shadow_copies: Option<usize>,
+    /// A computer that runs on its battery now.
+    pub on_battery: bool,
 }
 
 impl LastScan {
@@ -103,6 +168,9 @@ impl LastScan {
             total_files: self.summary.total_files,
             slow_files: self.summary.slow_files,
             slow_file_bytes: self.summary.slow_file_bytes,
+            refreshed_at: self.refresh.as_ref().map(|r| r.finished_at.clone()),
+            refresh_status: self.refresh.as_ref().map(|r| r.summary.status.clone()),
+            moved_files: self.refresh.as_ref().map_or(0, |r| r.summary.moved_files),
         }
     }
 }
@@ -110,6 +178,8 @@ impl LastScan {
 /// The check that runs, for [`Request::State`].
 #[derive(Debug, Clone, Serialize)]
 pub struct RunningDto {
+    /// `scan` or `refresh`.
+    pub mode: &'static str,
     pub volume: String,
     pub started_at: String,
     pub progress: Progress,
@@ -129,8 +199,9 @@ pub struct StateReply {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
 pub enum EventDto {
-    /// The check started: the whole map before anything is read.
+    /// It started: the whole map before anything is read.
     Started {
+        mode: &'static str,
         volume: String,
         started_at: String,
         map: MapSnapshot,
@@ -155,6 +226,7 @@ pub struct Busy;
 
 #[derive(Clone)]
 struct Running {
+    mode: &'static str,
     volume: String,
     started_at: String,
     stop: Arc<AtomicBool>,
@@ -165,6 +237,9 @@ struct Running {
 pub struct Refresher {
     dir: PathBuf,
     running: Mutex<Option<Running>>,
+    /// The map the last check left, for the refresh to go on with. Lost with
+    /// the service: the refresh then starts from what is in use.
+    checked: Mutex<Option<(String, Arc<Mutex<DiskMap>>)>>,
 }
 
 /// `C:`, from what the window sends ("c", "C:", "C:\").
@@ -246,6 +321,7 @@ impl Refresher {
         Refresher {
             dir,
             running: Mutex::new(None),
+            checked: Mutex::new(None),
         }
     }
 
@@ -258,8 +334,21 @@ impl Refresher {
     /// letter (`volume_id`: `None` when it cannot be told).
     pub fn last(&self, volume: &str, volume_id: Option<u64>) -> Option<LastScan> {
         let text = std::fs::read_to_string(self.record_path(volume)).ok()?;
-        let last: LastScan = serde_json::from_str(&text).ok()?;
-        (volume_id.is_none_or(|id| id == last.volume_id)).then_some(last)
+        let mut last: LastScan = serde_json::from_str(&text).ok()?;
+        if !volume_id.is_none_or(|id| id == last.volume_id) {
+            return None;
+        }
+        // A service that was killed in a refresh left no summary of it.
+        let died = last.refresh.as_mut().filter(|r| r.under_way);
+        if let Some(r) = died.filter(|_| self.running.lock().unwrap().is_none()) {
+            let (report, log) = (self.dir.join(&last.report), self.dir.join(&r.log));
+            if let Ok(s) = own_backup_refresh::refresh::cut_short(&report, &log) {
+                r.summary = s;
+                r.under_way = false;
+                let _ = self.write_record(&last);
+            }
+        }
+        Some(last)
     }
 
     /// The table with each offered volume's last check.
@@ -281,6 +370,7 @@ impl Refresher {
         StateReply {
             admin,
             running: running.map(|r| RunningDto {
+                mode: r.mode,
                 volume: r.volume,
                 started_at: r.started_at,
                 progress: r.progress.lock().unwrap().clone(),
@@ -304,18 +394,171 @@ impl Refresher {
         cancelled: &(dyn Fn() -> bool + Sync),
         emit: &(dyn Fn(&EventDto) + Sync),
     ) -> Result<io::Result<LastScan>, Busy> {
-        let root = PathBuf::from(format!("{volume}\\"));
-        let started = chrono::Utc::now();
-        let map = match own_backup_refresh::scan::volume_map(&root) {
-            Ok(m) => m,
+        let map = match own_backup_refresh::scan::volume_map(&root(volume)) {
+            Ok(m) => Arc::new(Mutex::new(m)),
             Err(e) => return Ok(Err(e)),
         };
+        self.with_events("scan", volume, map, cancelled, emit, |w| self.scan_with(w))
+    }
+
+    fn scan_with(&self, w: &Run<'_>) -> io::Result<LastScan> {
+        ensure_private_dir(&self.dir)?;
+        let name = self.file_name(w.volume, w.started, "");
+        let report = self.dir.join(&name);
+        let result = own_backup_refresh::scan::run(
+            &root(w.volume),
+            &report,
+            &Settings::default(),
+            w.stopped,
+            Some(w.map.clone()),
+            w.on_progress.clone(),
+        );
+        let finished = chrono::Utc::now();
+        let summary = match result {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = std::fs::remove_file(&report);
+                return Err(e);
+            }
+        };
+        *self.checked.lock().unwrap() = Some((w.volume.into(), w.map.clone()));
+        let last = LastScan {
+            volume: w.volume.into(),
+            volume_id: volume_id(w.volume).unwrap_or_default(),
+            started_at: w.started.to_rfc3339(),
+            finished_at: finished.to_rfc3339(),
+            duration_secs: seconds(w.started, finished),
+            report: name,
+            summary,
+            refresh: None,
+        };
+        // The previous report of this volume goes: a report lists every file
+        // and can take hundreds of megabytes. So does the log of the refresh
+        // made from it.
+        let previous = self.last(w.volume, None);
+        self.write_record(&last)?;
+        if let Some(prev) = previous.filter(|p| p.report != last.report) {
+            let _ = std::fs::remove_file(self.dir.join(prev.report));
+            if let Some(refresh) = prev.refresh {
+                let _ = std::fs::remove_file(self.dir.join(refresh.log));
+            }
+        }
+        Ok(last)
+    }
+
+    /// What a refresh of `volume` (its disks healthy or not: `last` says)
+    /// would move now; `None`: it was not checked, or nothing is slow.
+    pub fn work(&self, last: &LastScan) -> io::Result<Work> {
+        // One that ended needs a new check first.
+        if last.refresh.as_ref().is_some_and(|r| !r.unfinished()) {
+            return Ok(Work::default());
+        }
+        let log = last.refresh.as_ref().map(|r| self.dir.join(&r.log));
+        own_backup_refresh::refresh::work(&self.dir.join(&last.report), log.as_deref())
+    }
+
+    /// Move the slow files that `last`, the last check of the volume, found;
+    /// or go on where a stop left. The rest as in [`Self::scan`].
+    pub fn refresh(
+        &self,
+        last: LastScan,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        emit: &(dyn Fn(&EventDto) + Sync),
+    ) -> Result<io::Result<LastScan>, Busy> {
+        let volume = last.volume.clone();
+        let checked = self.checked.lock().unwrap().clone();
+        let map = match checked.filter(|(v, _)| *v == volume) {
+            Some((_, map)) => map,
+            None => match own_backup_refresh::scan::volume_map(&root(&volume)) {
+                Ok(m) => Arc::new(Mutex::new(m)),
+                Err(e) => return Ok(Err(e)),
+            },
+        };
+        self.with_events("refresh", &volume, map, cancelled, emit, |w| self.refresh_with(w, last))
+    }
+
+    fn refresh_with(&self, w: &Run<'_>, mut last: LastScan) -> io::Result<LastScan> {
+        let earlier = last.refresh.take().filter(LastRefresh::unfinished);
+        let last_report = last.report.clone();
+        let log = match &earlier {
+            Some(r) => r.log.clone(),
+            None => self.file_name(w.volume, w.started, "-refresh"),
+        };
+        let started_at = earlier.as_ref().map_or(w.started.to_rfc3339(), |r| r.started_at.clone());
+        let before = earlier.as_ref().map_or(0.0, |r| r.duration_secs);
+        let mut record = |summary: RefreshSummary, under_way| -> io::Result<LastScan> {
+            let finished = chrono::Utc::now();
+            last.refresh = Some(LastRefresh {
+                started_at: started_at.clone(),
+                finished_at: finished.to_rfc3339(),
+                duration_secs: before + seconds(w.started, finished),
+                log: log.clone(),
+                under_way,
+                summary,
+            });
+            self.write_record(&last)?;
+            Ok(last.clone())
+        };
+        // Written before the first move: a service that dies in the middle
+        // still knows that there is something to go on with.
+        let so_far = earlier.as_ref().map(|r| r.summary.clone()).unwrap_or_default();
+        let so_far = RefreshSummary { status: "stopped".into(), ..so_far };
+        record(so_far, true)?;
+        let report = self.dir.join(&last_report);
+        let run = || {
+            own_backup_refresh::refresh::run(
+                &root(w.volume),
+                &report,
+                &self.dir.join(&log),
+                earlier.is_some(),
+                false,
+                w.stopped,
+                Some(w.map.clone()),
+                w.on_progress.clone(),
+            )
+        };
+        own_backup_refresh::refresh::prepare();
+        // Files that even the service may not write to are left alone.
+        #[cfg(windows)]
+        let summary = own_backup_backup::privileges_win::without_restore_privilege(run)
+            .map_err(|e| io::Error::other(e.to_string()))??;
+        #[cfg(not(windows))]
+        let summary = run()?;
+        record(summary, false)
+    }
+
+    fn file_name(&self, volume: &str, at: chrono::DateTime<chrono::Utc>, what: &str) -> String {
+        format!("{}-{}{what}.csv", volume.trim_end_matches(':'), at.format("%Y%m%d-%H%M%S"))
+    }
+
+    fn write_record(&self, last: &LastScan) -> io::Result<()> {
+        write_atomic(
+            &self.record_path(&last.volume),
+            serde_json::to_string_pretty(last)
+                .map_err(io::Error::other)?
+                .as_bytes(),
+        )
+    }
+
+    /// One run at a time, with its events: the start with the map, and the
+    /// progress with what changed on it. `work` runs on a thread of its own.
+    fn with_events(
+        &self,
+        mode: &'static str,
+        volume: &str,
+        map: Arc<Mutex<DiskMap>>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        emit: &(dyn Fn(&EventDto) + Sync),
+        work: impl FnOnce(&Run<'_>) -> io::Result<LastScan> + Send,
+    ) -> Result<io::Result<LastScan>, Busy> {
+        let started = chrono::Utc::now();
         let running = Running {
+            mode,
             volume: volume.into(),
             started_at: started.to_rfc3339(),
             stop: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(Mutex::new(Progress::default())),
-            map: Arc::new(Mutex::new(map)),
+            map,
         };
         {
             let mut slot = self.running.lock().unwrap();
@@ -338,101 +581,102 @@ impl Refresher {
             first
         };
         emit(&EventDto::Started {
+            mode,
             volume: volume.into(),
             started_at: running.started_at.clone(),
             map: first,
         });
-        Ok(self.scan_with(&root, volume, started, &running, cancelled, emit))
-    }
-
-    fn scan_with(
-        &self,
-        root: &Path,
-        volume: &str,
-        started: chrono::DateTime<chrono::Utc>,
-        running: &Running,
-        cancelled: &(dyn Fn() -> bool + Sync),
-        emit: &(dyn Fn(&EventDto) + Sync),
-    ) -> io::Result<LastScan> {
-        ensure_private_dir(&self.dir)?;
-        let name = format!(
-            "{}-{}.csv",
-            volume.trim_end_matches(':'),
-            started.format("%Y%m%d-%H%M%S")
-        );
-        let report = self.dir.join(&name);
+        // `emit` lives only for this call: events leave through a channel
+        // drained below, on this thread.
+        let (tx, rx) = std::sync::mpsc::channel::<EventDto>();
         let on_progress = {
             let (progress, map) = (running.progress.clone(), running.map.clone());
             let volume = volume.to_string();
-            // `emit` lives only for this call: events leave through a channel
-            // drained below, on this thread.
-            let (tx, rx) = std::sync::mpsc::channel::<EventDto>();
             let tx = Mutex::new(tx);
-            (
-                Arc::new(move |p: Progress| {
-                    *progress.lock().unwrap() = p.clone();
-                    let changes = map.lock().unwrap().take_changes();
-                    let _ = tx.lock().unwrap().send(EventDto::Progress {
-                        volume: volume.clone(),
-                        progress: p,
-                        map: changes,
-                    });
-                }) as Arc<dyn Fn(Progress) + Send + Sync>,
-                rx,
-            )
+            Arc::new(move |p: Progress| {
+                *progress.lock().unwrap() = p.clone();
+                let changes = map.lock().unwrap().take_changes();
+                let _ = tx.lock().unwrap().send(EventDto::Progress {
+                    volume: volume.clone(),
+                    progress: p,
+                    map: changes,
+                });
+            }) as Arc<dyn Fn(Progress) + Send + Sync>
         };
-        let (on_progress, rx) = on_progress;
         let stop = running.stop.clone();
         let stopped = move || stop.load(Ordering::SeqCst) || cancelled();
         let map = running.map.clone();
-        let result = std::thread::scope(|s| {
-            let worker = s.spawn(|| {
-                own_backup_refresh::scan::run(
-                    root,
-                    &report,
-                    &Settings::default(),
-                    &stopped,
-                    Some(map),
+        Ok(std::thread::scope(|s| {
+            let worker = s.spawn(move || {
+                // Dropped with this closure, and the channel with it.
+                let w = Run {
+                    volume,
+                    started,
+                    map,
+                    stopped: &stopped,
                     on_progress,
-                )
+                };
+                work(&w)
             });
-            // Until the worker drops its sender with the reporter.
             for event in rx {
                 emit(&event);
             }
-            worker.join().unwrap_or_else(|_| Err(io::Error::other("the check panicked")))
-        });
-        let finished = chrono::Utc::now();
-        let summary = match result {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = std::fs::remove_file(&report);
-                return Err(e);
-            }
-        };
-        let last = LastScan {
-            volume: volume.into(),
-            volume_id: volume_id(volume).unwrap_or_default(),
-            started_at: started.to_rfc3339(),
-            finished_at: finished.to_rfc3339(),
-            duration_secs: (finished - started).num_milliseconds() as f64 / 1000.0,
-            report: name,
-            summary,
-        };
-        // The previous report of this volume goes: a report lists every file
-        // and can take hundreds of megabytes.
-        let previous = self.last(volume, None);
-        write_atomic(
-            &self.record_path(volume),
-            serde_json::to_string_pretty(&last)
-                .map_err(io::Error::other)?
-                .as_bytes(),
-        )?;
-        if let Some(prev) = previous.filter(|p| p.report != last.report) {
-            let _ = std::fs::remove_file(self.dir.join(prev.report));
-        }
-        Ok(last)
+            worker.join().unwrap_or_else(|_| Err(io::Error::other("the work panicked")))
+        }))
     }
+}
+
+/// What a run gets from [`Refresher::with_events`].
+struct Run<'a> {
+    volume: &'a str,
+    started: chrono::DateTime<chrono::Utc>,
+    map: Arc<Mutex<DiskMap>>,
+    stopped: &'a (dyn Fn() -> bool + Sync),
+    on_progress: Arc<dyn Fn(Progress) + Send + Sync>,
+}
+
+fn root(volume: &str) -> PathBuf {
+    PathBuf::from(format!("{volume}\\"))
+}
+
+fn seconds(from: chrono::DateTime<chrono::Utc>, to: chrono::DateTime<chrono::Utc>) -> f64 {
+    (to - from).num_milliseconds() as f64 / 1000.0
+}
+
+/// The jobs that copy the volume lettered `volume`: `at` tells where a
+/// source lies on the disks.
+pub fn jobs_of_volume(
+    volume: &str,
+    jobs: &[own_backup_core::Job],
+    last_copy: &dyn Fn(&str) -> Option<String>,
+    same: &dyn Fn(&str) -> bool,
+) -> Vec<JobOfVolume> {
+    let letter = own_backup_core::drive_letter_of(volume);
+    jobs.iter()
+        .filter(|job| {
+            job.source_list()
+                .iter()
+                .any(|s| own_backup_core::drive_letter_of(s).map_or_else(|| same(s), |l| Some(l) == letter))
+        })
+        .map(|job| JobOfVolume {
+            name: job.name.clone(),
+            last_copy: last_copy(&job.id),
+            grows: job.scheme.method != "full",
+        })
+        .collect()
+}
+
+/// Runs on its battery now. A desktop, or an answer that does not come: no.
+pub fn on_battery() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+        let mut s = SYSTEM_POWER_STATUS::default();
+        // SAFETY: fills the structure it is given.
+        unsafe { GetSystemPowerStatus(&mut s) }.is_ok() && s.ACLineStatus == 0
+    }
+    #[cfg(not(windows))]
+    false
 }
 
 /// What a disk is (Windows: its bus and seek penalty); `None` elsewhere for
@@ -466,8 +710,12 @@ pub fn activity_record(
     started: chrono::DateTime<chrono::Utc>,
     result: &Result<LastScan, String>,
     cancelled: bool,
+    refresh: bool,
 ) -> own_backup_core::JobRun {
     let finished = chrono::Utc::now();
+    if refresh {
+        return refresh_record(volume, started, finished, result, cancelled);
+    }
     let (status, error, summary) = match result {
         Ok(last) => (
             if last.summary.status == "stopped" || cancelled {
@@ -499,6 +747,53 @@ pub fn activity_record(
             slow_file_bytes: summary.map_or(0, |s| s.slow_file_bytes),
             slow_bytes: summary.map_or(0, |s| s.slow_bytes),
             read_bytes: summary.map_or(0, |s| s.read_bytes),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// The activity record of a refresh: of all its parts, once it was stopped
+/// and continued. Data that did not match is an error, however it ended.
+fn refresh_record(
+    volume: &str,
+    started: chrono::DateTime<chrono::Utc>,
+    finished: chrono::DateTime<chrono::Utc>,
+    result: &Result<LastScan, String>,
+    cancelled: bool,
+) -> own_backup_core::JobRun {
+    let summary = result.as_ref().ok().and_then(|l| l.refresh.as_ref()).map(|r| &r.summary);
+    let damaged = summary.map_or(0, |s| s.damaged.len());
+    let (status, error) = match (result, summary) {
+        (Err(e), _) => ("error", e.clone()),
+        (_, Some(s)) if damaged > 0 => (
+            "error",
+            tr!("grpc_server.ssd_refresh_mismatch", files = s.damaged.join(", ")).into_owned(),
+        ),
+        (_, Some(s)) if s.status == "stopped" || cancelled => ("cancelled", String::new()),
+        _ => ("success", String::new()),
+    };
+    own_backup_core::JobRun {
+        operation: "ssd_refresh".into(),
+        id: uuid::Uuid::new_v4().to_string(),
+        job_name: volume.into(),
+        started_at: started.to_rfc3339(),
+        finished_at: finished.to_rfc3339(),
+        duration_secs: seconds(started, finished),
+        status: status.into(),
+        error,
+        ssd_refresh: Some(own_backup_core::SsdRefreshSummary {
+            mode: "refresh".into(),
+            volume: volume.into(),
+            slow_files: summary.map_or(0, |s| s.total_files as u64),
+            slow_file_bytes: summary.map_or(0, |s| s.total_bytes),
+            moved_files: summary.map_or(0, |s| s.moved_files as u64),
+            moved_bytes: summary.map_or(0, |s| s.moved_bytes),
+            before_mbps: summary.map_or(0.0, |s| s.before_mbps),
+            after_mbps: summary.map_or(0.0, |s| s.after_mbps),
+            kept_files: summary.map_or(0, |s| s.kept.values().sum::<usize>() as u64),
+            damaged_files: damaged as u64,
+            ..Default::default()
         }),
         ..Default::default()
     }
@@ -686,6 +981,7 @@ mod tests {
                 slow_files: 3,
                 ..Default::default()
             },
+            refresh: None,
         };
         write_atomic(&r.record_path("C:"), serde_json::to_string(&last).unwrap().as_bytes()).unwrap();
         assert_eq!(r.last("C:", Some(42)).unwrap().summary.slow_files, 3);
@@ -711,14 +1007,124 @@ mod tests {
                 slow_bytes: 5,
                 ..Default::default()
             },
+            refresh: None,
         });
-        let run = activity_record("C:", started, &ok, false);
+        let run = activity_record("C:", started, &ok, false, false);
         assert_eq!((run.operation.as_str(), run.status.as_str()), ("ssd_refresh", "success"));
         let s = run.ssd_refresh.unwrap();
         assert_eq!((s.mode.as_str(), s.files, s.slow_files, s.slow_bytes), ("scan", 10, 2, 5));
-        assert_eq!(activity_record("C:", started, &ok, true).status, "cancelled");
-        let failed = activity_record("C:", started, &Err("denied".into()), false);
+        assert_eq!(activity_record("C:", started, &ok, true, false).status, "cancelled");
+        let failed = activity_record("C:", started, &Err("denied".into()), false, false);
         assert_eq!((failed.status.as_str(), failed.error.as_str()), ("error", "denied"));
+    }
+
+    fn refreshed(summary: RefreshSummary) -> LastScan {
+        LastScan {
+            volume: "C:".into(),
+            volume_id: 1,
+            started_at: String::new(),
+            finished_at: String::new(),
+            duration_secs: 0.0,
+            report: String::new(),
+            summary: ScanSummary::default(),
+            refresh: Some(LastRefresh {
+                started_at: String::new(),
+                finished_at: String::new(),
+                duration_secs: 0.0,
+                log: String::new(),
+                under_way: false,
+                summary,
+            }),
+        }
+    }
+
+    #[test]
+    fn the_activity_says_what_the_refresh_did() {
+        let started = chrono::Utc::now();
+        let run = |summary, cancelled| {
+            activity_record("C:", started, &Ok(refreshed(summary)), cancelled, true)
+        };
+        let done = RefreshSummary {
+            status: "completed".into(),
+            total_files: 5,
+            moved_files: 3,
+            moved_bytes: 700,
+            before_mbps: 20.0,
+            after_mbps: 400.0,
+            kept: [("busy".to_string(), 1), ("fast".to_string(), 1)].into(),
+            ..Default::default()
+        };
+        let r = run(done.clone(), false);
+        assert_eq!(r.status, "success");
+        let s = r.ssd_refresh.unwrap();
+        assert_eq!((s.mode.as_str(), s.slow_files, s.moved_files, s.kept_files), ("refresh", 5, 3, 2));
+        assert_eq!((s.moved_bytes, s.after_mbps), (700, 400.0));
+        let stopped = RefreshSummary { status: "stopped".into(), ..done.clone() };
+        assert_eq!(run(stopped, true).status, "cancelled");
+        // Data that is not what it was is an error, and the file is named.
+        let bad = RefreshSummary {
+            status: "mismatch".into(),
+            damaged: vec!["C:\\a.bin".into()],
+            ..done
+        };
+        let r = run(bad, false);
+        assert_eq!((r.status.as_str(), r.ssd_refresh.unwrap().damaged_files), ("error", 1));
+        assert!(r.error.contains("C:\\a.bin"), "{}", r.error);
+    }
+
+    #[test]
+    fn a_refresh_the_service_died_in_is_summed_up_from_its_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Refresher::new(dir.path().to_path_buf());
+        let mut last = refreshed(RefreshSummary { status: "stopped".into(), ..Default::default() });
+        last.report = "C-1.csv".into();
+        let refresh = last.refresh.as_mut().unwrap();
+        (refresh.log, refresh.under_way) = ("C-1-refresh.csv".into(), true);
+        let header = "path,size,kind,extents,disk_bytes,read_ms,mbps,min_extent_mbps,slow,slow_bytes,confirmed,sha256,status,error";
+        let row = |path: &str| format!("{path},1000,normal,1,1000,1,20,20,1,1000,1,,OK,");
+        std::fs::write(dir.path().join("C-1.csv"), [header.into(), row("a"), row("b")].join("\n") + "\n").unwrap();
+        r.write_record(&last).unwrap();
+        let read = r.last("C:", None).unwrap();
+        let s = &read.refresh.as_ref().unwrap().summary;
+        assert_eq!((s.status.as_str(), s.done_files, s.total_files), ("stopped", 0, 2));
+        assert_eq!(r.work(&read).unwrap().files, 2);
+        // Over: nothing more to do before another check.
+        let mut done = read;
+        done.refresh.as_mut().unwrap().summary.status = "completed".into();
+        assert_eq!(r.work(&done).unwrap(), Work::default());
+    }
+
+    #[test]
+    fn a_check_from_before_the_refresh_existed_is_read() {
+        let last = refreshed(RefreshSummary { status: "stopped".into(), ..Default::default() });
+        assert!(last.refresh.as_ref().unwrap().unfinished());
+        let mut json = serde_json::to_value(&last).unwrap();
+        json.as_object_mut().unwrap().remove("refresh");
+        let old: LastScan = serde_json::from_value(json).unwrap();
+        assert!(old.refresh.is_none());
+    }
+
+    #[test]
+    fn the_jobs_of_a_volume_are_found_by_letter_and_by_place() {
+        let job = |name: &str, sources: &[&str], method: &str| {
+            let mut j = own_backup_core::Job {
+                id: name.into(),
+                name: name.into(),
+                sources: sources.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            };
+            j.scheme.method = method.into();
+            j
+        };
+        let jobs = [
+            job("letter", &["C:", "H:"], "incremental"),
+            job("guid", &["\\\\?\\Volume{h}\\"], "full"),
+            job("other", &["E:", "\\\\?\\Volume{x}\\"], "incremental"),
+        ];
+        let last = |id: &str| (id == "letter").then(|| "yesterday".to_string());
+        let found = jobs_of_volume("H:", &jobs, &last, &|s| s.contains("{h}"));
+        let found: Vec<_> = found.iter().map(|j| (j.name.as_str(), j.last_copy.as_deref(), j.grows)).collect();
+        assert_eq!(found, [("letter", Some("yesterday"), true), ("guid", None, false)]);
     }
 
     #[test]

@@ -80,3 +80,51 @@ fn enable_one(name: PCWSTR) -> windows::core::Result<bool> {
         Ok(!not_all_assigned)
     }
 }
+
+/// Run `f` on this thread as this process but without `SeRestorePrivilege`,
+/// which [`enable_backup_privileges`] turned on for all of it: with that
+/// privilege a file opens for writing whatever its rights say. Fails before
+/// `f` when it cannot be taken away.
+pub fn without_restore_privilege<T>(f: impl FnOnce() -> T) -> windows::core::Result<T> {
+    use windows::Win32::Security::{ImpersonateSelf, RevertToSelf, SecurityImpersonation};
+    use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            // SAFETY: ends what ImpersonateSelf began on this thread.
+            if let Err(e) = unsafe { RevertToSelf() } {
+                // Going on as the other token would be worse than ending.
+                tracing::error!(error = %e, "the thread keeps its restricted token");
+            }
+        }
+    }
+    // SAFETY: a copy of the process token for this thread alone; its handle
+    // is closed on every path.
+    let _back = unsafe {
+        ImpersonateSelf(SecurityImpersonation)?;
+        let back = Back;
+        let mut token = HANDLE::default();
+        OpenThreadToken(
+            GetCurrentThread(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            true,
+            &mut token,
+        )?;
+        let mut luid = LUID::default();
+        let done = LookupPrivilegeValueW(PCWSTR::null(), w!("SeRestorePrivilege"), &mut luid)
+            .and_then(|()| {
+                let off = TOKEN_PRIVILEGES {
+                    PrivilegeCount: 1,
+                    Privileges: [LUID_AND_ATTRIBUTES {
+                        Luid: luid,
+                        Attributes: Default::default(),
+                    }],
+                };
+                AdjustTokenPrivileges(token, false, Some(&off), 0, None, None)
+            });
+        let _ = CloseHandle(token);
+        done?;
+        back
+    };
+    Ok(f())
+}

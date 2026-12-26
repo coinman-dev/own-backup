@@ -9,7 +9,7 @@
       "before": "b0361c39e20938f277395442ac9e1630dccefb230bf5e01148028c8276076f3e"
     },
     "src/control.rs": {
-      "after": "0d664b9aff2d890f248213e3ffeb32845b90acc0ea4b59ea77f7dc3eaf0aa37a",
+      "after": "d028391fac32241334177db2cf36367ce6e5a6cbbec83f3e93596b1c77373fa4",
       "before": "bb746979f7f4e155622983b01be3a50f90953e8ba26aabba08288041bea262ea"
     },
     "src/csv.rs": {
@@ -17,7 +17,7 @@
       "before": "fbbadca3b64d6ac6b9404a2e5e95508c72260027a6090e043c048883fd653c61"
     },
     "src/gui_messages_tests.rs": {
-      "after": "1473f49f1b1f826815a250c3343b27492fd222ccc32d74fae8989335ceb3bae2",
+      "after": "7d0ad3ead9b986e869cd541ca656ffbdc5420c2eb676e74b1a1f04bbffd08b0b",
       "before": "7e8552cb9b25d9422b6846ed6afe4e335716093414f12ade9e33ba49ec521f44"
     },
     "src/progress.rs": {
@@ -25,20 +25,28 @@
       "before": "68518b3d3278efe68c161ccc186772b7708ab562e81fcf4141ca0e27128b3f5b"
     },
     "src/reader.rs": {
-      "after": "20207c9f777a7186a420bed159e9016144a51c063f1be0d305641c8385c42c6e",
+      "after": "6dda8bfcf9a89b84916c72000e625c274d029e5b51d2d0f72d368c870557e3bf",
       "before": "bec54ec4c5bfa3ea62a18e5e802e22ec2ed4651d27d36103ef693b92a225b043"
     },
+    "src/refresh.rs": {
+      "after": "05627c093306207d6afd036915d4cf993c90d9b3c228d95cb64bf2a3ccaf32b7",
+      "before": "67ade539726d7640c9073354dbe934b996ce2435e62cf0677d903ccaa86b2572"
+    },
     "src/refresh/file.rs": {
-      "after": "6e44a0fc9ba289fd2ab8b928415ff4603425cff0e9b5714db1112dc2ae5a184f",
+      "after": "df61312dda71748be7c2dc0b5c97649e3e48d2c9e5c3d11344290ba79ce3bffd",
       "before": "0a8d5cc93168a2a169999d67b1bda19970a314cf63d10a03fb7795c5019991a5"
     },
     "src/refresh/file_tests.rs": {
-      "after": "abcda35092f39e73c29fc1b42aa9158bf44c84d1fc7ebc5ecc681f3439e68162",
+      "after": "0b817decc684f6742751b4819b699df628a191bcad9803b1cf386f14d9a345c6",
       "before": "632f8702b1e444da0fd2ab2ffb1f66fb018a69f8b044ab7cae8765f2616f67dd"
     },
     "src/scan.rs": {
       "after": "2d5c4b703f5431a6ee2c4dbd8ad8dea475f3c74ca51f0a1d8d769b5d37036080",
       "before": "83b6ac04c1d59fbf6c665c51364afd876862711ae28a85d73a53e267ba227459"
+    },
+    "src/sys/linux.rs": {
+      "after": "1fcdf3fa20c9519f400fa7578c0ba234e959fa5fcb3be20a5c89d6433f2e1d1f",
+      "before": "56d060437361b48fb39181f5ef87d53ad557feb3cc295e58bda66bdfc4c9ad08"
     },
     "src/sys/unix.rs": {
       "after": "f8376112e115c0e3020f5964ba4f95636d507967eea20dde2ddb9ce6f3a3fa62",
@@ -49,7 +57,7 @@
       "before": "0b054b010c9df9c3779f9e4b71ea6415ca69c1aadac21450880b0b4456252e93"
     },
     "src/sys/windows/relocation.rs": {
-      "after": "556889f4f9e5b45ff424be34ff1f139b31639e126e8796abcfb3b882e771645f",
+      "after": "cf312df52ab222c1f4940a7ba6c2e7a84dae7137e6cc59a4bb4d80364aee9a96",
       "before": "2d62289a499f9437adf8aa4c6903fd48f3e49bcbe8ee611b75238c988c439a75"
     },
     "src/sys/windows/smart.rs": {

@@ -30,4 +30,4 @@ pub use traits::{Snapshot, SnapshotProvider};
 pub use linux::LinuxSnapshotProvider;
 
 #[cfg(target_os = "windows")]
-pub use vss_sync::VssSnapshotSession;
+pub use vss_sync::{count_shadow_copies, VssSnapshotSession};

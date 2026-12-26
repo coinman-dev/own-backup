@@ -81,8 +81,8 @@ for name, version in [("glib", "0.18.5"), ("glib-macros", "0.18.5"), ("gtk3-macr
 # for inline replacements: the recorded patch is applied in reverse instead.
 SSD_REFRESH_CHANGED = {"Cargo.toml", "src/common.rs", "src/control.rs", "src/csv.rs",
                        "src/gui_messages_tests.rs", "src/progress.rs", "src/reader.rs",
-                       "src/refresh/file.rs", "src/refresh/file_tests.rs", "src/scan.rs",
-                       "src/sys/unix.rs", "src/sys/windows/access.rs",
+                       "src/refresh.rs", "src/refresh/file.rs", "src/refresh/file_tests.rs", "src/scan.rs",
+                       "src/sys/linux.rs", "src/sys/unix.rs", "src/sys/windows/access.rs",
                        "src/sys/windows/relocation.rs", "src/sys/windows/smart.rs",
                        "src/verify.rs"}
 root = repo / "vendor" / "ssd-refresh"
@@ -98,7 +98,7 @@ assert set(changed) == SSD_REFRESH_CHANGED, "ssd-refresh: unexpected set of chan
 patch = (root / "OWN-BACKUP.patch").read_bytes()
 assert b"\r" not in patch, "ssd-refresh: the patch has CR bytes"
 headers = [line for line in patch.decode().split("\n") if line.startswith("diff --git ")]
-assert headers == [f"diff --git a/{f} b/{f}" for f in sorted(changed)], "ssd-refresh: the patch touches other files"
+assert sorted(headers) == sorted(f"diff --git a/{f} b/{f}" for f in changed), "ssd-refresh: the patch touches other files"
 assert b"\nnew file mode" not in patch and b"\ndeleted file mode" not in patch and b"\nrename " not in patch
 for file, original_hash in originals.items():
     data = (root / file).read_bytes()

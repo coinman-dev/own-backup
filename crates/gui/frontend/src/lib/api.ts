@@ -49,7 +49,7 @@ import type {
   CleanupNamedProfile,
   CleanupReport,
   SsdVolumeRow,
-  SsdLastScan,
+  SsdLastScan, SsdPreflight,
   SsdState,
   LinuxMediaDownload,
   ServiceStatus,
@@ -110,6 +110,8 @@ export const api = {
   ssdVolumes: () => invoke<SsdVolumeRow[]>('ssd_refresh', { op: { op: 'volumes' } }),
   ssdLast: (volume: string) => invoke<SsdLastScan | null>('ssd_refresh', { op: { op: 'last', volume } }),
   ssdScan: (volume: string) => invoke<SsdLastScan>('ssd_refresh', { op: { op: 'scan', volume } }),
+  ssdPreflight: (volume: string) => invoke<SsdPreflight>('ssd_refresh', { op: { op: 'preflight', volume } }),
+  ssdRefresh: (volume: string) => invoke<SsdLastScan>('ssd_refresh', { op: { op: 'refresh', volume } }),
   ssdCancel: () => invoke<unknown>('ssd_refresh', { op: { op: 'cancel' } }),
   ssdState: () => invoke<SsdState>('ssd_refresh', { op: { op: 'state' } }),
   /** The automatic cleanup's set, and saving it. */

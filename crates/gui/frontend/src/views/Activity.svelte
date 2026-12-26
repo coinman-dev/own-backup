@@ -240,7 +240,9 @@
                         ? m.act_cleanup_before({ job: r.job_name })
                         : m.act_cleanup_done())
                 : r.operation === 'ssd_refresh'
-                ? (r.status === 'success' ? m.act_ssd_done() : r.status === 'cancelled' ? m.act_ssd_cancelled() : m.act_ssd_failed())
+                ? (r.ssd_refresh?.mode === 'refresh'
+                  ? (r.status === 'success' ? m.act_ssd_moved() : r.status === 'cancelled' ? m.act_ssd_move_stopped() : m.act_ssd_move_failed())
+                  : r.status === 'success' ? m.act_ssd_done() : r.status === 'cancelled' ? m.act_ssd_cancelled() : m.act_ssd_failed())
                 : r.operation === 'verify'
                 ? (r.status === 'success' ? m.act_verify_done() : r.status === 'cancelled' ? m.act_verify_cancelled() : m.act_verify_failed())
                 : (r.status === 'success' ? m.act_backup_done() : r.skipped ? m.act_backup_skipped() : r.verify_cancelled ? m.act_backup_unverified() : r.interrupted ? m.act_backup_interrupted() : r.status === 'cancelled' ? m.act_backup_cancelled() : m.act_backup_failed())}
@@ -291,9 +293,17 @@
             {:else if r.operation === 'ssd_refresh' && r.ssd_refresh}
               {@const c = r.ssd_refresh}
               <div class="stats">
+                {#if c.mode === 'refresh'}
+                  <div><span class="k">{m.act_ssd_moved_files()}</span><span class="v">{c.moved_files} ({formatBytes(c.moved_bytes)})</span></div>
+                  {#if c.kept_files > 0}<div><span class="k">{m.act_ssd_kept()}</span><span class="v">{c.kept_files}</span></div>{/if}
+                  {#if c.moved_files > 0}
+                    <div><span class="k">{m.act_ssd_speed()}</span><span class="v">{Math.round(c.before_mbps)} → {m.ssd_speed({ speed: Math.round(c.after_mbps) })}</span></div>
+                  {/if}
+                {:else}
                 <div><span class="k">{m.act_ssd_files()}</span><span class="v">{c.files}</span></div>
                 <div><span class="k">{m.act_ssd_slow()}</span><span class="v">{c.slow_files}{#if c.slow_files > 0} ({formatBytes(c.slow_file_bytes)}){/if}</span></div>
                 <div><span class="k">{m.act_ssd_read()}</span><span class="v">{formatBytes(c.read_bytes)}</span></div>
+                {/if}
                 <div><span class="k">{m.act_time()}</span><span class="v">{formatDuration(r.duration_secs)}</span></div>
               </div>
             {:else if r.operation === 'verify'}
