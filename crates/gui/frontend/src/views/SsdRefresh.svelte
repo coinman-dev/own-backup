@@ -465,7 +465,11 @@
           {/if}
           {#if s.compressed_files > 0}
             {@const packed = { count: s.compressed_files, size: formatBytes(s.compressed_bytes) }}
-            <p class="muted small note">{packedStay ? m.ssd_compressed_linux(packed) : m.ssd_compressed_skip(packed)}</p>
+            {#if packedStay}
+              <p class="attention">{m.ssd_compressed_linux(packed)}</p>
+            {:else}
+              <p class="muted small note">{m.ssd_compressed_skip(packed)}</p>
+            {/if}
           {/if}
           <p class="muted small note">{m.ssd_sample_note()}</p>
         </div>
@@ -602,6 +606,7 @@
   .open-list.bad { color: var(--error-text); }
   .open-list span { font-size: 12px; font-weight: 400; color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px; }
   .open-list:hover span { text-decoration-thickness: 2px; }
+  .attention { font-size: 13px; font-weight: 600; color: var(--warning-text); margin: 12px 0 0; }
   .good { font-size: 13px; color: var(--success-text); margin: 12px 0 0; }
   .banner { padding: 10px 14px; font-size: 13px; border-radius: 8px; overflow-wrap: anywhere; margin-bottom: 10px; }
   .banner.err { color: var(--error-text); background: var(--error-soft); border: 1px solid var(--error-line); }
