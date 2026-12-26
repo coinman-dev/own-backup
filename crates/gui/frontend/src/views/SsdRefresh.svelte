@@ -61,8 +61,7 @@
     switch (p.stage) {
       case 'find': return m.ssd_stage_find();
       case 'read': return m.ssd_stage_read();
-      case 'settle': return m.ssd_stage_settle();
-      case 'recheck': return p.round >= 3 ? m.ssd_stage_after_wait() : m.ssd_stage_recheck({ round: p.round });
+      case 'recheck': return m.ssd_stage_recheck();
       default: return p.stage;
     }
   }
@@ -84,7 +83,7 @@
     if (!p) return '';
     const parts: string[] = [];
     if (p.stage === 'read') parts.push(m.ssd_count_check({ count: p.check }));
-    if (p.stage === 'recheck' || p.stage === 'settle') parts.push(m.ssd_count_slow({ count: p.slow }));
+    if (p.stage === 'recheck' || p.slow > 0) parts.push(m.ssd_count_slow({ count: p.slow }));
     if (p.errors > 0) parts.push(m.ssd_count_errors({ count: p.errors }));
     return parts.join(' · ');
   }
@@ -116,21 +115,13 @@
     return m.ssd_ready_hint({ volume: selectedRow.volume });
   }
 
-  /** Only step 3 tells which files are slow on every read; until it starts,
-   *  the legend says so instead of showing 0 bytes. */
-  const slowLater = $derived.by(() => {
-    if (!ssd.running || ssd.running.volume !== mapVolume) return false;
-    const stage = ssd.running.progress?.stage;
-    return stage !== 'recheck' && stage !== 'settle';
-  });
-
   const LEGEND = [
     { state: 0, token: '--map-free', label: m.ssd_legend_free, key: null },
     { state: 1, token: '--map-used', label: () => (ssd.running ? m.ssd_legend_used() : m.ssd_legend_unread()), key: 'used' },
     { state: 2, token: '--map-skipped', label: m.ssd_legend_skipped, key: 'skipped' },
     { state: 3, token: '--map-ok', label: m.ssd_legend_ok, key: 'ok' },
     { state: 4, token: '--map-check', label: m.ssd_legend_check, key: 'check' },
-    { state: 5, token: '--map-slow', label: () => (slowLater ? m.ssd_legend_slow_later() : m.ssd_legend_slow()), key: 'slow' },
+    { state: 5, token: '--map-slow', label: m.ssd_legend_slow, key: 'slow' },
   ] as const;
 
   // `ssdMap` is not reactive: `ssd.mapTick` says it changed.
@@ -272,7 +263,7 @@
             <span class="item">
               <i style:background={`var(${l.token})`}></i>
               {l.label()}
-              {#if l.key && totals && !(l.key === 'slow' && slowLater)}<span class="muted">{formatBytes(totals[l.key])}</span>{/if}
+              {#if l.key && totals}<span class="muted">{formatBytes(totals[l.key])}</span>{/if}
             </span>
           {/each}
           {#if ssd.running}

@@ -47,6 +47,8 @@ const RECHECK_BYTE: f64 = 1e-9;
 const RECHECK_TRUST: f64 = 10.0;
 /// The library starts round 2 this long after round 1 at the earliest.
 const RECHECK_GAP: f64 = 30.0;
+/// Pieces of large files are this long or longer (`scan::SAMPLE`).
+const LARGE_PIECE: u64 = 4 << 20;
 /// The shown number closes most of a difference in this many seconds; sooner
 /// at the start, where the estimate itself is still finding its place.
 const SMOOTH: f64 = 10.0;
@@ -181,6 +183,10 @@ pub struct Estimator<T> {
     compressed: (u64, u64),
     check_started: Option<f64>,
     stage_started: f64,
+    /// The large doubtful pieces of step 2: their bytes, and the seconds they
+    /// took. Step 3 reads them again, and on a slow disk just as slowly: on H:
+    /// two and a half minutes of sixteen.
+    doubtful: (f64, f64),
     /// What reading the slow files of this round of step 3 once more takes.
     again: f64,
     speed: f64,
@@ -211,6 +217,7 @@ impl<T: Eq + Hash> Estimator<T> {
             compressed: (0, 0),
             check_started: None,
             stage_started: 0.0,
+            doubtful: (0.0, 0.0),
             again: 0.0,
             speed: 0.0,
             speed_at: (0.0, 0),
@@ -278,6 +285,12 @@ impl<T: Eq + Hash> Estimator<T> {
                     b.mark = now;
                     let rate = if alone { &mut self.alone } else { &mut self.shared };
                     rate.add(now, memory, secs, bytes as f64);
+                }
+            }
+            DiskEvent::Read { stage: Stage::Read, extents, cut: false, .. } => {
+                for e in extents.iter().filter(|e| e.slow && e.bytes >= LARGE_PIECE) {
+                    self.doubtful.0 += e.bytes as f64;
+                    self.doubtful.1 += e.secs;
                 }
             }
             DiskEvent::FileDone { again } => {
@@ -360,11 +373,19 @@ impl<T: Eq + Hash> Estimator<T> {
     /// pace comes in waves and a round is short, so what is usual counts
     /// first; a disk that is slow indeed shows it soon enough.
     fn round_left(&self, running: f64) -> f64 {
-        let usual = |p: &ReadPlan| {
-            let bytes = (p.small_bytes + p.large_bytes) as f64;
-            (p.small_files + p.large_files) as f64 * RECHECK_FILE + bytes * RECHECK_BYTE
+        let byte = match self.doubtful {
+            (bytes, secs) if bytes > 0.0 => (secs / bytes).max(RECHECK_BYTE),
+            _ => RECHECK_BYTE,
         };
-        let behind = self.in_flight() as f64 * RECHECK_BYTE;
+        let usual = |p: &ReadPlan| {
+            let files = (p.small_files + p.large_files) as f64 * RECHECK_FILE;
+            files + p.small_bytes as f64 * RECHECK_BYTE + p.large_bytes as f64 * byte
+        };
+        let behind: f64 = self
+            .busy
+            .values()
+            .map(|b| b.arrived as f64 * if b.large { byte } else { RECHECK_BYTE })
+            .sum();
         let left = (usual(&self.left) - behind).max(0.0);
         let done = usual(&self.plan) - left;
         if running <= 0.0 || done <= 0.0 {
@@ -416,7 +437,7 @@ impl<T: Eq + Hash> Estimator<T> {
         }
         let files = listed as f64 * planned / done;
         let size = self.plan.small_bytes as f64 / self.plan.small_files.max(1) as f64;
-        files * (RECHECK_FILE + size * RECHECK_BYTE)
+        files * (RECHECK_FILE + size * RECHECK_BYTE) + self.doubtful.1 * planned / done
     }
 
     /// The numbers for one of the library's reports.
@@ -439,12 +460,13 @@ impl<T: Eq + Hash> Estimator<T> {
                 let planned = self.plan.small_files + self.plan.large_files;
                 self.again = u.slow as f64 / u.files_done.max(1) as f64 * planned as f64 * RECHECK_FILE;
                 let wait = match (u.round, u.slow) {
-                    (1, 1..) => (RECHECK_GAP - running - s).max(0.0),
+                    (1, 1..) if self.after_wait > 0.0 => (RECHECK_GAP - running - s).max(0.0),
                     (2, 1..) => self.after_wait,
                     _ => 0.0,
                 };
-                // Round 3 is the last; without a wait there is none.
-                if u.slow == 0 || u.round >= 3 || u.round == 2 && self.after_wait == 0.0 {
+                // Round 3 is the last; without a wait there is but one
+                // (`ScanOptions::once`).
+                if u.slow == 0 || u.round >= 3 || self.after_wait == 0.0 {
                     self.again = 0.0;
                 }
                 Some(s + wait + self.again)
@@ -738,6 +760,40 @@ mod tests {
     }
 
     #[test]
+    fn slow_pieces_are_read_a_second_time_as_slowly() {
+        use ssd_refresh::common::Layout;
+        use ssd_refresh::reader::ExtentTiming;
+        let mut e = Estimator::new(Duration::ZERO);
+        let mut plan = ReadPlan { lanes: 1, ..Default::default() };
+        (0..10).for_each(|_| plan.read(100 * MB, true));
+        e.event(0, 0.0, &DiskEvent::Planned { stage: Stage::Read, plan });
+        let slow = ExtentTiming { bytes: 4 << 20, secs: 0.2, slow: true, ..Default::default() };
+        let layout = Layout::default();
+        for i in 0..5 {
+            let at = f64::from(i);
+            e.event(0, at, &DiskEvent::FileStarted { bytes: Some(100 * MB), large: true });
+            e.event(0, at + 1.0, &DiskEvent::Arrived { bytes: 100 * MB });
+            let read = |cut| DiskEvent::Read {
+                stage: Stage::Read,
+                extents: std::slice::from_ref(&slow),
+                layout: &layout,
+                cut,
+            };
+            e.event(0, at + 1.0, &read(false));
+            e.event(0, at + 1.0, &read(true)); // decided: not read again
+            e.event(0, at + 1.0, &DiskEvent::FileDone { again: false });
+        }
+        // A second so far, and as much for the other half of the files.
+        let ahead = e.recheck_ahead(5);
+        assert!((2.0..2.2).contains(&ahead), "{ahead}");
+        let mut plan = ReadPlan { lanes: 1, ..Default::default() };
+        (0..10).for_each(|_| plan.read(4 << 20, true));
+        e.event(0, 10.0, &DiskEvent::Planned { stage: Stage::Recheck, plan });
+        let left = e.round_left(0.0);
+        assert!((2.0..2.1).contains(&left), "{left}");
+    }
+
+    #[test]
     fn packed_files_are_foretold_by_what_came_of_them() {
         // Ten files of 100 MB of which NTFS keeps 40 on the disk, a second
         // each: the plan knows only the hundred.
@@ -829,6 +885,20 @@ mod tests {
                     "S" => {
                         let bytes = f[3].parse().ok();
                         e.event(n(2), now, &DiskEvent::FileStarted { bytes, large: f[4] == "true" });
+                    }
+                    "R" => {
+                        let slow = ssd_refresh::reader::ExtentTiming {
+                            bytes: n(3),
+                            secs: f[4].parse().unwrap(),
+                            slow: true,
+                            ..Default::default()
+                        };
+                        e.event(n(2), now, &DiskEvent::Read {
+                            stage: Stage::Read,
+                            extents: &[slow],
+                            layout: &Default::default(),
+                            cut: false,
+                        });
                     }
                     "A" => e.event(n(2), now, &DiskEvent::Arrived { bytes: n(3) }),
                     "D" => e.event(n(2), now, &DiskEvent::FileDone { again: f.get(3) == Some(&"true") }),

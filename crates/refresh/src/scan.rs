@@ -1,9 +1,9 @@
 //! The speed check: `ssd_refresh::scan::run` over a volume, read-only.
 //!
 //! The settings are those of ssd-refresh's own window (8 files read at a
-//! time, 100 MB/s, the default extra time, round 3 after 60 s, no hashes),
-//! but for two: the reads have normal priority, and large files are read in
-//! pieces ([`SAMPLE`]).
+//! time, 100 MB/s, the default extra time, no hashes), but for three: the
+//! reads have normal priority, large files are read in pieces ([`SAMPLE`]),
+//! and only doubtful pieces are read a second time (`ScanOptions::once`).
 //! The library's messages are English prose and go to the service log; the
 //! window is built from the numbers ([`Progress`], [`ScanSummary`]) and says
 //! them in its own words.
@@ -36,9 +36,15 @@ const LARGE_LEAD: Duration = Duration::from_millis(1500);
 /// time. They even find more than reading everything does: the library times
 /// each continuous part as one, and 200 slow MB in 10 GB vanish in the
 /// average. 4 MiB is the least it judges alone.
+///
+/// Three slow pieces and a second of slow reading decide: the file is slow
+/// and will be rewritten whole, reading on would tell nothing more. On the
+/// owner's old SATA SSD (H:, 2026-12-26: 793 of 977 files slow, 19 MB/s)
+/// step 2 took 1 h 35 min and the repeats of the library three times that.
 const SAMPLE: Sample = Sample {
     piece: 4 << 20,
     every: 32 << 20,
+    enough: Some((3, Duration::from_secs(1))),
 };
 
 /// How the check reads.
@@ -48,8 +54,6 @@ pub struct Settings {
     pub threshold_mbps: f64,
     /// Files read at the same time in step 2.
     pub parallel: usize,
-    /// The wait before round 3 of step 3; zero: no round 3.
-    pub after_wait: Duration,
 }
 
 impl Default for Settings {
@@ -57,7 +61,6 @@ impl Default for Settings {
         Settings {
             threshold_mbps: ReadOptions::default().threshold_mbps,
             parallel: 8,
-            after_wait: ssd_refresh::scan::DEFAULT_AFTER_WAIT,
         }
     }
 }
@@ -82,7 +85,7 @@ pub struct Progress {
     pub eta_secs: Option<u64>,
     /// Of the whole check, for the bar.
     pub percent: Option<f64>,
-    /// Step 2: files on the check list so far. Step 3: slow so far.
+    /// `check`: files with doubtful places so far; `slow`: slow ones, in this step.
     pub check: u64,
     pub slow: u64,
     pub errors: u64,
@@ -277,7 +280,8 @@ fn options(root: &Path, report: &Path, settings: &Settings) -> ScanOptions {
             sample: Some(SAMPLE),
             ..ReadOptions::default()
         },
-        after_wait: settings.after_wait,
+        after_wait: Duration::ZERO,
+        once: true,
         large_lead: LARGE_LEAD,
         mixed_order: true,
         // The service may read the volume; a program without administrator
@@ -310,7 +314,7 @@ pub fn run(
         }
     }));
     let start = Instant::now();
-    let estimate = Arc::new(Mutex::new(Estimator::new(settings.after_wait)));
+    let estimate = Arc::new(Mutex::new(Estimator::new(Duration::ZERO)));
     {
         let estimate = estimate.clone();
         ctl.set_progress_reporter(Arc::new(move |u: ProgressUpdate| {
@@ -323,6 +327,10 @@ pub fn run(
         let weak = Arc::downgrade(&ctl);
         ctl.set_disk_observer(Arc::new(move |event: &DiskEvent<'_>| {
             let thread = std::thread::current().id();
+            if matches!(event, DiskEvent::Read { .. }) {
+                let mut e = estimate.lock().unwrap();
+                e.event(thread, start.elapsed().as_secs_f64(), event);
+            }
             match event {
                 DiskEvent::ReadStarted { .. }
                 | DiskEvent::Read { .. }
@@ -434,10 +442,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
         let map = Arc::new(Mutex::new(DiskMap::new(1 << 40)));
-        let settings = Settings {
-            after_wait: Duration::ZERO,
-            ..Settings::default()
-        };
+        let settings = Settings::default();
         let summary = run(
             &data,
             &report,
@@ -573,10 +578,7 @@ mod tests {
             println!("noise.bin: the volume has its data in {} places", places.extents.len());
         }
         let map = Arc::new(Mutex::new(DiskMap::new(vol.total_bytes)));
-        let settings = Settings {
-            after_wait: Duration::ZERO,
-            ..Settings::default()
-        };
+        let settings = Settings::default();
         let report = dir.with_extension("csv");
         let s = run(&dir, &report, &settings, &|| false, Some(map.clone()), Arc::new(|_| {})).unwrap();
         let t = map.lock().unwrap().snapshot().totals;
@@ -634,6 +636,11 @@ mod tests {
                 DiskEvent::FileStarted { bytes, large } => {
                     writeln!(text, "S {now:.6} {lane} {} {large}", bytes.map_or(-1, |b| b as i64))
                 }
+                // The doubtful large pieces of step 2.
+                DiskEvent::Read { stage: Stage::Read, extents, cut: false, .. } => extents
+                    .iter()
+                    .filter(|e| e.slow && e.bytes >= SAMPLE.piece)
+                    .try_for_each(|e| writeln!(text, "R {now:.6} {lane} {} {:.6}", e.bytes, e.secs)),
                 DiskEvent::Arrived { bytes } => writeln!(text, "A {now:.6} {lane} {bytes}"),
                 DiskEvent::FileDone { again } => writeln!(text, "D {now:.6} {lane} {again}"),
                 _ => Ok(()),

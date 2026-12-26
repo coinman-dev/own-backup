@@ -47,9 +47,10 @@ pub enum Cell {
     Skipped = 2,
     /// Read, at normal speed.
     Ok = 3,
-    /// Read slowly once: on the check list, read again in step 3.
+    /// Read slowly, but too little to be sure: on the check list, these
+    /// pieces are read again in step 3.
     Check = 4,
-    /// Slow in every read: a file to refresh.
+    /// Slow: of a file to refresh.
     Slow = 5,
     /// Moved by a refresh: the new place of a file.
     Moved = 6,
@@ -204,9 +205,9 @@ impl DiskMap {
                 let cells = self.cells_of(layout);
                 self.current.insert(thread, cells);
             }
-            DiskEvent::Read { stage, extents, layout } => {
+            DiskEvent::Read { stage, extents, layout, cut } => {
                 self.current.remove(&thread);
-                let pieces: Vec<(u64, u64, bool)> = places(layout, extents)
+                let pieces: Vec<(u64, u64, bool)> = places(layout, extents, cut)
                     .iter()
                     .map(|p| (p.physical, p.bytes, p.slow))
                     .collect();
@@ -215,13 +216,16 @@ impl DiskMap {
                 };
                 match stage {
                     Stage::Read => {
-                        let slow = pieces.iter().any(|p| p.2);
+                        // A file cut off is slow, that is decided; it is not
+                        // read again.
+                        let slow = !cut && pieces.iter().any(|p| p.2);
+                        let slow_state = if cut { Cell::Slow } else { Cell::Check };
                         let pieces: Vec<Piece> = pieces
                             .iter()
                             .map(|&(start, len, is_slow)| Piece {
                                 start,
                                 len,
-                                state: if is_slow { Cell::Check } else { Cell::Ok },
+                                state: if is_slow { slow_state } else { Cell::Ok },
                             })
                             .collect();
                         self.apply(&pieces, true);
@@ -496,6 +500,7 @@ mod tests {
             stage,
             extents: &extents,
             layout: &layout,
+            cut: false,
         };
         map.event(std::thread::current().id(), round, &event);
     }
@@ -601,12 +606,26 @@ mod tests {
             stage: Stage::Read,
             extents: &extents,
             layout: &l,
+            cut: false,
         };
         map.event(std::thread::current().id(), 0, &event);
         let t = map.snapshot().totals;
         assert_eq!((t.ok, t.check), (20 * MIB, 20 * MIB));
         assert_eq!(&map.snapshot().cells[7..10], "033");
         assert_eq!(&map.snapshot().cells[27..29], "34");
+
+        // Cut off after its second piece: slow to its end.
+        let mut map = DiskMap::with_cells(64 * MIB, 64);
+        extents[1].offset = 16 * MIB;
+        let event = DiskEvent::Read {
+            stage: Stage::Read,
+            extents: &extents,
+            layout: &l,
+            cut: true,
+        };
+        map.event(std::thread::current().id(), 0, &event);
+        let t = map.snapshot().totals;
+        assert_eq!((t.ok, t.check, t.slow), (10 * MIB, 0, 30 * MIB));
     }
 
     #[test]

@@ -264,6 +264,7 @@ impl FileOps for Mock {
         let result = ReadResult {
             cached: self.fault == Fault::Cached,
             source: None,
+            cut: false,
             file_bytes: if self.fault == Fault::PartialBaseline
                 || (post && self.fault == Fault::PostPartial)
             {

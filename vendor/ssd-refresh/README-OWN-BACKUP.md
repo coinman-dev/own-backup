@@ -87,9 +87,15 @@ Changes (2026-12-25):
   `flock` of the previous writer outlives its close while a parallel test
   spawns a process (the child holds the open file description until exec),
   and the test failed at random.
+- `src/scan.rs`, `src/reader.rs`, `src/control.rs`: `ScanOptions::once` and
+  `Sample::enough` — a file of which enough pieces are slow is decided and read
+  no further; step 3 has one round without waits and reads only the slow
+  pieces of the other files on the check list (`ReadOptions::only`). A stop
+  keeps what is decided. On a slow SATA SSD (793 of 977 files) the rounds of
+  upstream would have taken about three times as long as step 2 (1 h 35 min).
 - Tests for the observer in `src/control.rs`, `src/progress.rs`,
-  `src/reader.rs` and `src/refresh/file_tests.rs`; the new field in
-  `src/gui_messages_tests.rs`.
+  `src/reader.rs` and `src/refresh/file_tests.rs`; the new fields in
+  `src/gui_messages_tests.rs` and in a test of `src/verify.rs`.
 
 Review notes (2026-12-25, `.ai/PLAN.md`, section 6в): the Windows code paths
 were read in full; the upstream VHDX safety test passed on the owner's

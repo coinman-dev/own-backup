@@ -811,10 +811,7 @@ mod tests {
             own_backup_refresh::scan::volume_map(Path::new(&format!("{letter}:\\"))).unwrap(),
         ));
         let report = out.join(format!("probe-{}.csv", std::process::id()));
-        let settings = Settings {
-            after_wait: std::time::Duration::from_secs(2),
-            ..Settings::default()
-        };
+        let settings = Settings::default();
         let changes = Arc::new(Mutex::new(0usize));
         let on_progress = {
             let (map, changes) = (map.clone(), changes.clone());

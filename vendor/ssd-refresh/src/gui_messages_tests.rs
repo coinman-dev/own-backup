@@ -77,6 +77,7 @@ fn scan_options(root: &Path, out: PathBuf) -> scan::ScanOptions {
         large_lead: Duration::ZERO,
         mixed_order: true,
         compressed: false,
+        once: false,
     }
 }
 

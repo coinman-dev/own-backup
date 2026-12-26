@@ -1120,6 +1120,7 @@ mod read_contract_tests {
             let result = super::complete_read(super::ReadResult {
                 cached: false,
                 source: None,
+                cut: false,
                 file_bytes: 0,
                 disk_bytes: 0,
                 disk_secs: 0.0,

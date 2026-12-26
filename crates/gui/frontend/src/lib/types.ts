@@ -1583,7 +1583,7 @@ export interface SsdProgress {
   eta_secs: number | null;
   /** Of the whole check. */
   percent: number | null;
-  /** Step 2: files on the check list so far. Step 3: slow so far. */
+  /** `check`: files with doubtful places so far; `slow`: slow ones, in this step. */
   check: number;
   slow: number;
   errors: number;

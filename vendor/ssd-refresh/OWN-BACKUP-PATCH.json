@@ -9,7 +9,7 @@
       "before": "b0361c39e20938f277395442ac9e1630dccefb230bf5e01148028c8276076f3e"
     },
     "src/control.rs": {
-      "after": "336beffee70122f856f2bf58002bf6bd1e98d5f1f9053be058e0a7133bfb63ce",
+      "after": "0d664b9aff2d890f248213e3ffeb32845b90acc0ea4b59ea77f7dc3eaf0aa37a",
       "before": "bb746979f7f4e155622983b01be3a50f90953e8ba26aabba08288041bea262ea"
     },
     "src/csv.rs": {
@@ -17,7 +17,7 @@
       "before": "fbbadca3b64d6ac6b9404a2e5e95508c72260027a6090e043c048883fd653c61"
     },
     "src/gui_messages_tests.rs": {
-      "after": "0a23935b106a257588867fd620af4840edb434cdf1c30260715998c4cc2c9105",
+      "after": "1473f49f1b1f826815a250c3343b27492fd222ccc32d74fae8989335ceb3bae2",
       "before": "7e8552cb9b25d9422b6846ed6afe4e335716093414f12ade9e33ba49ec521f44"
     },
     "src/progress.rs": {
@@ -25,7 +25,7 @@
       "before": "68518b3d3278efe68c161ccc186772b7708ab562e81fcf4141ca0e27128b3f5b"
     },
     "src/reader.rs": {
-      "after": "691bf81cd5488bc2ca1cb4d0b12e63f6c555ca37bb22132ef971e0ad68b6bea3",
+      "after": "20207c9f777a7186a420bed159e9016144a51c063f1be0d305641c8385c42c6e",
       "before": "bec54ec4c5bfa3ea62a18e5e802e22ec2ed4651d27d36103ef693b92a225b043"
     },
     "src/refresh/file.rs": {
@@ -33,11 +33,11 @@
       "before": "0a8d5cc93168a2a169999d67b1bda19970a314cf63d10a03fb7795c5019991a5"
     },
     "src/refresh/file_tests.rs": {
-      "after": "6e27b72688cd6f523fe783bc0b4670125354db3172006f80f7ac92af76cd0652",
+      "after": "abcda35092f39e73c29fc1b42aa9158bf44c84d1fc7ebc5ecc681f3439e68162",
       "before": "632f8702b1e444da0fd2ab2ffb1f66fb018a69f8b044ab7cae8765f2616f67dd"
     },
     "src/scan.rs": {
-      "after": "830d870f19c30ea8c990c9d63394aaca8f4db1508cecec623c01a512d1c52ec7",
+      "after": "2d5c4b703f5431a6ee2c4dbd8ad8dea475f3c74ca51f0a1d8d769b5d37036080",
       "before": "83b6ac04c1d59fbf6c665c51364afd876862711ae28a85d73a53e267ba227459"
     },
     "src/sys/unix.rs": {
@@ -55,6 +55,10 @@
     "src/sys/windows/smart.rs": {
       "after": "810fa81237b8b7f949c235d2b1349ea7ea0ca2c640f1f17433cf55222b664f6b",
       "before": "8f09192efcef0d123ceb0038fee27f8eb2ca0fa9e46458e4da95b566bcf1f821"
+    },
+    "src/verify.rs": {
+      "after": "58462462a2aee0ff3ff55a404050b80298c64ad27a2bc81346964fab67f15e81",
+      "before": "c7cba43dbb85b5e93d2b16760dbaab030fc29141c15a20dde5d45c4055d0b316"
     }
   },
   "crate": "ssd-refresh",

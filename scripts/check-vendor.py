@@ -83,7 +83,8 @@ SSD_REFRESH_CHANGED = {"Cargo.toml", "src/common.rs", "src/control.rs", "src/csv
                        "src/gui_messages_tests.rs", "src/progress.rs", "src/reader.rs",
                        "src/refresh/file.rs", "src/refresh/file_tests.rs", "src/scan.rs",
                        "src/sys/unix.rs", "src/sys/windows/access.rs",
-                       "src/sys/windows/relocation.rs", "src/sys/windows/smart.rs"}
+                       "src/sys/windows/relocation.rs", "src/sys/windows/smart.rs",
+                       "src/verify.rs"}
 root = repo / "vendor" / "ssd-refresh"
 manifest = json.loads((root / "OWN-BACKUP-PATCH.json").read_text())
 assert manifest["crate"] == "ssd-refresh" and manifest["version"] == "1.2.1"

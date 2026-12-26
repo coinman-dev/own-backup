@@ -127,7 +127,7 @@ index 75dc9c9cfdd4183224bfbf4e51a5d39ab6392ef6..abee01ed21635b4bcdf5b7cfd4e7ec1d
  pub enum SmartStatus {
      Healthy,
 diff --git a/src/control.rs b/src/control.rs
-index e001e99c4e5923e079d0b267e2e35c4bdc592571..5c5e242d0598b23294fc9b46639c393b670eccc6 100644
+index e001e99c4e5923e079d0b267e2e35c4bdc592571..5353f2b134fcf4915a02aa90a0a5c5c4a0675c1a 100644
 --- a/src/control.rs
 +++ b/src/control.rs
 @@ -5,9 +5,11 @@
@@ -143,7 +143,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..5c5e242d0598b23294fc9b46639c393b
  use std::sync::{Arc, Mutex};
  use std::time::{Duration, Instant};
  
-@@ -74,6 +76,94 @@ pub struct ProgressUpdate {
+@@ -74,6 +76,96 @@ pub struct ProgressUpdate {
  
  pub type ProgressReporter = Arc<dyn Fn(ProgressUpdate) + Send + Sync>;
  
@@ -159,6 +159,8 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..5c5e242d0598b23294fc9b46639c393b
 +        stage: Stage,
 +        extents: &'a [ExtentTiming],
 +        layout: &'a Layout,
++        /// The rest of the file was not read: enough of it was slow (`Sample::enough`).
++        cut: bool,
 +    },
 +    /// Refresh moved data of one file, fully or in part: its places before and after the move.
 +    Moved {
@@ -238,7 +240,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..5c5e242d0598b23294fc9b46639c393b
  pub struct Control {
      key_paused: AtomicBool,
      stop: AtomicBool,
-@@ -85,6 +175,9 @@ pub struct Control {
+@@ -85,6 +177,9 @@ pub struct Control {
      reporter: Mutex<Option<ProgressReporter>>,
      confirmer: Mutex<Option<Confirmer>>,
      cli: AtomicBool,
@@ -248,7 +250,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..5c5e242d0598b23294fc9b46639c393b
  }
  
  impl Control {
-@@ -100,9 +193,50 @@ impl Control {
+@@ -100,9 +195,50 @@ impl Control {
              reporter: Mutex::new(None),
              confirmer: Mutex::new(None),
              cli: AtomicBool::new(false),
@@ -299,7 +301,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..5c5e242d0598b23294fc9b46639c393b
      /// The command line calls this. Then `cli_note` shows its text.
      pub fn set_cli(&self) {
          self.cli.store(true, Ordering::Relaxed);
-@@ -204,6 +338,55 @@ mod tests {
+@@ -204,6 +340,56 @@ mod tests {
          lines
      }
  
@@ -344,6 +346,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..5c5e242d0598b23294fc9b46639c393b
 +            stage: ctl.stage(),
 +            extents: &[ExtentTiming::default()],
 +            layout: &layout,
++            cut: false,
 +        });
 +        ctl.disk_event(&DiskEvent::Moved {
 +            before: &layout,
@@ -383,16 +386,17 @@ index 92110838087c3f1d0aa596e6c6b1cbf3a34e4f56..38d3b818c59e8c90b8b3656343bb424c
              drop(writer);
              let text = std::fs::read_to_string(&path).unwrap();
 diff --git a/src/gui_messages_tests.rs b/src/gui_messages_tests.rs
-index 8c56c8d59dda8807d2e03318a1db659b4a956943..96920197d7d37c6da21f782580537447ab111bfa 100644
+index 8c56c8d59dda8807d2e03318a1db659b4a956943..0590ed1a4ef9d34653f7e0ae3dc7165439f0f264 100644
 --- a/src/gui_messages_tests.rs
 +++ b/src/gui_messages_tests.rs
-@@ -74,6 +74,9 @@ fn scan_options(root: &Path, out: PathBuf) -> scan::ScanOptions {
+@@ -74,6 +74,10 @@ fn scan_options(root: &Path, out: PathBuf) -> scan::ScanOptions {
              ..ReadOptions::default()
          },
          after_wait: Duration::ZERO,
 +        large_lead: Duration::ZERO,
 +        mixed_order: true,
 +        compressed: false,
++        once: false,
      }
  }
  
@@ -466,7 +470,7 @@ index 1d171683e64ee8df3d9f49f4afd533ec226ff272..53ac16035a4d00cc8a27bf2e20b780a9
      fn eta_uses_bytes_when_total_is_known() {
          // 25% of the bytes in 10 s: 30 s are left.
 diff --git a/src/reader.rs b/src/reader.rs
-index 4609b4d01d742bfa4f688beacd09b7decd488e83..ec691ae22e6280bd084ca799bd3c4674f0c82088 100644
+index 4609b4d01d742bfa4f688beacd09b7decd488e83..d101d388472dce0d79c2fcd70fcef29986c0aac2 100644
 --- a/src/reader.rs
 +++ b/src/reader.rs
 @@ -2,7 +2,7 @@
@@ -478,13 +482,16 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..ec691ae22e6280bd084ca799bd3c4674
  use crate::sys::IoQueue;
  use crate::sys::ReadHandle;
  use sha2::{Digest, Sha256};
-@@ -25,6 +25,48 @@ pub struct ReadOptions {
+@@ -25,6 +25,55 @@ pub struct ReadOptions {
      /// Priority of re-checks and of the before/after reads of refresh. VeryLow is throttled by the
      /// system and gives misleading timings.
      pub measure_priority: Priority,
 +    /// Own Backup: judge a file by pieces spread over its whole length. `None` = read all of it
 +    /// and time each extent as one piece, as upstream.
 +    pub sample: Option<Sample>,
++    /// Own Backup: read only the pieces at these offsets in the file, of those that would be
++    /// read. For a second read of the slow ones (`ReadResult::keep_faster_pieces`).
++    pub only: Option<Vec<u64>>,
 +}
 +
 +/// Own Backup: which pieces of a file are read. Each continuous part of the file on the disk
@@ -500,6 +507,10 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..ec691ae22e6280bd084ca799bd3c4674
 +    pub piece: u64,
 +    /// The distance between the starts of two pieces, a multiple of 4096.
 +    pub every: u64,
++    /// Read no more of a file once this many of its pieces are slow, and they took this long
++    /// together: it is slow, and a refresh rewrites all of it. The time keeps a short moment
++    /// when other programs use the disk from deciding.
++    pub enough: Option<(u32, Duration)>,
 +}
 +
 +impl Sample {
@@ -527,15 +538,16 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..ec691ae22e6280bd084ca799bd3c4674
  }
  
  impl Default for ReadOptions {
-@@ -36,6 +78,7 @@ impl Default for ReadOptions {
+@@ -36,6 +85,8 @@ impl Default for ReadOptions {
              allowance_ms: 2.0,
              io_priority: Priority::VeryLow,
              measure_priority: Priority::Normal,
 +            sample: None,
++            only: None,
          }
      }
  }
-@@ -71,6 +114,7 @@ pub struct ReadResult {
+@@ -71,11 +122,14 @@ pub struct ReadResult {
      pub source: Option<ReadSource>,
      pub disk_bytes: u64,
      /// File bytes read, including holes but excluding alignment padding.
@@ -543,21 +555,45 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..ec691ae22e6280bd084ca799bd3c4674
      pub file_bytes: u64,
      pub disk_secs: f64,
      pub short_read: bool,
-@@ -97,6 +141,11 @@ impl ReadResult {
+     pub sha256: Option<[u8; 32]>,
+     pub extents: Vec<ExtentTiming>,
++    /// Own Backup: enough of it was slow, the rest was not read (`Sample::enough`).
++    pub cut: bool,
+ }
+ 
+ #[derive(Clone, Debug, PartialEq, Eq)]
+@@ -97,6 +151,11 @@ impl ReadResult {
          self.extents.iter().any(|e| e.slow)
      }
      pub fn slow_bytes(&self) -> u64 {
 +        // Own Backup: of a sampled file, all that its slow pieces stand for.
 +        if let Some(source) = self.source.as_ref().filter(|s| s.layout.known) {
-+            let spans = places(&source.layout, &self.extents);
++            let spans = places(&source.layout, &self.extents, self.cut);
 +            return spans.iter().filter(|p| p.slow).map(|p| p.bytes).sum();
 +        }
          self.extents
              .iter()
              .filter(|e| e.slow)
-@@ -148,6 +197,11 @@ impl ReadResult {
+@@ -147,7 +206,28 @@ impl ReadResult {
+         mark_slow(&mut self.extents, opt);
      }
  
++    /// Own Backup: takes over what a second read of some pieces of the same file found: of each
++    /// piece the faster time, and the verdict anew.
++    pub fn keep_faster_pieces(&mut self, other: &ReadResult, opt: &ReadOptions) {
++        let mut again = other.extents.iter().peekable();
++        for e in &mut self.extents {
++            while again.next_if(|a| a.offset < e.offset).is_some() {}
++            if let Some(a) = again.next_if(|a| a.offset == e.offset && a.bytes == e.bytes) {
++                if a.secs < e.secs {
++                    self.disk_secs += a.secs - e.secs;
++                    *e = a.clone();
++                }
++            }
++        }
++        mark_slow(&mut self.extents, opt);
++    }
++
      pub fn complete_read(&self, size: u64) -> io::Result<()> {
 +        // Own Backup: data read from the volume has its own size, not that of the file.
 +        let size = match &self.source {
@@ -567,7 +603,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..ec691ae22e6280bd084ca799bd3c4674
          if self.short_read || self.file_bytes != size {
              return Err(io::Error::new(
                  io::ErrorKind::UnexpectedEof,
-@@ -297,19 +351,47 @@ pub fn read_file(
+@@ -297,19 +377,52 @@ pub fn read_file(
  ) -> io::Result<ReadResult> {
      // Cached reads can check data, but cannot measure disk speed.
      let measure = measure && !f.cached;
@@ -601,11 +637,16 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..ec691ae22e6280bd084ca799bd3c4674
 +    let sample = opt.sample.filter(|_| measure && !hash && layout.known);
 +    let runs = layout.on_volume.then(|| layout.runs());
 +    let parts = runs.as_ref().unwrap_or(layout);
-+    let segs = match sample {
++    let mut segs = match sample {
 +        Some(sample) => sample_segments(parts, end, sample, &mut res),
 +        None => build_segments(parts, end, measure, &mut res),
 +    };
-+    if sample.is_some() {
++    if let Some(only) = &opt.only {
++        segs.retain(|s| s.extent.is_some() && only.contains(&s.offset));
++        res.extents.retain(|e| only.contains(&e.offset));
++        segs.iter_mut().enumerate().for_each(|(i, s)| s.extent = Some(i));
++    }
++    if sample.is_some() || opt.only.is_some() {
 +        let inside = |s: &Seg| (s.offset + s.len).min(size) - s.offset.min(size);
 +        res.file_bytes = size - segs.iter().map(inside).sum::<u64>();
 +    }
@@ -620,7 +661,17 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..ec691ae22e6280bd084ca799bd3c4674
  
      let chunk = opt.chunk as u64;
      let mut chunks = Vec::new();
-@@ -368,7 +450,12 @@ pub fn read_file(
+@@ -344,6 +457,9 @@ pub fn read_file(
+     let mut done = 0usize;
+     let mut inflight = 0usize;
+     let mut err: Option<io::Error> = None;
++    // Own Backup: see `Sample::enough`.
++    let enough = sample.and_then(|s| s.enough);
++    let (mut slow_pieces, mut slow_time) = (0, Duration::ZERO);
+ 
+     while done < chunks.len() {
+         // keep the queue full
+@@ -368,7 +484,12 @@ pub fn read_file(
              if let Some(e) = c.extent {
                  first_issue[e].get_or_insert(now);
              }
@@ -634,7 +685,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..ec691ae22e6280bd084ca799bd3c4674
                  Ok(()) => {
                      inflight += 1;
                      next += 1;
-@@ -402,6 +489,11 @@ pub fn read_file(
+@@ -402,6 +523,11 @@ pub fn read_file(
              if let Some(e) = c.extent {
                  last_done[e] = Some(last_done[e].map_or(ts, |t| t.max(ts)));
                  res.disk_bytes += (n as u64).min(c.len);
@@ -646,22 +697,54 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..ec691ae22e6280bd084ca799bd3c4674
              }
              if c.offset < size {
                  let want = c.len.min(size - c.offset);
-@@ -435,6 +527,14 @@ pub fn read_file(
+@@ -418,6 +544,29 @@ pub fn read_file(
+         if err.is_some() && inflight == 0 {
+             break;
+         }
++        // An extent ends before the next one starts, so here one is complete.
++        if let (Some((pieces, time)), true) = (enough, done == next && next < chunks.len()) {
++            let e = chunks[done - 1].extent;
++            if let Some(e) = e.filter(|_| e != chunks[next].extent) {
++                let (Some(begin), Some(end)) = (first_issue[e], last_done[e]) else {
++                    continue;
++                };
++                let took = extent_duration(begin, end, paused[e]);
++                let bytes = res.extents[e].bytes;
++                if bytes >= GROUP_BYTES && took.as_secs_f64() > limit_secs(bytes, opt) {
++                    slow_pieces += 1;
++                    slow_time += took;
++                }
++                if slow_pieces >= pieces && slow_time >= time {
++                    res.cut = true;
++                    res.extents.truncate(e + 1);
++                    if !res.short_read {
++                        res.file_bytes = size;
++                    }
++                    break;
++                }
++            }
++        }
+     }
+     if let Some(e) = err {
+         return Err(e);
+@@ -435,6 +584,16 @@ pub fn read_file(
      }
      if measure {
          mark_slow(&mut res.extents, opt);
 +        // Own Backup: each timed piece with its place on the volume and its verdict.
-+        if ctl.wants_disk_events() {
++        // A second read of some pieces is told by who puts it together with the first.
++        if ctl.wants_disk_events() && opt.only.is_none() {
 +            ctl.disk_event(&DiskEvent::Read {
 +                stage: ctl.stage(),
 +                extents: &res.extents,
 +                layout,
++                cut: res.cut,
 +            });
 +        }
      }
      res.sha256 = hasher.map(|h| h.finalize().into());
      Ok(res)
-@@ -512,10 +612,338 @@ fn build_segments(layout: &Layout, end: u64, measure: bool, res: &mut ReadResult
+@@ -512,10 +671,393 @@ fn build_segments(layout: &Layout, end: u64, measure: bool, res: &mut ReadResult
      segs
  }
  
@@ -674,14 +757,16 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..ec691ae22e6280bd084ca799bd3c4674
 +}
 +
 +/// Own Backup: what the timed `pieces` of a file stand for on the disk: themselves, and of the
-+/// data between two pieces that was not read, the nearer half each.
-+pub fn places(layout: &Layout, pieces: &[ExtentTiming]) -> Vec<Place> {
++/// data between two pieces that was not read, the nearer half each. `cut`: the last piece also
++/// for all behind it.
++pub fn places(layout: &Layout, pieces: &[ExtentTiming], cut: bool) -> Vec<Place> {
 +    let end = |p: &ExtentTiming| p.offset + p.bytes;
 +    let mut places = Vec::new();
 +    let mut from = pieces.first().map_or(0, |p| p.offset);
 +    let mut at = 0;
 +    for (i, piece) in pieces.iter().enumerate() {
-+        let to = pieces.get(i + 1).map_or(end(piece), |next| {
++        let last = if cut { u64::MAX } else { end(piece) };
++        let to = pieces.get(i + 1).map_or(last, |next| {
 +            let gap = next.offset.saturating_sub(end(piece));
 +            end(piece) + gap / 2 / ALIGN * ALIGN
 +        });
@@ -767,6 +852,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..ec691ae22e6280bd084ca799bd3c4674
 +    const SAMPLE: Sample = Sample {
 +        piece: 4 * MIB,
 +        every: 32 * MIB,
++        enough: None,
 +    };
 +
 +    /// A layout of extents of these lengths, each 1 GiB further on the disk; `false` = a hole.
@@ -855,7 +941,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..ec691ae22e6280bd084ca799bd3c4674
 +
 +        // The pieces stand for all of the file on the disk, each for what is near it.
 +        res.extents[1].slow = true;
-+        let got: Vec<(u64, u64, bool)> = places(&layout, &res.extents)
++        let got: Vec<(u64, u64, bool)> = places(&layout, &res.extents, false)
 +            .iter()
 +            .map(|p| {
 +                let at = (p.physical >> 30) * 1000 + (p.physical % (1 << 30)) / MIB;
@@ -881,6 +967,57 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..ec691ae22e6280bd084ca799bd3c4674
 +            layout,
 +        });
 +        assert_eq!(res.slow_bytes(), 18 * MIB);
++    }
++
++    #[test]
++    fn a_file_slow_enough_is_read_no_further() {
++        let path = std::env::temp_dir().join(format!("ssd-reader-cut-{}.dat", std::process::id()));
++        let size = 100 * MIB;
++        std::fs::File::create(&path).unwrap().set_len(size).unwrap();
++        let mut file = crate::sys::open_direct(&path).unwrap();
++        file.cached = false;
++        // No disk is this fast: every piece is slow.
++        let opt = |enough| ReadOptions {
++            threshold_mbps: 1e9,
++            allowance_ms: 0.0,
++            sample: Some(Sample { enough, ..SAMPLE }),
++            ..Default::default()
++        };
++        let mut queue = IoQueue::new(4, 1 << 20);
++        let layout = extents(&[(size, true)]);
++        let ctl = Control::new(None);
++        let mut read = |opt: &ReadOptions| {
++            read_file(&mut queue, &file, size, &layout, true, false, opt, &ctl).unwrap()
++        };
++        let res = read(&opt(Some((2, Duration::ZERO))));
++        assert_eq!((res.cut, res.extents.len(), res.disk_bytes), (true, 2, 8 * MIB));
++        res.complete_read(size).unwrap();
++        assert!(res.is_slow());
++        assert_eq!(res.slow_bytes(), size, "the rest of the file counts too");
++        // Slow, but not for long: all pieces are read.
++        let res = read(&opt(Some((2, Duration::from_secs(3600)))));
++        assert_eq!((res.cut, res.extents.len()), (false, 4));
++
++        // The second read of two of them, and what is kept of both.
++        let mut first = res;
++        let again = read(&ReadOptions {
++            only: Some(vec![32 * MIB, 96 * MIB]),
++            ..opt(None)
++        });
++        again.complete_read(size).unwrap();
++        let offsets: Vec<u64> = again.extents.iter().map(|e| e.offset / MIB).collect();
++        assert_eq!((offsets, again.disk_bytes), (vec![32, 96], 8 * MIB));
++        for (e, secs) in first.extents.iter_mut().zip([0.01, 9.0, 0.01, 9.0]) {
++            e.secs = secs;
++        }
++        let mut again = again;
++        again.extents[0].secs = 0.01;
++        again.extents[1].secs = 10.0;
++        first.keep_faster_pieces(&again, &ReadOptions::default());
++        let slow: Vec<bool> = first.extents.iter().map(|e| e.slow).collect();
++        assert_eq!(slow, [false, false, false, true]);
++        assert_eq!(first.extents[3].secs, 9.0);
++        std::fs::remove_file(path).unwrap();
 +    }
 +
 +    #[test]
@@ -949,7 +1086,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..ec691ae22e6280bd084ca799bd3c4674
 +        // The caller knows the size of the file, not of its data.
 +        res.complete_read(256 * KIB).unwrap();
 +        // The gap is read, but it is no place of the file.
-+        let on_map: u64 = places(&layout, &res.extents).iter().map(|p| p.bytes).sum();
++        let on_map: u64 = places(&layout, &res.extents, false).iter().map(|p| p.bytes).sum();
 +        assert_eq!(on_map, 56 * KIB);
 +        let mut past = layout.clone();
 +        past.extents[3].physical = Some(160 * KIB);
@@ -974,6 +1111,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..ec691ae22e6280bd084ca799bd3c4674
 +            sample: Some(Sample {
 +                piece: 8192,
 +                every: 65536,
++                enough: None,
 +            }),
 +            ..Default::default()
 +        };
@@ -1000,7 +1138,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..ec691ae22e6280bd084ca799bd3c4674
      #[test]
      fn cached_reads_hash_data_without_disk_measurements() {
          use std::io::Write;
-@@ -563,6 +991,100 @@ mod tests {
+@@ -563,6 +1105,100 @@ mod tests {
          std::fs::remove_file(path).unwrap();
      }
  
@@ -1149,10 +1287,18 @@ index 39401f7d562eaf4d8223763c6d75a3b73bdab6c0..61ac5fc56f3e6363be7d12caadb722ae
      let (post, first_slow) = ops.read(data, &m2, &l2)?;
      row.after_mbps = post.mbps();
 diff --git a/src/refresh/file_tests.rs b/src/refresh/file_tests.rs
-index 7de621401a2b347f5e283cbe4247f218fe552674..2fcc441e86f3fca2bdd971f4e5c9f64a8642f4e0 100644
+index 7de621401a2b347f5e283cbe4247f218fe552674..4f791009b656c8ff2b1fe34c7e228fb061cc92ff 100644
 --- a/src/refresh/file_tests.rs
 +++ b/src/refresh/file_tests.rs
-@@ -558,3 +558,40 @@ fn safety_skips_can_be_retried_with_resume() {
+@@ -264,6 +264,7 @@ impl FileOps for Mock {
+         let result = ReadResult {
+             cached: self.fault == Fault::Cached,
+             source: None,
++            cut: false,
+             file_bytes: if self.fault == Fault::PartialBaseline
+                 || (post && self.fault == Fault::PostPartial)
+             {
+@@ -558,3 +559,40 @@ fn safety_skips_can_be_retried_with_resume() {
          assert!(!crate::refresh::FINAL.contains(&status), "{status}");
      }
  }
@@ -1194,7 +1340,7 @@ index 7de621401a2b347f5e283cbe4247f218fe552674..2fcc441e86f3fca2bdd971f4e5c9f64a
 +    }
 +}
 diff --git a/src/scan.rs b/src/scan.rs
-index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..4882e81779743f5c658c9f49f80ec801447597d8 100644
+index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..672bfcd99243bba80f0f6b5bff2b6c20483a57a9 100644
 --- a/src/scan.rs
 +++ b/src/scan.rs
 @@ -10,8 +10,10 @@
@@ -1210,7 +1356,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..4882e81779743f5c658c9f49f80ec801
  use crate::csv::CsvWriter;
  use crate::outcome::{RunStatus, ScanOutcome};
  use crate::progress::{Phase, Progress};
-@@ -34,8 +36,24 @@ pub struct ScanOptions {
+@@ -34,8 +36,29 @@ pub struct ScanOptions {
      pub read: ReadOptions,
      /// Step 3, round 3: the wait before the last read of the slow files. Zero = no round 3.
      pub after_wait: Duration,
@@ -1227,6 +1373,11 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..4882e81779743f5c658c9f49f80ec801
 +    /// volume (NTFS; administrator rights are needed). False, or no access to the volume: they
 +    /// are skipped, as upstream.
 +    pub compressed: bool,
++    /// Own Backup: do not read the slow files again and again. A file of which enough is slow
++    /// (`Sample::enough`) is slow at once; step 3 has one round, without waits, and reads only
++    /// the slow pieces of the other files on the check list. On a slow disk the rounds of
++    /// upstream took longer than step 2. False = as upstream.
++    pub once: bool,
  }
  
 +/// Own Backup: a file that step 1 found, its size, and why it will not be measured.
@@ -1235,7 +1386,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..4882e81779743f5c658c9f49f80ec801
  /// The default wait before round 3 of step 3.
  pub const DEFAULT_AFTER_WAIT: Duration = Duration::from_secs(60);
  
-@@ -54,21 +72,24 @@ pub fn enumerate(root: &Path) -> Vec<(PathBuf, u64)> {
+@@ -54,21 +77,24 @@ pub fn enumerate(root: &Path) -> Vec<(PathBuf, u64)> {
          &AtomicU64::new(0),
          &Control::new(None),
      )
@@ -1263,7 +1414,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..4882e81779743f5c658c9f49f80ec801
          return out;
      }
      let dev = sys::dev_of(&md);
-@@ -98,7 +119,7 @@ pub fn enumerate_counted(
+@@ -98,7 +124,7 @@ pub fn enumerate_counted(
              } else if m.is_file() {
                  count.fetch_add(1, Ordering::Relaxed);
                  bytes.fetch_add(m.len(), Ordering::Relaxed);
@@ -1272,7 +1423,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..4882e81779743f5c658c9f49f80ec801
              }
          }
          subdirs.sort();
-@@ -108,7 +129,7 @@ pub fn enumerate_counted(
+@@ -108,7 +134,7 @@ pub fn enumerate_counted(
  }
  
  /// Step 1, with a counter of the files that it found.
@@ -1281,7 +1432,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..4882e81779743f5c658c9f49f80ec801
      let start = Instant::now();
      let progress = Progress::new(Phase::Find, 0, 0, ctl.clone());
      let files = enumerate_counted(root, progress.file_counter(), progress.byte_counter(), ctl);
-@@ -213,10 +234,28 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -213,10 +239,28 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
              ..Default::default()
          });
      }
@@ -1312,7 +1463,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..4882e81779743f5c658c9f49f80ec801
      let total: u64 = files.iter().map(|f| f.1).sum();
      ctl.message(&format!(
          "  Files to read: {}, {}.",
-@@ -281,10 +320,40 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -281,10 +325,40 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
      // Thus a large file gets the full bandwidth, and other large files do not change its time.
      // Small files need little bandwidth, so the other lanes read them at the same time. When
      // there are no more large files, the large-file lane also reads small files.
@@ -1354,7 +1505,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..4882e81779743f5c658c9f49f80ec801
      let (tx, rx) = mpsc::channel::<(Row, Option<ReadResult>)>();
      std::thread::scope(|s| {
          for lane in 0..parallel {
-@@ -293,6 +362,14 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -293,6 +367,14 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
              let (large, small, next_large, next_small) = (&large, &small, &next_large, &next_small);
              s.spawn(move || {
                  let mut q = sys::IoQueue::new(o.read.qd, o.read.chunk);
@@ -1369,7 +1520,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..4882e81779743f5c658c9f49f80ec801
                  loop {
                      if ctl.stopped() {
                          break;
-@@ -306,7 +383,15 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -306,7 +388,15 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                          small.get(next_small.fetch_add(1, Ordering::Relaxed))
                      };
                      let Some(&i) = pick else { break };
@@ -1386,27 +1537,70 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..4882e81779743f5c658c9f49f80ec801
                      if ctl.stopped() && row.status == "ERROR" {
                          break; // stopped during this file: no row, so --resume reads it again
                      }
-@@ -411,6 +496,7 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -329,6 +419,9 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+                     if row.status == "ERROR" {
+                         prog.add_error();
+                     }
++                    if row.slow {
++                        prog.add_slow();
++                    }
+                     if let Err(e) = w.scan_row(row.values(width)) {
+                         write_err.get_or_insert(e);
+                         ctl.request_stop();
+@@ -363,7 +456,8 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+             ctl.paragraph(
+                 2,
+                 &format!(
+-                    "The scan reads each file again, one at a time, at {} I/O priority. No other read of this tool uses the disk at that time. The scan does this two times. Round 2 starts {} s or more after the start of round 1. Thus one short pause of the disk cannot change both rounds. If a read is slow, the scan reads the file again at once. The scan keeps one whole read: fewer slow extents, then less total time above the limits. Each extent gets the normal extra time of {} ms. A file is SLOW only if it is slow after this step. If round 1 finds no slow file, there is no round 2.",
++                    "{}The scan reads each file again, one at a time, at {} I/O priority. No other read of this tool uses the disk at that time. The scan does this two times. Round 2 starts {} s or more after the start of round 1. Thus one short pause of the disk cannot change both rounds. If a read is slow, the scan reads the file again at once. The scan keeps one whole read: fewer slow extents, then less total time above the limits. Each extent gets the normal extra time of {} ms. A file is SLOW only if it is slow after this step. If round 1 finds no slow file, there is no round 2.",
++                    if o.once { "One round, and only the slow pieces. In general: " } else { "" },
+                     priority_words(o.read.measure_priority),
+                     RECHECK_GAP.as_secs(),
+                     o.read.allowance_ms
+@@ -371,7 +465,7 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+             );
+         }
+         let mut round_start = Instant::now();
+-        for round in 1..=2u8 {
++        for round in 1..=if o.once { 1 } else { 2u8 } {
+             let todo: Vec<usize> = (0..to_check.len())
+                 .filter(|&i| to_check[i].0.slow)
+                 .collect();
+@@ -411,6 +505,12 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                  fmt_bytes(bytes)
              ));
              round_start = Instant::now();
-+            plan_recheck(todo.iter().map(|&i| to_check[i].0.size), o, &ctl);
++            // Own Backup: of what is read again, the bytes.
++            let bytes_again = |(row, res): &(Row, ReadResult)| match o.once {
++                true => res.extents.iter().filter(|e| e.slow).map(|e| e.bytes).sum(),
++                false => to_read(row.size, o),
++            };
++            plan_recheck(todo.iter().map(|&i| bytes_again(&to_check[i])), &ctl);
              let prog = Progress::new(Phase::Recheck(round), todo.len() as u64, bytes, ctl.clone());
              let mut q = sys::IoQueue::new(o.read.qd, o.read.chunk);
              for &i in &todo {
-@@ -420,7 +506,9 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -419,8 +519,14 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+                     break;
                  }
                  ctl.wait_while_paused();
++                file_started(bytes_again(&to_check[i]), &ctl);
                  let (row, res) = &mut to_check[i];
 -                recheck(row, res, &vol, o, &mut q, &ctl);
-+                file_started(row.size, o, &ctl);
-+                recheck(row, res, &vol, volume, o, &mut q, &ctl);
++                if o.once {
++                    recheck_pieces(row, res, &vol, volume, o, &mut q, &ctl);
++                } else {
++                    recheck(row, res, &vol, volume, o, &mut q, &ctl);
++                }
 +                ctl.disk_event(&DiskEvent::FileDone { again: false });
                  prog.add_file(row.size);
                  if row.slow {
                      prog.add_slow();
-@@ -437,7 +525,7 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
-         if !stopped {
+@@ -434,13 +540,21 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+                 fmt_count(still as u64)
+             ));
+         }
+-        if !stopped {
++        if !stopped && !o.once {
              // A stop during round 3 does not lose rounds 1 and 2: the report gets their result.
              // The run is still a stop, so the status is Stopped.
 -            round3_stopped = after_wait_round(&mut to_check, &vol, o, width, &ctl);
@@ -1414,7 +1608,18 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..4882e81779743f5c658c9f49f80ec801
          }
      }
      if stopped {
-@@ -481,6 +569,43 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
++        // Own Backup: those already read again are decided.
++        if o.once {
++            for (row, _) in to_check.iter().filter(|c| c.0.confirmed) {
++                w.scan_row(row.values(width))?;
++                outcome.record(&row.record());
++            }
++            to_check.retain(|c| !c.0.confirmed);
++        }
+         if !to_check.is_empty() {
+             ctl.message(&format!(
+                 "  The check of {} did not finish. {} not in the report.",
+@@ -481,6 +595,43 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
      Ok(outcome)
  }
  
@@ -1436,29 +1641,29 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..4882e81779743f5c658c9f49f80ec801
 +}
 +
 +/// Own Backup: tells the observer the work of one round of step 3: one file at a time.
-+fn plan_recheck(sizes: impl Iterator<Item = u64>, o: &ScanOptions, ctl: &Control) {
++fn plan_recheck(bytes: impl Iterator<Item = u64>, ctl: &Control) {
 +    let mut plan = ReadPlan {
 +        lanes: 1,
 +        ..Default::default()
 +    };
-+    sizes.for_each(|size| plan.read(to_read(size, o), size >= LARGE_FILE));
++    bytes.for_each(|bytes| plan.read(bytes, bytes >= LARGE_FILE));
 +    ctl.disk_event(&DiskEvent::Planned {
 +        stage: Stage::Recheck,
 +        plan,
 +    });
 +}
 +
-+fn file_started(size: u64, o: &ScanOptions, ctl: &Control) {
++fn file_started(bytes: u64, ctl: &Control) {
 +    ctl.disk_event(&DiskEvent::FileStarted {
-+        bytes: Some(to_read(size, o)),
-+        large: size >= LARGE_FILE,
++        bytes: Some(bytes),
++        large: bytes >= LARGE_FILE,
 +    });
 +}
 +
  fn fmt_duration(d: Duration) -> String {
      let s = d.as_secs();
      if s >= 3600 {
-@@ -570,6 +695,7 @@ impl Row {
+@@ -570,6 +721,7 @@ impl Row {
  fn after_wait_round(
      to_check: &mut [(Row, ReadResult)],
      vol: &VolumeInfo,
@@ -1466,27 +1671,27 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..4882e81779743f5c658c9f49f80ec801
      o: &ScanOptions,
      width: usize,
      ctl: &Arc<Control>,
-@@ -613,6 +739,7 @@ fn after_wait_round(
+@@ -613,6 +765,7 @@ fn after_wait_round(
          fmt_bytes(bytes)
      ));
      let start = Instant::now();
-+    plan_recheck(todo.iter().map(|&i| to_check[i].0.size), o, ctl);
++    plan_recheck(todo.iter().map(|&i| to_read(to_check[i].0.size, o)), ctl);
      let prog = Progress::new(Phase::Recheck(3), todo.len() as u64, bytes, ctl.clone());
      let mut q = sys::IoQueue::new(o.read.qd, o.read.chunk);
      let (mut fast, mut still) = (0u64, 0u64);
-@@ -624,7 +751,10 @@ fn after_wait_round(
+@@ -624,7 +777,10 @@ fn after_wait_round(
          }
          ctl.wait_while_paused();
          let row = &mut to_check[i].0;
 -        match read_after_wait(row, vol, o, &mut q, ctl) {
-+        file_started(row.size, o, ctl);
++        file_started(to_read(row.size, o), ctl);
 +        let read = read_after_wait(row, vol, volume, o, &mut q, ctl);
 +        ctl.disk_event(&DiskEvent::FileDone { again: false });
 +        match read {
              Ok(res) => {
                  if res.cached {
                      let _ = fill_result(row, &res);
-@@ -664,6 +794,7 @@ fn after_wait_round(
+@@ -664,6 +820,7 @@ fn after_wait_round(
  fn read_after_wait(
      row: &Row,
      vol: &VolumeInfo,
@@ -1494,7 +1699,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..4882e81779743f5c658c9f49f80ec801
      o: &ScanOptions,
      q: &mut sys::IoQueue,
      ctl: &Control,
-@@ -672,9 +803,10 @@ fn read_after_wait(
+@@ -672,9 +829,10 @@ fn read_after_wait(
      let mf = sys::open_meta(&path)?;
      let m = sys::meta(&mf)?;
      let l = sys::layout(&mf, &m, vol.block)?;
@@ -1508,7 +1713,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..4882e81779743f5c658c9f49f80ec801
      res.complete_read(m.size)?;
      Ok(res)
  }
-@@ -713,6 +845,7 @@ fn recheck(
+@@ -713,6 +871,7 @@ fn recheck(
      row: &mut Row,
      first: &mut ReadResult,
      vol: &VolumeInfo,
@@ -1516,7 +1721,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..4882e81779743f5c658c9f49f80ec801
      o: &ScanOptions,
      q: &mut sys::IoQueue,
      ctl: &Control,
-@@ -722,12 +855,22 @@ fn recheck(
+@@ -722,17 +881,77 @@ fn recheck(
          let mf = sys::open_meta(&path)?;
          let m = sys::meta(&mf)?;
          let l = sys::layout(&mf, &m, vol.block)?;
@@ -1544,7 +1749,62 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..4882e81779743f5c658c9f49f80ec801
          Ok(res)
      })();
      finish_recheck(row, first, r, &o.read);
-@@ -757,10 +900,51 @@ fn finish_recheck(
+ }
+ 
++/// Own Backup: step 3 of `ScanOptions::once`: the slow pieces of a file one more time, alone on
++/// the disk. Each piece keeps its faster time.
++fn recheck_pieces(
++    row: &mut Row,
++    first: &mut ReadResult,
++    vol: &VolumeInfo,
++    volume: Option<&sys::ReadHandle>,
++    o: &ScanOptions,
++    q: &mut sys::IoQueue,
++    ctl: &Control,
++) {
++    let path = PathBuf::from(&row.path);
++    let r = (|| -> io::Result<()> {
++        let mf = sys::open_meta(&path)?;
++        let m = sys::meta(&mf)?;
++        let l = sys::layout(&mf, &m, vol.block)?;
++        let data = Data::of(&path, &m, l, volume)?;
++        sys::set_read_priority(q, data.handle(), o.read.measure_priority);
++        let same = first.source.as_ref();
++        let same = same.is_some_and(|s| s.size == data.size && s.layout == data.layout);
++        let slow = first.extents.iter().filter(|e| e.slow).map(|e| e.offset);
++        let opt = ReadOptions {
++            only: same.then(|| slow.collect()),
++            ..o.read.clone()
++        };
++        let res = read_file(q, data.handle(), data.size, &data.layout, true, false, &opt, ctl)?;
++        res.complete_read(m.size)?;
++        row.size = m.size;
++        if same {
++            first.keep_faster_pieces(&res, &o.read);
++            ctl.disk_event(&DiskEvent::Read {
++                stage: ctl.stage(),
++                extents: &first.extents,
++                layout: &data.layout,
++                cut: false,
++            });
++        } else {
++            *first = res; // changed since step 2, and read anew
++        }
++        row.confirmed = true;
++        Ok(())
++    })();
++    let _ = fill_result(row, first);
++    if let Err(e) = r {
++        row.error = format!("the second read failed: {e}");
++        row.slow = false;
++        row.slow_bytes = 0;
++    }
++}
++
+ /// Step 3: put the result of one more read into the row.
+ fn finish_recheck(
+     row: &mut Row,
+@@ -757,10 +976,51 @@ fn finish_recheck(
      }
  }
  
@@ -1596,7 +1856,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..4882e81779743f5c658c9f49f80ec801
      o: &ScanOptions,
      opts: &ReadOptions,
      q: &mut sys::IoQueue,
-@@ -785,13 +969,17 @@ fn scan_one(
+@@ -785,15 +1045,21 @@ fn scan_one(
          let kind = Kind::classify(&m, &l);
          row.kind = kind.name().into();
          row.extents = l.on_disk().count();
@@ -1616,9 +1876,14 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..4882e81779743f5c658c9f49f80ec801
 +        let hash = o.hash && !from_volume;
 +        let res = read_file(q, data.handle(), data.size, &data.layout, true, hash, opts, ctl)?;
          fill_result(&mut row, &res)?;
-         if res.is_slow() {
+-        if res.is_slow() {
++        if res.cut {
++            row.confirmed = true; // slow enough: decided
++        } else if res.is_slow() {
              check = Some(res);
-@@ -1072,4 +1260,16 @@ mod tests {
+         }
+         Ok(())
+@@ -1072,4 +1338,16 @@ mod tests {
          assert_eq!(none[14], "");
          assert_eq!(none[15], "");
      }
@@ -1854,3 +2119,15 @@ index ff4d3e344e0c4a2f67e64c50e497166eef266a8a..5e08a81244420e71db4831ed21b2c03a
                  if critical_warning != 0 {
                      health.status = SmartStatus::Failing(format!(
                          "NVMe controller reports critical warning flag (0x{:02X})",
+diff --git a/src/verify.rs b/src/verify.rs
+index f0c540ae50a0a34eb49f1fc46ea349881bf65cb5..f22cb8e21d905c71d9b0b9ccbcea57a850e817a2 100644
+--- a/src/verify.rs
++++ b/src/verify.rs
+@@ -1120,6 +1120,7 @@ mod read_contract_tests {
+             let result = super::complete_read(super::ReadResult {
+                 cached: false,
+                 source: None,
++                cut: false,
+                 file_bytes: 0,
+                 disk_bytes: 0,
+                 disk_secs: 0.0,

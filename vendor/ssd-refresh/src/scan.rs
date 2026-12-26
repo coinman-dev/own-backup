@@ -49,6 +49,11 @@ pub struct ScanOptions {
     /// volume (NTFS; administrator rights are needed). False, or no access to the volume: they
     /// are skipped, as upstream.
     pub compressed: bool,
+    /// Own Backup: do not read the slow files again and again. A file of which enough is slow
+    /// (`Sample::enough`) is slow at once; step 3 has one round, without waits, and reads only
+    /// the slow pieces of the other files on the check list. On a slow disk the rounds of
+    /// upstream took longer than step 2. False = as upstream.
+    pub once: bool,
 }
 
 /// Own Backup: a file that step 1 found, its size, and why it will not be measured.
@@ -414,6 +419,9 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                     if row.status == "ERROR" {
                         prog.add_error();
                     }
+                    if row.slow {
+                        prog.add_slow();
+                    }
                     if let Err(e) = w.scan_row(row.values(width)) {
                         write_err.get_or_insert(e);
                         ctl.request_stop();
@@ -448,7 +456,8 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
             ctl.paragraph(
                 2,
                 &format!(
-                    "The scan reads each file again, one at a time, at {} I/O priority. No other read of this tool uses the disk at that time. The scan does this two times. Round 2 starts {} s or more after the start of round 1. Thus one short pause of the disk cannot change both rounds. If a read is slow, the scan reads the file again at once. The scan keeps one whole read: fewer slow extents, then less total time above the limits. Each extent gets the normal extra time of {} ms. A file is SLOW only if it is slow after this step. If round 1 finds no slow file, there is no round 2.",
+                    "{}The scan reads each file again, one at a time, at {} I/O priority. No other read of this tool uses the disk at that time. The scan does this two times. Round 2 starts {} s or more after the start of round 1. Thus one short pause of the disk cannot change both rounds. If a read is slow, the scan reads the file again at once. The scan keeps one whole read: fewer slow extents, then less total time above the limits. Each extent gets the normal extra time of {} ms. A file is SLOW only if it is slow after this step. If round 1 finds no slow file, there is no round 2.",
+                    if o.once { "One round, and only the slow pieces. In general: " } else { "" },
                     priority_words(o.read.measure_priority),
                     RECHECK_GAP.as_secs(),
                     o.read.allowance_ms
@@ -456,7 +465,7 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
             );
         }
         let mut round_start = Instant::now();
-        for round in 1..=2u8 {
+        for round in 1..=if o.once { 1 } else { 2u8 } {
             let todo: Vec<usize> = (0..to_check.len())
                 .filter(|&i| to_check[i].0.slow)
                 .collect();
@@ -496,7 +505,12 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                 fmt_bytes(bytes)
             ));
             round_start = Instant::now();
-            plan_recheck(todo.iter().map(|&i| to_check[i].0.size), o, &ctl);
+            // Own Backup: of what is read again, the bytes.
+            let bytes_again = |(row, res): &(Row, ReadResult)| match o.once {
+                true => res.extents.iter().filter(|e| e.slow).map(|e| e.bytes).sum(),
+                false => to_read(row.size, o),
+            };
+            plan_recheck(todo.iter().map(|&i| bytes_again(&to_check[i])), &ctl);
             let prog = Progress::new(Phase::Recheck(round), todo.len() as u64, bytes, ctl.clone());
             let mut q = sys::IoQueue::new(o.read.qd, o.read.chunk);
             for &i in &todo {
@@ -505,9 +519,13 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                     break;
                 }
                 ctl.wait_while_paused();
+                file_started(bytes_again(&to_check[i]), &ctl);
                 let (row, res) = &mut to_check[i];
-                file_started(row.size, o, &ctl);
-                recheck(row, res, &vol, volume, o, &mut q, &ctl);
+                if o.once {
+                    recheck_pieces(row, res, &vol, volume, o, &mut q, &ctl);
+                } else {
+                    recheck(row, res, &vol, volume, o, &mut q, &ctl);
+                }
                 ctl.disk_event(&DiskEvent::FileDone { again: false });
                 prog.add_file(row.size);
                 if row.slow {
@@ -522,13 +540,21 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                 fmt_count(still as u64)
             ));
         }
-        if !stopped {
+        if !stopped && !o.once {
             // A stop during round 3 does not lose rounds 1 and 2: the report gets their result.
             // The run is still a stop, so the status is Stopped.
             round3_stopped = after_wait_round(&mut to_check, &vol, volume, o, width, &ctl);
         }
     }
     if stopped {
+        // Own Backup: those already read again are decided.
+        if o.once {
+            for (row, _) in to_check.iter().filter(|c| c.0.confirmed) {
+                w.scan_row(row.values(width))?;
+                outcome.record(&row.record());
+            }
+            to_check.retain(|c| !c.0.confirmed);
+        }
         if !to_check.is_empty() {
             ctl.message(&format!(
                 "  The check of {} did not finish. {} not in the report.",
@@ -587,22 +613,22 @@ fn to_read(size: u64, o: &ScanOptions) -> u64 {
 }
 
 /// Own Backup: tells the observer the work of one round of step 3: one file at a time.
-fn plan_recheck(sizes: impl Iterator<Item = u64>, o: &ScanOptions, ctl: &Control) {
+fn plan_recheck(bytes: impl Iterator<Item = u64>, ctl: &Control) {
     let mut plan = ReadPlan {
         lanes: 1,
         ..Default::default()
     };
-    sizes.for_each(|size| plan.read(to_read(size, o), size >= LARGE_FILE));
+    bytes.for_each(|bytes| plan.read(bytes, bytes >= LARGE_FILE));
     ctl.disk_event(&DiskEvent::Planned {
         stage: Stage::Recheck,
         plan,
     });
 }
 
-fn file_started(size: u64, o: &ScanOptions, ctl: &Control) {
+fn file_started(bytes: u64, ctl: &Control) {
     ctl.disk_event(&DiskEvent::FileStarted {
-        bytes: Some(to_read(size, o)),
-        large: size >= LARGE_FILE,
+        bytes: Some(bytes),
+        large: bytes >= LARGE_FILE,
     });
 }
 
@@ -739,7 +765,7 @@ fn after_wait_round(
         fmt_bytes(bytes)
     ));
     let start = Instant::now();
-    plan_recheck(todo.iter().map(|&i| to_check[i].0.size), o, ctl);
+    plan_recheck(todo.iter().map(|&i| to_read(to_check[i].0.size, o)), ctl);
     let prog = Progress::new(Phase::Recheck(3), todo.len() as u64, bytes, ctl.clone());
     let mut q = sys::IoQueue::new(o.read.qd, o.read.chunk);
     let (mut fast, mut still) = (0u64, 0u64);
@@ -751,7 +777,7 @@ fn after_wait_round(
         }
         ctl.wait_while_paused();
         let row = &mut to_check[i].0;
-        file_started(row.size, o, ctl);
+        file_started(to_read(row.size, o), ctl);
         let read = read_after_wait(row, vol, volume, o, &mut q, ctl);
         ctl.disk_event(&DiskEvent::FileDone { again: false });
         match read {
@@ -876,6 +902,56 @@ fn recheck(
     finish_recheck(row, first, r, &o.read);
 }
 
+/// Own Backup: step 3 of `ScanOptions::once`: the slow pieces of a file one more time, alone on
+/// the disk. Each piece keeps its faster time.
+fn recheck_pieces(
+    row: &mut Row,
+    first: &mut ReadResult,
+    vol: &VolumeInfo,
+    volume: Option<&sys::ReadHandle>,
+    o: &ScanOptions,
+    q: &mut sys::IoQueue,
+    ctl: &Control,
+) {
+    let path = PathBuf::from(&row.path);
+    let r = (|| -> io::Result<()> {
+        let mf = sys::open_meta(&path)?;
+        let m = sys::meta(&mf)?;
+        let l = sys::layout(&mf, &m, vol.block)?;
+        let data = Data::of(&path, &m, l, volume)?;
+        sys::set_read_priority(q, data.handle(), o.read.measure_priority);
+        let same = first.source.as_ref();
+        let same = same.is_some_and(|s| s.size == data.size && s.layout == data.layout);
+        let slow = first.extents.iter().filter(|e| e.slow).map(|e| e.offset);
+        let opt = ReadOptions {
+            only: same.then(|| slow.collect()),
+            ..o.read.clone()
+        };
+        let res = read_file(q, data.handle(), data.size, &data.layout, true, false, &opt, ctl)?;
+        res.complete_read(m.size)?;
+        row.size = m.size;
+        if same {
+            first.keep_faster_pieces(&res, &o.read);
+            ctl.disk_event(&DiskEvent::Read {
+                stage: ctl.stage(),
+                extents: &first.extents,
+                layout: &data.layout,
+                cut: false,
+            });
+        } else {
+            *first = res; // changed since step 2, and read anew
+        }
+        row.confirmed = true;
+        Ok(())
+    })();
+    let _ = fill_result(row, first);
+    if let Err(e) = r {
+        row.error = format!("the second read failed: {e}");
+        row.slow = false;
+        row.slow_bytes = 0;
+    }
+}
+
 /// Step 3: put the result of one more read into the row.
 fn finish_recheck(
     row: &mut Row,
@@ -981,7 +1057,9 @@ fn scan_one(
         let hash = o.hash && !from_volume;
         let res = read_file(q, data.handle(), data.size, &data.layout, true, hash, opts, ctl)?;
         fill_result(&mut row, &res)?;
-        if res.is_slow() {
+        if res.cut {
+            row.confirmed = true; // slow enough: decided
+        } else if res.is_slow() {
             check = Some(res);
         }
         Ok(())

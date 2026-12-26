@@ -28,6 +28,9 @@ pub struct ReadOptions {
     /// Own Backup: judge a file by pieces spread over its whole length. `None` = read all of it
     /// and time each extent as one piece, as upstream.
     pub sample: Option<Sample>,
+    /// Own Backup: read only the pieces at these offsets in the file, of those that would be
+    /// read. For a second read of the slow ones (`ReadResult::keep_faster_pieces`).
+    pub only: Option<Vec<u64>>,
 }
 
 /// Own Backup: which pieces of a file are read. Each continuous part of the file on the disk
@@ -43,6 +46,10 @@ pub struct Sample {
     pub piece: u64,
     /// The distance between the starts of two pieces, a multiple of 4096.
     pub every: u64,
+    /// Read no more of a file once this many of its pieces are slow, and they took this long
+    /// together: it is slow, and a refresh rewrites all of it. The time keeps a short moment
+    /// when other programs use the disk from deciding.
+    pub enough: Option<(u32, Duration)>,
 }
 
 impl Sample {
@@ -79,6 +86,7 @@ impl Default for ReadOptions {
             io_priority: Priority::VeryLow,
             measure_priority: Priority::Normal,
             sample: None,
+            only: None,
         }
     }
 }
@@ -120,6 +128,8 @@ pub struct ReadResult {
     pub short_read: bool,
     pub sha256: Option<[u8; 32]>,
     pub extents: Vec<ExtentTiming>,
+    /// Own Backup: enough of it was slow, the rest was not read (`Sample::enough`).
+    pub cut: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,7 +153,7 @@ impl ReadResult {
     pub fn slow_bytes(&self) -> u64 {
         // Own Backup: of a sampled file, all that its slow pieces stand for.
         if let Some(source) = self.source.as_ref().filter(|s| s.layout.known) {
-            let spans = places(&source.layout, &self.extents);
+            let spans = places(&source.layout, &self.extents, self.cut);
             return spans.iter().filter(|p| p.slow).map(|p| p.bytes).sum();
         }
         self.extents
@@ -193,6 +203,22 @@ impl ReadResult {
         self.sha256 = hash;
         self.short_read = short_read;
         self.file_bytes = file_bytes;
+        mark_slow(&mut self.extents, opt);
+    }
+
+    /// Own Backup: takes over what a second read of some pieces of the same file found: of each
+    /// piece the faster time, and the verdict anew.
+    pub fn keep_faster_pieces(&mut self, other: &ReadResult, opt: &ReadOptions) {
+        let mut again = other.extents.iter().peekable();
+        for e in &mut self.extents {
+            while again.next_if(|a| a.offset < e.offset).is_some() {}
+            if let Some(a) = again.next_if(|a| a.offset == e.offset && a.bytes == e.bytes) {
+                if a.secs < e.secs {
+                    self.disk_secs += a.secs - e.secs;
+                    *e = a.clone();
+                }
+            }
+        }
         mark_slow(&mut self.extents, opt);
     }
 
@@ -376,11 +402,16 @@ pub fn read_file(
     let sample = opt.sample.filter(|_| measure && !hash && layout.known);
     let runs = layout.on_volume.then(|| layout.runs());
     let parts = runs.as_ref().unwrap_or(layout);
-    let segs = match sample {
+    let mut segs = match sample {
         Some(sample) => sample_segments(parts, end, sample, &mut res),
         None => build_segments(parts, end, measure, &mut res),
     };
-    if sample.is_some() {
+    if let Some(only) = &opt.only {
+        segs.retain(|s| s.extent.is_some() && only.contains(&s.offset));
+        res.extents.retain(|e| only.contains(&e.offset));
+        segs.iter_mut().enumerate().for_each(|(i, s)| s.extent = Some(i));
+    }
+    if sample.is_some() || opt.only.is_some() {
         let inside = |s: &Seg| (s.offset + s.len).min(size) - s.offset.min(size);
         res.file_bytes = size - segs.iter().map(inside).sum::<u64>();
     }
@@ -426,6 +457,9 @@ pub fn read_file(
     let mut done = 0usize;
     let mut inflight = 0usize;
     let mut err: Option<io::Error> = None;
+    // Own Backup: see `Sample::enough`.
+    let enough = sample.and_then(|s| s.enough);
+    let (mut slow_pieces, mut slow_time) = (0, Duration::ZERO);
 
     while done < chunks.len() {
         // keep the queue full
@@ -510,6 +544,29 @@ pub fn read_file(
         if err.is_some() && inflight == 0 {
             break;
         }
+        // An extent ends before the next one starts, so here one is complete.
+        if let (Some((pieces, time)), true) = (enough, done == next && next < chunks.len()) {
+            let e = chunks[done - 1].extent;
+            if let Some(e) = e.filter(|_| e != chunks[next].extent) {
+                let (Some(begin), Some(end)) = (first_issue[e], last_done[e]) else {
+                    continue;
+                };
+                let took = extent_duration(begin, end, paused[e]);
+                let bytes = res.extents[e].bytes;
+                if bytes >= GROUP_BYTES && took.as_secs_f64() > limit_secs(bytes, opt) {
+                    slow_pieces += 1;
+                    slow_time += took;
+                }
+                if slow_pieces >= pieces && slow_time >= time {
+                    res.cut = true;
+                    res.extents.truncate(e + 1);
+                    if !res.short_read {
+                        res.file_bytes = size;
+                    }
+                    break;
+                }
+            }
+        }
     }
     if let Some(e) = err {
         return Err(e);
@@ -528,11 +585,13 @@ pub fn read_file(
     if measure {
         mark_slow(&mut res.extents, opt);
         // Own Backup: each timed piece with its place on the volume and its verdict.
-        if ctl.wants_disk_events() {
+        // A second read of some pieces is told by who puts it together with the first.
+        if ctl.wants_disk_events() && opt.only.is_none() {
             ctl.disk_event(&DiskEvent::Read {
                 stage: ctl.stage(),
                 extents: &res.extents,
                 layout,
+                cut: res.cut,
             });
         }
     }
@@ -621,14 +680,16 @@ pub struct Place {
 }
 
 /// Own Backup: what the timed `pieces` of a file stand for on the disk: themselves, and of the
-/// data between two pieces that was not read, the nearer half each.
-pub fn places(layout: &Layout, pieces: &[ExtentTiming]) -> Vec<Place> {
+/// data between two pieces that was not read, the nearer half each. `cut`: the last piece also
+/// for all behind it.
+pub fn places(layout: &Layout, pieces: &[ExtentTiming], cut: bool) -> Vec<Place> {
     let end = |p: &ExtentTiming| p.offset + p.bytes;
     let mut places = Vec::new();
     let mut from = pieces.first().map_or(0, |p| p.offset);
     let mut at = 0;
     for (i, piece) in pieces.iter().enumerate() {
-        let to = pieces.get(i + 1).map_or(end(piece), |next| {
+        let last = if cut { u64::MAX } else { end(piece) };
+        let to = pieces.get(i + 1).map_or(last, |next| {
             let gap = next.offset.saturating_sub(end(piece));
             end(piece) + gap / 2 / ALIGN * ALIGN
         });
@@ -714,6 +775,7 @@ mod tests {
     const SAMPLE: Sample = Sample {
         piece: 4 * MIB,
         every: 32 * MIB,
+        enough: None,
     };
 
     /// A layout of extents of these lengths, each 1 GiB further on the disk; `false` = a hole.
@@ -802,7 +864,7 @@ mod tests {
 
         // The pieces stand for all of the file on the disk, each for what is near it.
         res.extents[1].slow = true;
-        let got: Vec<(u64, u64, bool)> = places(&layout, &res.extents)
+        let got: Vec<(u64, u64, bool)> = places(&layout, &res.extents, false)
             .iter()
             .map(|p| {
                 let at = (p.physical >> 30) * 1000 + (p.physical % (1 << 30)) / MIB;
@@ -828,6 +890,57 @@ mod tests {
             layout,
         });
         assert_eq!(res.slow_bytes(), 18 * MIB);
+    }
+
+    #[test]
+    fn a_file_slow_enough_is_read_no_further() {
+        let path = std::env::temp_dir().join(format!("ssd-reader-cut-{}.dat", std::process::id()));
+        let size = 100 * MIB;
+        std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+        let mut file = crate::sys::open_direct(&path).unwrap();
+        file.cached = false;
+        // No disk is this fast: every piece is slow.
+        let opt = |enough| ReadOptions {
+            threshold_mbps: 1e9,
+            allowance_ms: 0.0,
+            sample: Some(Sample { enough, ..SAMPLE }),
+            ..Default::default()
+        };
+        let mut queue = IoQueue::new(4, 1 << 20);
+        let layout = extents(&[(size, true)]);
+        let ctl = Control::new(None);
+        let mut read = |opt: &ReadOptions| {
+            read_file(&mut queue, &file, size, &layout, true, false, opt, &ctl).unwrap()
+        };
+        let res = read(&opt(Some((2, Duration::ZERO))));
+        assert_eq!((res.cut, res.extents.len(), res.disk_bytes), (true, 2, 8 * MIB));
+        res.complete_read(size).unwrap();
+        assert!(res.is_slow());
+        assert_eq!(res.slow_bytes(), size, "the rest of the file counts too");
+        // Slow, but not for long: all pieces are read.
+        let res = read(&opt(Some((2, Duration::from_secs(3600)))));
+        assert_eq!((res.cut, res.extents.len()), (false, 4));
+
+        // The second read of two of them, and what is kept of both.
+        let mut first = res;
+        let again = read(&ReadOptions {
+            only: Some(vec![32 * MIB, 96 * MIB]),
+            ..opt(None)
+        });
+        again.complete_read(size).unwrap();
+        let offsets: Vec<u64> = again.extents.iter().map(|e| e.offset / MIB).collect();
+        assert_eq!((offsets, again.disk_bytes), (vec![32, 96], 8 * MIB));
+        for (e, secs) in first.extents.iter_mut().zip([0.01, 9.0, 0.01, 9.0]) {
+            e.secs = secs;
+        }
+        let mut again = again;
+        again.extents[0].secs = 0.01;
+        again.extents[1].secs = 10.0;
+        first.keep_faster_pieces(&again, &ReadOptions::default());
+        let slow: Vec<bool> = first.extents.iter().map(|e| e.slow).collect();
+        assert_eq!(slow, [false, false, false, true]);
+        assert_eq!(first.extents[3].secs, 9.0);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -896,7 +1009,7 @@ mod tests {
         // The caller knows the size of the file, not of its data.
         res.complete_read(256 * KIB).unwrap();
         // The gap is read, but it is no place of the file.
-        let on_map: u64 = places(&layout, &res.extents).iter().map(|p| p.bytes).sum();
+        let on_map: u64 = places(&layout, &res.extents, false).iter().map(|p| p.bytes).sum();
         assert_eq!(on_map, 56 * KIB);
         let mut past = layout.clone();
         past.extents[3].physical = Some(160 * KIB);
@@ -921,6 +1034,7 @@ mod tests {
             sample: Some(Sample {
                 piece: 8192,
                 every: 65536,
+                enough: None,
             }),
             ..Default::default()
         };
