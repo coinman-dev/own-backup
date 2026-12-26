@@ -62,6 +62,18 @@
     return m.ssd_last_slow({ date, count: l.slow_files, size: formatBytes(l.slow_file_bytes) });
   }
 
+  /** The last column of the table. The record of a volume at work says
+   *  «stopped» until the end, for a service that dies in the middle: what
+   *  goes on now is told by the run itself. */
+  function rowText(v: SsdVolumeRow): string {
+    if (ssd.running?.volume !== v.volume) return lastText(v.last);
+    const p = ssd.running.progress;
+    const refresh = ssd.running.mode === 'refresh';
+    if (!p || p.total_files === 0) return refresh ? m.ssd_row_refresh() : m.ssd_row_scan();
+    const files = { done: p.files_done, total: p.total_files };
+    return refresh ? m.ssd_row_refresh_files(files) : m.ssd_row_scan_files(files);
+  }
+
   function stageText(p: SsdProgress | null): string {
     if (!p) return m.ssd_stage_starting();
     switch (p.stage) {
@@ -292,7 +304,7 @@
                   <td class="num">
                     {m.ssd_used_of({ used: formatBytes(v.used_bytes), size: formatBytes(v.size_bytes) })}
                   </td>
-                  <td class="last">{v.unsuitable ? '' : lastText(v.last)}</td>
+                  <td class="last">{v.unsuitable ? '' : rowText(v)}</td>
                 </tr>
               {/each}
             </tbody>

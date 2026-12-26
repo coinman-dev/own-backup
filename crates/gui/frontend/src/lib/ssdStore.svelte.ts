@@ -214,6 +214,10 @@ export async function listenSsd(): Promise<void> {
       if (ev.error) ssd.error = ev.error;
       ssd.ended = ev.last ? { volume: ev.volume, last: ev.last } : null;
       if (!ssd.admin) return;
+      // At once, not when the table is read again: the row would show the
+      // record from before this run for a moment.
+      const row = ssd.volumes?.find((v) => v.volume === ev.volume);
+      if (row && ev.last) row.last = ev.last;
       void loadVolumes();
       if (ssd.selected === ev.volume) void loadLast(ev.volume);
     }
