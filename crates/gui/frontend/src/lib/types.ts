@@ -1691,6 +1691,26 @@ export interface SsdLastScan {
   summary: SsdScanSummary;
   /** The refresh made from this check. */
   refresh: SsdLastRefresh | null;
+  /** The files that were refreshed before this check, as it found them. */
+  since: SsdSince | null;
+}
+
+/** How files refreshed earlier read at a later check. */
+export interface SsdSince {
+  files: number;
+  bytes: number;
+  /** The first and the last of them was refreshed then, in seconds since 1970. */
+  from: number;
+  to: number;
+  before_mbps: number;
+  after_mbps: number;
+  now_mbps: number;
+  /** Fast right after the refresh, slow now. */
+  slow_again: number;
+  slow_again_bytes: number;
+  /** Slow right after the refresh: slow now too, and fast now. */
+  still_slow: number;
+  fast_since: number;
 }
 
 /** A page of the slow files of a check, or of those a refresh left. */

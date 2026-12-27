@@ -370,6 +370,16 @@ mod lab {
         let over = c.ssd_refresh(&json!({"op": "refresh", "volume": SLOW})).await;
         assert!(over.is_err(), "it is over");
 
+        // A later check compares the refreshed files with what they were, over
+        // all parts of the refresh; and the check after it still does.
+        for _ in 0..2 {
+            let again = c.ssd_refresh(&json!({"op": "scan", "volume": SLOW})).await?;
+            println!("SINCE {}", again["since"]);
+            let (s, moved) = (&again["since"], &done["refresh"]["summary"]["moved_files"]);
+            assert!(moved.as_u64() > Some(10) && s["files"] == *moved, "{moved} were moved");
+            assert!(s["before_mbps"].as_f64() > Some(0.0) && s["now_mbps"].as_f64() > Some(0.0));
+        }
+
         let last = copy(&mut c, &job.id).await?;
         assert_eq!(restored(&mut c, &full.image_path).await?, before, "the full copy");
         assert_eq!(restored(&mut c, &last.image_path).await?, before, "the copy after the refresh");

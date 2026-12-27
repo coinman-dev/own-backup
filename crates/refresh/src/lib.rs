@@ -7,7 +7,7 @@
 //! (`vendor/ssd-refresh`); this crate decides which volumes are offered
 //! ([`suitability`]), runs the check ([`scan`]) and draws where on the
 //! volume it is and what it found ([`map`]), and how long it still takes
-//! ([`estimate`]).
+//! ([`estimate`]), and whether refreshed files stay fast ([`since`]).
 
 #[cfg(target_os = "linux")]
 pub mod btrfs;
@@ -23,4 +23,5 @@ pub mod refresh;
 #[cfg(target_os = "linux")]
 mod run_log;
 pub mod scan;
+pub mod since;
 pub mod suitability;

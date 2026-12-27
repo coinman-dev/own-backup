@@ -33,6 +33,7 @@ use own_backup_common::tr;
 use own_backup_common::types::FileSystem;
 use own_backup_refresh::map::{DiskMap, MapChanges, MapSnapshot};
 use own_backup_refresh::refresh::{KeptFile, RefreshSummary, Work};
+use own_backup_refresh::since::{History, Since};
 use own_backup_refresh::scan::{Progress, ScanSummary, Settings, SlowFile};
 #[cfg(any(not(target_os = "linux"), test))]
 use own_backup_refresh::suitability;
@@ -170,6 +171,9 @@ pub struct LastScan {
     /// The refresh made from this check, if any.
     #[serde(default)]
     pub refresh: Option<LastRefresh>,
+    /// The files that were refreshed before this check, as it found them.
+    #[serde(default)]
+    pub since: Option<Since>,
 }
 
 /// A refresh, with all its parts when it was stopped and continued.
@@ -532,7 +536,7 @@ impl Refresher {
             }
         };
         *self.checked.lock().unwrap() = Some((w.volume.into(), w.map.clone()));
-        let last = LastScan {
+        let mut last = LastScan {
             volume: w.volume.into(),
             volume_id: volume_id(w.volume).unwrap_or_default(),
             started_at: w.started.to_rfc3339(),
@@ -541,11 +545,17 @@ impl Refresher {
             report: name,
             summary,
             refresh: None,
+            since: None,
         };
         // The previous report of this volume goes: a report lists every file
         // and can take hundreds of megabytes. So does the log of the refresh
-        // made from it.
+        // made from it, once it is known what it moved.
         let previous = self.last(w.volume, None);
+        let earlier = previous.as_ref().filter(|p| p.volume_id == last.volume_id);
+        last.since = self.since(&last, earlier).unwrap_or_else(|e| {
+            tracing::warn!(volume = %last.volume, error = %e, "the refreshed files could not be compared");
+            None
+        });
         self.write_record(&last)?;
         if let Some(prev) = previous.filter(|p| p.report != last.report) {
             let _ = std::fs::remove_file(self.dir.join(prev.report));
@@ -554,6 +564,28 @@ impl Refresher {
             }
         }
         Ok(last)
+    }
+
+    /// How the files refreshed before the check `last` do now; `earlier`: the
+    /// check before it, with the refresh made from that.
+    fn since(&self, last: &LastScan, earlier: Option<&LastScan>) -> io::Result<Option<Since>> {
+        let file = self.dir.join(format!("{}.moved", file_stem(&last.volume)));
+        let mut history = History::load(&file, last.volume_id);
+        if let Some(refresh) = earlier.and_then(|e| e.refresh.as_ref()) {
+            let log = self.dir.join(&refresh.log);
+            if log.exists() {
+                history.add(&log)?;
+            }
+        }
+        if history.is_empty() {
+            let _ = std::fs::remove_file(&file);
+            return Ok(None);
+        }
+        // Kept before it is compared: the log goes with this check.
+        history.save(&file)?;
+        let since = history.compare(&self.dir.join(&last.report))?;
+        history.save(&file)?;
+        Ok(since)
     }
 
     /// `limit` files of a list from `offset` on. An empty page past its end.
@@ -1265,6 +1297,7 @@ mod tests {
                 slow_files: 3,
                 ..Default::default()
             },
+            since: None,
             refresh: None,
         };
         write_atomic(&r.record_path("C:"), serde_json::to_string(&last).unwrap().as_bytes()).unwrap();
@@ -1291,6 +1324,7 @@ mod tests {
                 slow_bytes: 5,
                 ..Default::default()
             },
+            since: None,
             refresh: None,
         });
         let run = activity_record("C:", started, &ok, false, false);
@@ -1311,6 +1345,7 @@ mod tests {
             duration_secs: 0.0,
             report: String::new(),
             summary: ScanSummary::default(),
+            since: None,
             refresh: Some(LastRefresh {
                 started_at: String::new(),
                 finished_at: String::new(),

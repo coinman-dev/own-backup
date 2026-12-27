@@ -8,7 +8,7 @@
   import { isWindows } from '../lib/platformStore.svelte';
   import { formatBytes, formatDate, formatDuration, formatTimeLeft } from '../lib/format';
   import { ssd, ssdMap, listenSsd, loadLast, loadState, loadVolumes, askRefresh, startRefresh, startScan, stopScan } from '../lib/ssdStore.svelte';
-  import type { SsdLastBrief, SsdPreflight, SsdProgress, SsdVolumeRow } from '../lib/types';
+  import type { SsdLastBrief, SsdPreflight, SsdSince, SsdProgress, SsdVolumeRow } from '../lib/types';
   import Modal from '../components/Modal.svelte';
   import SsdFilesModal from '../components/SsdFilesModal.svelte';
   import SsdVolumeMap from '../components/SsdVolumeMap.svelte';
@@ -233,6 +233,19 @@
   };
   const reasonText = (code: string) => (REASONS[code] ?? m.ssd_kept_failed)();
 
+  /** Whole days from `then` to `now` (ms). */
+  const days = (then: number, now: number) => Math.floor((now - then) / DAY);
+
+  /** What the refreshed files say of the disk, at a check made at `checked`. */
+  function sinceVerdict(s: SsdSince, checked: number): { text: string; bad: boolean } {
+    if (s.slow_again > 0) {
+      const worn = s.slow_again_bytes * 10 >= s.bytes;
+      const what = { count: s.slow_again, size: formatBytes(s.slow_again_bytes) };
+      return { text: worn ? m.ssd_since_worn(what) : m.ssd_since_some(what), bad: true };
+    }
+    return { text: days(s.to * 1000, checked) < 2 ? m.ssd_since_early() : m.ssd_since_good(), bad: false };
+  }
+
   /** The list of files shown in its own window: `slow`, or a reason. */
   let openList = $state<string | null>(null);
 
@@ -445,7 +458,14 @@
               </div>
             {/each}
           </div>
-          {#if s.status === 'completed' && s.moved_files > 0}<p class="muted small note">{m.ssd_done_again()}</p>{/if}
+          {#if s.status === 'completed' && s.moved_files > 0}
+            {@const passed = days(Date.parse(r.finished_at), Date.now())}
+            {#if passed >= 3}
+              <p class="attention">{m.ssd_done_check_now({ days: passed })}</p>
+            {:else}
+              <p class="muted small note">{m.ssd_done_again()}</p>
+            {/if}
+          {/if}
         </div>
       {/if}
 
@@ -482,6 +502,22 @@
               <span class="v" class:bad={s.health.status === 'failing'} title={s.health.detail}>{healthText(s.health.status)}</span>
             </div>
           </div>
+          {#if l.since}
+            {@const e = l.since}
+            {@const verdict = sinceVerdict(e, Date.parse(l.finished_at))}
+            <div class="since">
+              <div class="k">{m.ssd_since_title({ count: e.files, size: formatBytes(e.bytes), date: formatDate(new Date(e.from * 1000).toISOString()) })}</div>
+              <div class="stats">
+                <div><span class="k">{m.ssd_since_before()}</span><span class="v">{m.ssd_speed({ speed: Math.round(e.before_mbps) })}</span></div>
+                <div><span class="k">{m.ssd_since_after()}</span><span class="v">{m.ssd_speed({ speed: Math.round(e.after_mbps) })}</span></div>
+                <div><span class="k">{m.ssd_since_now()}</span><span class="v">{m.ssd_speed({ speed: Math.round(e.now_mbps) })}</span></div>
+                <div><span class="k">{m.ssd_since_again()}</span><span class="v" class:bad={e.slow_again > 0}>{e.slow_again}</span></div>
+                {#if e.still_slow > 0}<div><span class="k">{m.ssd_since_still()}</span><span class="v bad">{e.still_slow}</span></div>{/if}
+                {#if e.fast_since > 0}<div><span class="k">{m.ssd_since_faster()}</span><span class="v">{e.fast_since}</span></div>{/if}
+              </div>
+              <p class={verdict.bad ? 'attention' : 'good'}>{verdict.text}</p>
+            </div>
+          {/if}
           {#if s.fast_after_wait > 0}<p class="muted small">{m.ssd_fast_after_wait({ count: s.fast_after_wait })}</p>{/if}
           {#if s.slow_files === 0 && s.status !== 'stopped'}
             <p class="good">{s.compressed_files > 0 ? m.ssd_none_slow_read() : m.ssd_none_slow()}</p>
@@ -630,6 +666,8 @@
   .stats .k { color: var(--text-muted); font-size: 12px; }
   .stats .v { color: var(--head); font-weight: 600; }
   .stats .v.bad { color: var(--error-text); }
+  .since { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); font-size: 13px; }
+  .since > .k { color: var(--text-secondary); margin-bottom: 8px; }
   .open-list { display: inline-flex; align-items: baseline; gap: 8px; align-self: flex-start; background: none; border: none; padding: 0; font: inherit; font-weight: 600; color: var(--head); cursor: pointer; }
   .open-list.bad { color: var(--error-text); }
   .open-list span { font-size: 12px; font-weight: 400; color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px; }
