@@ -127,7 +127,7 @@ index 75dc9c9cfdd4183224bfbf4e51a5d39ab6392ef6..abee01ed21635b4bcdf5b7cfd4e7ec1d
  pub enum SmartStatus {
      Healthy,
 diff --git a/src/control.rs b/src/control.rs
-index e001e99c4e5923e079d0b267e2e35c4bdc592571..5ddabe8b9b09702bc0b4bd55064e8596e0a416dd 100644
+index e001e99c4e5923e079d0b267e2e35c4bdc592571..469b540deb0babf3851397ce568bd9f0aba8bcf7 100644
 --- a/src/control.rs
 +++ b/src/control.rs
 @@ -5,9 +5,11 @@
@@ -144,7 +144,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..5ddabe8b9b09702bc0b4bd55064e8596
  use std::sync::{Arc, Mutex};
  use std::time::{Duration, Instant};
  
-@@ -74,6 +76,100 @@ pub struct ProgressUpdate {
+@@ -74,6 +76,106 @@ pub struct ProgressUpdate {
  
  pub type ProgressReporter = Arc<dyn Fn(ProgressUpdate) + Send + Sync>;
  
@@ -167,6 +167,12 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..5ddabe8b9b09702bc0b4bd55064e8596
 +    Moved {
 +        before: &'a Layout,
 +        after: &'a Layout,
++    },
++    /// Refresh is about to move data of the file of this thread: from where, and the places it is
++    /// written to, each a start on the volume and a length in bytes.
++    Moving {
++        from: (u64, u64),
++        to: &'a [(u64, u64)],
 +    },
 +    /// Refresh moved this much more of the file of this thread.
 +    MovedPart { bytes: u64 },
@@ -245,7 +251,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..5ddabe8b9b09702bc0b4bd55064e8596
  pub struct Control {
      key_paused: AtomicBool,
      stop: AtomicBool,
-@@ -85,6 +181,9 @@ pub struct Control {
+@@ -85,6 +187,9 @@ pub struct Control {
      reporter: Mutex<Option<ProgressReporter>>,
      confirmer: Mutex<Option<Confirmer>>,
      cli: AtomicBool,
@@ -255,7 +261,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..5ddabe8b9b09702bc0b4bd55064e8596
  }
  
  impl Control {
-@@ -100,9 +199,50 @@ impl Control {
+@@ -100,9 +205,50 @@ impl Control {
              reporter: Mutex::new(None),
              confirmer: Mutex::new(None),
              cli: AtomicBool::new(false),
@@ -306,7 +312,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..5ddabe8b9b09702bc0b4bd55064e8596
      /// The command line calls this. Then `cli_note` shows its text.
      pub fn set_cli(&self) {
          self.cli.store(true, Ordering::Relaxed);
-@@ -204,6 +344,56 @@ mod tests {
+@@ -204,6 +350,56 @@ mod tests {
          lines
      }
  
@@ -2570,7 +2576,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..d53399138739628d2e9351b62ad21561
 +    }
  }
 diff --git a/src/sys/linux.rs b/src/sys/linux.rs
-index c7283a2b616da8fe790271355c3d6105b3727c1b..6f824292bb718bb521d05e4a09006baed7429894 100644
+index c7283a2b616da8fe790271355c3d6105b3727c1b..dd57956483bf2f24b8358548a4fe431da4fd7145 100644
 --- a/src/sys/linux.rs
 +++ b/src/sys/linux.rs
 @@ -4,10 +4,10 @@ use super::{MoveStats, RelocOptions};
@@ -2680,7 +2686,7 @@ index c7283a2b616da8fe790271355c3d6105b3727c1b..6f824292bb718bb521d05e4a09006bae
      let r = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) };
      if r == 0 {
          unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK) };
-@@ -75,7 +122,79 @@ pub fn has_other_writers(p: &Path) -> Option<bool> {
+@@ -75,7 +122,98 @@ pub fn has_other_writers(p: &Path) -> Option<bool> {
      }
  }
  
@@ -2746,6 +2752,25 @@ index c7283a2b616da8fe790271355c3d6105b3727c1b..6f824292bb718bb521d05e4a09006bae
 +}
 +
  pub fn layout(f: &File, m: &Meta, _block: u64) -> io::Result<Layout> {
++    layout_with(f, m, FIEMAP_EXTENT_UNWRITTEN)
++}
++
++/// Own Backup: the places set aside for `[offset, offset + len)` of a donor file, nothing being
++/// written there yet. For the disk map alone: none when they cannot be told.
++fn donor_places(donor: &File, offset: u64, len: u64) -> Vec<(u64, u64)> {
++    let layout = super::meta(donor).and_then(|m| layout_with(donor, &m, 0));
++    let places = layout.iter().flat_map(|l| l.on_disk());
++    places
++        .filter_map(|e| {
++            let from = e.logical.max(offset);
++            let left = (e.logical + e.len).min(offset + len).checked_sub(from)?;
++            Some((e.physical? + (from - e.logical), left))
++        })
++        .collect()
++}
++
++/// `placeless`: the flags of an extent, besides the usual, that leave it without a place.
++fn layout_with(f: &File, m: &Meta, placeless: u32) -> io::Result<Layout> {
 +    // Own Backup: ntfs3 does not tell the places of these, and writes a warning to the kernel log
 +    // for each one that is asked.
 +    if m.compressed || m.reparse {
@@ -2760,7 +2785,7 @@ index c7283a2b616da8fe790271355c3d6105b3727c1b..6f824292bb718bb521d05e4a09006bae
      let mut l = Layout {
          known: true,
          ..Default::default()
-@@ -134,8 +253,12 @@ pub fn layout(f: &File, m: &Meta, _block: u64) -> io::Result<Layout> {
+@@ -134,8 +272,12 @@ pub fn layout(f: &File, m: &Meta, _block: u64) -> io::Result<Layout> {
              if flags & FIEMAP_EXTENT_DATA_ENCRYPTED != 0 {
                  l.encrypted = true;
              }
@@ -2769,12 +2794,12 @@ index c7283a2b616da8fe790271355c3d6105b3727c1b..6f824292bb718bb521d05e4a09006bae
 -                & (FIEMAP_EXTENT_UNKNOWN | FIEMAP_EXTENT_DELALLOC | FIEMAP_EXTENT_UNWRITTEN)
 +                & (FIEMAP_EXTENT_UNKNOWN
 +                    | FIEMAP_EXTENT_DELALLOC
-+                    | FIEMAP_EXTENT_UNWRITTEN
++                    | placeless
 +                    | FIEMAP_EXTENT_DATA_INLINE)
                  != 0;
              l.extents.push(Extent {
                  logical,
-@@ -199,6 +322,7 @@ fn fs_name(t: i64) -> String {
+@@ -199,6 +341,7 @@ fn fs_name(t: i64) -> String {
          0x4d44 => "vfat".into(),
          0x2011_BAB0 => "exfat".into(),
          0x5346_544e => "ntfs".into(),
@@ -2782,7 +2807,7 @@ index c7283a2b616da8fe790271355c3d6105b3727c1b..6f824292bb718bb521d05e4a09006bae
          x => format!("0x{x:x}"),
      }
  }
-@@ -314,7 +438,7 @@ impl Relocator {
+@@ -314,7 +457,7 @@ impl Relocator {
      ) -> io::Result<bool> {
          let bs = self.block;
          // MOVE_EXT requires the original to be open for reading and writing; nothing is written here
@@ -2791,7 +2816,7 @@ index c7283a2b616da8fe790271355c3d6105b3727c1b..6f824292bb718bb521d05e4a09006bae
          let checked = file.metadata()?;
          let reopened = orig.metadata()?;
          check_move_identity(
-@@ -343,6 +467,7 @@ impl Relocator {
+@@ -343,6 +486,7 @@ impl Relocator {
                      return Ok(false);
                  }
                  let len = (end - start).min(max);
@@ -2799,7 +2824,23 @@ index c7283a2b616da8fe790271355c3d6105b3727c1b..6f824292bb718bb521d05e4a09006bae
                  if unsafe {
                      libc::fallocate(
                          donor.as_raw_fd(),
-@@ -367,11 +492,23 @@ impl Relocator {
+@@ -354,6 +498,15 @@ impl Relocator {
+                 {
+                     return Err(io::Error::last_os_error());
+                 }
++                if ctl.wants_disk_events() {
++                    ctl.disk_event(&crate::control::DiskEvent::Moving {
++                        from: (
++                            e.physical.unwrap_or(0) + (start * bs).saturating_sub(e.logical),
++                            len * bs,
++                        ),
++                        to: &donor_places(&donor, start * bs, len * bs),
++                    });
++                }
+                 let mut me = MoveExtent {
+                     reserved: 0,
+                     donor_fd: donor.as_raw_fd() as u32,
+@@ -367,11 +520,23 @@ impl Relocator {
                  let error = (result != 0).then(io::Error::last_os_error);
                  if error.is_none() && me.moved_len > 0 {
                      st.moved_bytes += me.moved_len * bs;
@@ -2823,7 +2864,7 @@ index c7283a2b616da8fe790271355c3d6105b3727c1b..6f824292bb718bb521d05e4a09006bae
                      failures += 1;
                      st.failures += 1;
                      if failures > 10
-@@ -395,6 +532,28 @@ impl Relocator {
+@@ -395,6 +560,28 @@ impl Relocator {
      }
  }
  
@@ -2852,7 +2893,7 @@ index c7283a2b616da8fe790271355c3d6105b3727c1b..6f824292bb718bb521d05e4a09006bae
  fn release_donor_range(donor: &File, offset: u64, len: u64) -> io::Result<()> {
      if unsafe {
          libc::fallocate(
-@@ -432,6 +591,42 @@ mod tests {
+@@ -432,6 +619,42 @@ mod tests {
          assert!(handle.cached);
      }
  
@@ -3011,10 +3052,64 @@ index 60a021578b88530438ab1422e76b6a669a61e8dc..7270e5f0b0b89c7869906f6bfd00c19c
  }
  
 diff --git a/src/sys/windows/relocation.rs b/src/sys/windows/relocation.rs
-index f9e87b26cf78027a34300ee46624a79e146db88d..c499a2fa7e610ca51c4ba89b70b1a77f46cba79f 100644
+index f9e87b26cf78027a34300ee46624a79e146db88d..a1671457ac863788ca7a3f9bca3fc2123b88a9f6 100644
 --- a/src/sys/windows/relocation.rs
 +++ b/src/sys/windows/relocation.rs
-@@ -247,6 +247,9 @@ impl Relocator {
+@@ -176,16 +176,16 @@ impl Relocator {
+         let cs = self.vol.block;
+         let max_chunk = (self.opt.max_chunk / cs).max(1);
+         let min_run = (1024 * 1024 / cs).clamp(1, max_chunk); // prefer free runs of at least 1 MB
+-        let to_c = |l: &Layout| -> Vec<(u64, u64, bool)> {
++        let to_c = |l: &Layout| -> Vec<(u64, u64, Option<u64>)> {
+             l.extents
+                 .iter()
+-                .map(|e| (e.logical / cs, e.len / cs, e.physical.is_some()))
++                .map(|e| (e.logical / cs, e.len / cs, e.physical))
+                 .collect()
+         };
+         let mut cur = to_c(layout);
+         let end = cur
+             .iter()
+-            .filter(|e| e.2)
++            .filter(|e| e.2.is_some())
+             .map(|e| e.0 + e.1)
+             .max()
+             .unwrap_or(0);
+@@ -199,7 +199,7 @@ impl Relocator {
+             if ctl.stopped() {
+                 return Ok(false);
+             }
+-            let Some(&(evcn, elen, on_disk)) = cur.iter().find(|e| e.0 <= v && v < e.0 + e.1)
++            let Some(&(evcn, elen, place)) = cur.iter().find(|e| e.0 <= v && v < e.0 + e.1)
+             else {
+                 match cur.iter().map(|e| e.0).filter(|&x| x > v).min() {
+                     Some(n) => {
+@@ -209,10 +209,10 @@ impl Relocator {
+                     None => break, // the file shrank during the move
+                 }
+             };
+-            if !on_disk {
++            let Some(place) = place else {
+                 v = evcn + elen;
+                 continue;
+-            }
++            };
+             let want = (evcn + elen - v).min(max_chunk);
+             let (lcn, len) = find_with_reload(
+                 self,
+@@ -230,6 +230,11 @@ impl Relocator {
+                 starting_lcn: lcn as i64,
+                 cluster_count: cnt,
+             };
++            let bytes = cnt as u64 * cs;
++            ctl.disk_event(&crate::control::DiskEvent::Moving {
++                from: (place + (v - evcn) * cs, bytes),
++                to: &[(lcn * cs, bytes)],
++            });
+             let mut ret = 0u32;
+             let ok = unsafe {
+                 DeviceIoControl(
+@@ -247,6 +252,9 @@ impl Relocator {
                  self.map.mark(lcn, cnt as u64);
                  v += cnt as u64;
                  st.moved_bytes += cnt as u64 * cs;
@@ -3024,7 +3119,7 @@ index f9e87b26cf78027a34300ee46624a79e146db88d..c499a2fa7e610ca51c4ba89b70b1a77f
                  st.moves += 1;
                  self.total_moves += 1;
                  continue;
-@@ -333,6 +336,61 @@ fn volume_bitmap(vol: &File, total: u64) -> io::Result<Vec<u8>> {
+@@ -333,6 +341,61 @@ fn volume_bitmap(vol: &File, total: u64) -> io::Result<Vec<u8>> {
      }
  }
  

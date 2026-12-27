@@ -72,6 +72,7 @@
   --map-moved: var(--success);
   --map-still-slow: #8c1d1d;
   --map-current: #20203a;
+  --map-writing: #d81b9a;
   /* Added to the lightness of a mapped source↔target pair (DiskMap, hsl): the
      pairs start at a dark 28 % green, drawn on a light card. */
   --pair-lift: 0%;
@@ -147,6 +148,7 @@
   --map-moved: var(--success);
   --map-still-slow: #b23a3a;
   --map-current: #ffffff;
+  --map-writing: #ff5fd2;
   --pair-lift: 24%;
 
   --overlay: rgba(4, 3, 12, 0.65);

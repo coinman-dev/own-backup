@@ -1577,6 +1577,7 @@
   "ssd_legend_moved": "Refreshed",
   "ssd_legend_still_slow": "Slow after the refresh too",
   "ssd_legend_current": "Being read now",
+  "ssd_legend_writing": "Being written now",
   "ssd_result_title": "Check of volume {volume}",
   "ssd_result_when": "{date}, took {duration}",
   "ssd_result_stopped": "The check was stopped — the result is incomplete.",

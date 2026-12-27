@@ -19,9 +19,12 @@
 //! the map either.
 //!
 //! The files being read now are not a state of a cell but a list beside the
-//! grid ([`MapSnapshot::current`]), which the window makes blink.
+//! grid ([`MapSnapshot::current`]), which the window makes blink. So are the
+//! places being written ([`MapSnapshot::writing`]): a piece is written in less
+//! than the second between two looks of the window, so all that was written
+//! since the last one is listed.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::thread::ThreadId;
 
 use serde::Serialize;
@@ -98,6 +101,8 @@ pub struct MapSnapshot {
     pub volume_bytes: u64,
     /// Cells being read now, in order.
     pub current: Vec<u32>,
+    /// Cells being written now, or since the last changes were taken.
+    pub writing: Vec<u32>,
     pub totals: Totals,
     /// The number of the last [`MapChanges`] this map already shows: a window
     /// that asked for it in the middle of a run drops changes up to it.
@@ -111,6 +116,8 @@ pub struct MapChanges {
     pub changes: Vec<[u32; 2]>,
     /// Cells being read now — always the whole list.
     pub current: Vec<u32>,
+    /// Cells being written now, or since the last changes.
+    pub writing: Vec<u32>,
     pub totals: Totals,
     /// 1, 2, 3… in the order they were taken.
     pub seq: u64,
@@ -139,6 +146,10 @@ pub struct DiskMap {
     moved: HashMap<ThreadId, Vec<Piece>>,
     /// Cells each reading thread is in now.
     current: HashMap<ThreadId, Vec<u32>>,
+    /// Cells each moving thread writes to now.
+    writing: HashMap<ThreadId, Vec<u32>>,
+    /// Cells written since changes were last taken.
+    written: BTreeSet<u32>,
     /// How many times changes were taken.
     seq: u64,
 }
@@ -166,6 +177,8 @@ impl DiskMap {
             files: HashMap::new(),
             moved: HashMap::new(),
             current: HashMap::new(),
+            writing: HashMap::new(),
+            written: BTreeSet::new(),
             seq: 0,
         }
     }
@@ -214,7 +227,7 @@ impl DiskMap {
     pub fn event(&mut self, thread: ThreadId, round: u8, event: &DiskEvent<'_>) {
         match *event {
             DiskEvent::ReadStarted { layout, .. } => {
-                let cells = self.cells_of(layout);
+                let cells = self.cells_of(on_disk(layout));
                 self.current.insert(thread, cells);
             }
             DiskEvent::Read { stage, extents, layout, cut } => {
@@ -287,6 +300,20 @@ impl DiskMap {
                     .collect();
                 self.apply(&pieces, true);
             }
+            DiskEvent::Moving { from, to } => {
+                let (read, written) = (self.cells_of([from]), self.cells_of(to.iter().copied()));
+                self.current.insert(thread, read);
+                self.writing.insert(thread, written);
+            }
+            DiskEvent::MovedPart { .. } => {
+                self.current.remove(&thread);
+                self.written.extend(self.writing.remove(&thread).into_iter().flatten());
+            }
+            // Also after a move that failed or was cut short.
+            DiskEvent::FileDone { .. } => {
+                self.current.remove(&thread);
+                self.writing.remove(&thread);
+            }
             DiskEvent::Moved { before, after } => {
                 let moved = self.relocate(before, after);
                 self.moved.insert(thread, moved);
@@ -312,17 +339,35 @@ impl DiskMap {
     }
 
     /// A move of all that lay in one part of the volume: what was in use
-    /// before it, and what is now, each place's start and length.
+    /// before it, and what is now, each place's start and length. Returns
+    /// the new places.
     #[cfg(target_os = "linux")]
-    pub(crate) fn places_changed(&mut self, before: &[(u64, u64)], after: &[(u64, u64)]) {
+    pub(crate) fn places_changed(&mut self, before: &[(u64, u64)], after: &[(u64, u64)]) -> Vec<(u64, u64)> {
         use crate::btrfs_refresh::as_layout;
-        self.relocate(&as_layout(before), &as_layout(after));
+        let new = self.relocate(&as_layout(before), &as_layout(after));
+        new.iter().map(|p| (p.start, p.len)).collect()
+    }
+
+    /// The place that is being written; `None`: it is written.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn writing_to(&mut self, place: Option<(u64, u64)>) {
+        self.written.extend(self.writing.drain().flat_map(|(_, cells)| cells));
+        if let Some(place) = place {
+            let cells = self.cells_of([place]);
+            self.writing.insert(std::thread::current().id(), cells);
+        }
+    }
+
+    /// These places were written just now.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn wrote(&mut self, places: &[(u64, u64)]) {
+        self.written.extend(self.cells_of(places.iter().copied()));
     }
 
     /// The part of the volume that is being moved; `None`: none now.
     #[cfg(target_os = "linux")]
     pub(crate) fn working_on(&mut self, place: Option<(u64, u64)>) {
-        let cells = place.map(|p| self.cells_of(&crate::btrfs_refresh::as_layout(&[p])));
+        let cells = place.map(|p| self.cells_of([p]));
         self.current.clear();
         self.current.extend(cells.map(|c| (std::thread::current().id(), c)));
     }
@@ -339,9 +384,11 @@ impl DiskMap {
         self.apply(&pieces, true);
     }
 
-    /// The run ended: nothing is being read any more.
+    /// The run ended: nothing is being read or written any more.
     pub fn finish(&mut self) {
         self.current.clear();
+        self.writing.clear();
+        self.written.clear();
     }
 
     pub fn snapshot(&self) -> MapSnapshot {
@@ -352,6 +399,7 @@ impl DiskMap {
             cell_bytes: self.cell_bytes,
             volume_bytes: self.volume_bytes,
             current: self.current_cells(),
+            writing: self.writing_cells(),
             totals: self.totals(),
             seq: self.seq,
         }
@@ -372,9 +420,12 @@ impl DiskMap {
         }
         changes.sort_unstable();
         self.seq += 1;
+        let writing = self.writing_cells();
+        self.written.clear();
         MapChanges {
             changes,
             current: self.current_cells(),
+            writing,
             totals: self.totals(),
             seq: self.seq,
         }
@@ -436,14 +487,20 @@ impl DiskMap {
         all
     }
 
-    fn cells_of(&self, layout: &Layout) -> Vec<u32> {
+    fn writing_cells(&self) -> Vec<u32> {
+        let now = self.writing.values().flatten();
+        let all: BTreeSet<u32> = now.chain(&self.written).copied().collect();
+        all.into_iter().take(CURRENT_CAP).collect()
+    }
+
+    /// The cells of these places: each a start and a length.
+    fn cells_of(&self, places: impl IntoIterator<Item = (u64, u64)>) -> Vec<u32> {
         let mut cells = Vec::new();
-        for e in layout.on_disk() {
-            let Some(start) = e.physical else { continue };
-            if e.len == 0 || start >= self.volume_bytes {
+        for (start, len) in places {
+            if len == 0 || start >= self.volume_bytes {
                 continue;
             }
-            let end = (start + e.len).min(self.volume_bytes);
+            let end = (start + len).min(self.volume_bytes);
             let (first, last) = (start / self.cell_bytes, (end - 1) / self.cell_bytes);
             cells.extend((first..=last).map(|c| c as u32));
             if cells.len() >= CURRENT_CAP {
@@ -523,6 +580,11 @@ impl DiskMap {
             self.dirty.push(cell as u32);
         }
     }
+}
+
+/// The places of a file on the disk: start and length.
+fn on_disk(layout: &Layout) -> impl Iterator<Item = (u64, u64)> + '_ {
+    layout.on_disk().filter_map(|e| Some((e.physical?, e.len)))
 }
 
 /// The places on the disk of `a` that are not places of `b`: start and length.
@@ -857,6 +919,30 @@ mod tests {
         assert_eq!(map.take_changes().current, vec![5]);
         map.finish();
         assert!(map.snapshot().current.is_empty());
+    }
+
+    #[test]
+    fn the_places_written_since_the_last_look_are_listed() {
+        let mut map = DiskMap::with_cells(64 * MIB, 64);
+        let me = std::thread::current().id();
+        let moving = |map: &mut DiskMap, from, to| {
+            map.event(me, 0, &DiskEvent::Moving { from: (from * MIB, MIB), to: &[(to * MIB, MIB)] });
+        };
+        moving(&mut map, 3, 20);
+        assert_eq!((map.snapshot().current, map.snapshot().writing), (vec![3], vec![20]));
+        map.event(me, 0, &DiskEvent::MovedPart { bytes: MIB });
+        moving(&mut map, 4, 21);
+        // The first was written between two looks: it is told once.
+        let c = map.take_changes();
+        assert_eq!((c.current, c.writing), (vec![4], vec![20, 21]));
+        assert_eq!(map.take_changes().writing, vec![21]);
+        // This one was refused.
+        map.event(me, 0, &DiskEvent::FileDone { again: false });
+        let c = map.take_changes();
+        assert!(c.current.is_empty() && c.writing.is_empty());
+        moving(&mut map, 5, 22);
+        map.finish();
+        assert!(map.snapshot().writing.is_empty());
     }
 
     #[test]

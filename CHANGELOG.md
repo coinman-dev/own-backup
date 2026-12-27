@@ -11,7 +11,8 @@
   nothing and lists the slow ones. The refresh writes them to the same disk anew — on Windows
   (NTFS) and on ext4 by moving them to a new place, on Btrfs by moving parts of the volume, on
   NTFS, exFAT and FAT32 in Linux by writing the same data again — and compares each file by its
-  SHA-256. A map of the volume shows the work and the file in hand; it goes on with the window
+  SHA-256. A map of the volume shows the work, the file in hand
+  and where the disk reads and writes now; it goes on with the window
   closed, and can be stopped and continued later. Each later check tells whether the refreshed
   files are still fast or the disk is worn out. See the guide, "SSD refresh".
 

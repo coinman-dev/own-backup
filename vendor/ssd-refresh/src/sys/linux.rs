@@ -184,6 +184,25 @@ pub fn ntfs_attributes(f: &File, m: &mut Meta) {
 }
 
 pub fn layout(f: &File, m: &Meta, _block: u64) -> io::Result<Layout> {
+    layout_with(f, m, FIEMAP_EXTENT_UNWRITTEN)
+}
+
+/// Own Backup: the places set aside for `[offset, offset + len)` of a donor file, nothing being
+/// written there yet. For the disk map alone: none when they cannot be told.
+fn donor_places(donor: &File, offset: u64, len: u64) -> Vec<(u64, u64)> {
+    let layout = super::meta(donor).and_then(|m| layout_with(donor, &m, 0));
+    let places = layout.iter().flat_map(|l| l.on_disk());
+    places
+        .filter_map(|e| {
+            let from = e.logical.max(offset);
+            let left = (e.logical + e.len).min(offset + len).checked_sub(from)?;
+            Some((e.physical? + (from - e.logical), left))
+        })
+        .collect()
+}
+
+/// `placeless`: the flags of an extent, besides the usual, that leave it without a place.
+fn layout_with(f: &File, m: &Meta, placeless: u32) -> io::Result<Layout> {
     // Own Backup: ntfs3 does not tell the places of these, and writes a warning to the kernel log
     // for each one that is asked.
     if m.compressed || m.reparse {
@@ -257,7 +276,7 @@ pub fn layout(f: &File, m: &Meta, _block: u64) -> io::Result<Layout> {
             let no_phys = flags
                 & (FIEMAP_EXTENT_UNKNOWN
                     | FIEMAP_EXTENT_DELALLOC
-                    | FIEMAP_EXTENT_UNWRITTEN
+                    | placeless
                     | FIEMAP_EXTENT_DATA_INLINE)
                 != 0;
             l.extents.push(Extent {
@@ -478,6 +497,15 @@ impl Relocator {
                 } != 0
                 {
                     return Err(io::Error::last_os_error());
+                }
+                if ctl.wants_disk_events() {
+                    ctl.disk_event(&crate::control::DiskEvent::Moving {
+                        from: (
+                            e.physical.unwrap_or(0) + (start * bs).saturating_sub(e.logical),
+                            len * bs,
+                        ),
+                        to: &donor_places(&donor, start * bs, len * bs),
+                    });
                 }
                 let mut me = MoveExtent {
                     reserved: 0,

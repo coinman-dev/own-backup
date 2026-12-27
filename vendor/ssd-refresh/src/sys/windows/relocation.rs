@@ -176,16 +176,16 @@ impl Relocator {
         let cs = self.vol.block;
         let max_chunk = (self.opt.max_chunk / cs).max(1);
         let min_run = (1024 * 1024 / cs).clamp(1, max_chunk); // prefer free runs of at least 1 MB
-        let to_c = |l: &Layout| -> Vec<(u64, u64, bool)> {
+        let to_c = |l: &Layout| -> Vec<(u64, u64, Option<u64>)> {
             l.extents
                 .iter()
-                .map(|e| (e.logical / cs, e.len / cs, e.physical.is_some()))
+                .map(|e| (e.logical / cs, e.len / cs, e.physical))
                 .collect()
         };
         let mut cur = to_c(layout);
         let end = cur
             .iter()
-            .filter(|e| e.2)
+            .filter(|e| e.2.is_some())
             .map(|e| e.0 + e.1)
             .max()
             .unwrap_or(0);
@@ -199,7 +199,7 @@ impl Relocator {
             if ctl.stopped() {
                 return Ok(false);
             }
-            let Some(&(evcn, elen, on_disk)) = cur.iter().find(|e| e.0 <= v && v < e.0 + e.1)
+            let Some(&(evcn, elen, place)) = cur.iter().find(|e| e.0 <= v && v < e.0 + e.1)
             else {
                 match cur.iter().map(|e| e.0).filter(|&x| x > v).min() {
                     Some(n) => {
@@ -209,10 +209,10 @@ impl Relocator {
                     None => break, // the file shrank during the move
                 }
             };
-            if !on_disk {
+            let Some(place) = place else {
                 v = evcn + elen;
                 continue;
-            }
+            };
             let want = (evcn + elen - v).min(max_chunk);
             let (lcn, len) = find_with_reload(
                 self,
@@ -230,6 +230,11 @@ impl Relocator {
                 starting_lcn: lcn as i64,
                 cluster_count: cnt,
             };
+            let bytes = cnt as u64 * cs;
+            ctl.disk_event(&crate::control::DiskEvent::Moving {
+                from: (place + (v - evcn) * cs, bytes),
+                to: &[(lcn * cs, bytes)],
+            });
             let mut ret = 0u32;
             let ok = unsafe {
                 DeviceIoControl(

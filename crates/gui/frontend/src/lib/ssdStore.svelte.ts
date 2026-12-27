@@ -43,6 +43,7 @@ export const ssdMap = {
   cellBytes: 0,
   volumeBytes: 0,
   current: [] as number[],
+  writing: [] as number[],
   totals: null as SsdMapTotals | null,
   /** The last changes applied. */
   seq: 0,
@@ -57,6 +58,7 @@ function setMap(volume: string, snap: SsdMapSnapshot): void {
     cellBytes: snap.cell_bytes,
     volumeBytes: snap.volume_bytes,
     current: snap.current,
+    writing: snap.writing,
     totals: snap.totals,
     seq: snap.seq,
   });
@@ -202,6 +204,7 @@ export async function listenSsd(): Promise<void> {
         if (cell < ssdMap.cells.length) ssdMap.cells[cell] = state;
       }
       ssdMap.current = ev.map.current;
+      ssdMap.writing = ev.map.writing;
       ssdMap.totals = ev.map.totals;
       ssdMap.seq = ev.map.seq;
       ssd.mapTick++;
@@ -209,6 +212,7 @@ export async function listenSsd(): Promise<void> {
       ssd.running = null;
       ssd.cancelling = false;
       ssdMap.current = [];
+      ssdMap.writing = [];
       ssd.mapTick++;
       if (ev.error) ssd.error = ev.error;
       ssd.ended = ev.last ? { volume: ev.volume, last: ev.last } : null;

@@ -3,7 +3,8 @@
   // volume from its start to its end, left to right and top to bottom, one
   // square per cell. The service counts in up to 16384 cells; neighbours are
   // merged here until the squares are large enough to see. A square shows the
-  // most important of what lies in it; those being read now blink.
+  // most important of what lies in it; those being read or
+  // written now blink.
   //
   // Drawn on a canvas, not as elements: the map changes every second
   // and has thousands of cells. The cells live in `ssdMap` (not reactive);
@@ -16,7 +17,7 @@
 
   interface Props {
     tick: number;
-    /** A check runs: the cells being read blink. */
+    /** A run is under way: the cells being read or written blink. */
     live: boolean;
     /** Out: bytes of the volume in one square, for the caption. */
     squareBytes?: number;
@@ -35,6 +36,7 @@
   let width = $state(0);
   let colors: string[] = [];
   let current = '';
+  let writing = '';
   let blinkOn = $state(true);
   let hover = $state('');
 
@@ -67,6 +69,7 @@
     const css = getComputedStyle(document.documentElement);
     colors = TOKENS.map((t) => css.getPropertyValue(t).trim() || '#888');
     current = css.getPropertyValue('--map-current').trim() || '#000';
+    writing = css.getPropertyValue('--map-writing').trim() || '#f0f';
   }
 
   function draw() {
@@ -90,8 +93,16 @@
       ctx.fillRect((i % cols) * step, Math.floor(i / cols) * step, size, size);
     };
     for (let i = 0; i < squares; i++) fill(i, colors[stateOf(i)]);
-    if (live && blinkOn) {
-      for (const c of ssdMap.current) if (c < ssdMap.cells.length) fill(Math.floor(c / group), current);
+    if (!live) return;
+    const squaresOf = (cells: number[]) => new Set(cells.filter((c) => c < ssdMap.cells.length).map((c) => Math.floor(c / group)));
+    const read = squaresOf(ssdMap.current);
+    const written = squaresOf(ssdMap.writing);
+    // A square both read and written shows one, then the other.
+    if (blinkOn) {
+      for (const i of read) fill(i, current);
+      for (const i of written) fill(i, writing);
+    } else {
+      for (const i of read) if (written.has(i)) fill(i, current);
     }
   }
 

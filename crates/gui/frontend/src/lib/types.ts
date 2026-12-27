@@ -1630,6 +1630,8 @@ export interface SsdMapSnapshot {
   volume_bytes: number;
   /** Cells being read now. */
   current: number[];
+  /** Cells written now, or since the last report. */
+  writing: number[];
   totals: SsdMapTotals;
   /** The last changes it already shows: those up to it are dropped. */
   seq: number;
@@ -1639,6 +1641,7 @@ export interface SsdMapSnapshot {
 export interface SsdMapChanges {
   changes: [number, number][];
   current: number[];
+  writing: number[];
   totals: SsdMapTotals;
   /** 1, 2, 3… in order. */
   seq: number;

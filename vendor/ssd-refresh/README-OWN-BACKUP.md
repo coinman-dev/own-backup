@@ -134,6 +134,10 @@ Changes (2026-12-25, 2026-12-26):
 - `src/control.rs`, `src/scan.rs`, `src/refresh.rs` (2026-12-27): the observer is
   told the path and size of each file before it is taken up
   (`DiskEvent::File`), for the window to name it.
+- `src/control.rs`, `src/sys/windows/relocation.rs`, `src/sys/linux.rs` (2026-12-27):
+  the observer is told where the next piece of a file is moved from and to
+  (`DiskEvent::Moving`), before the move; on Linux the place is that of the blocks set
+  aside in the donor file.
 - Tests for the observer in `src/control.rs`, `src/progress.rs`,
   `src/reader.rs` and `src/refresh/file_tests.rs`; the new fields in
   `src/gui_messages_tests.rs` and in a test of `src/verify.rs`.

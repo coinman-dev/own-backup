@@ -499,7 +499,9 @@ pub(crate) fn run(
                 let now = btrfs::used_places(&volume, &btrfs::chunks(&volume)?)?;
                 let mut map = map.lock().unwrap();
                 map.working_on(None);
-                map.places_changed(&places, &now);
+                // Where the kernel puts a chunk is not known before it is done.
+                let new = map.places_changed(&places, &now);
+                map.wrote(&new);
                 places = now;
             }
             let left = match moved {

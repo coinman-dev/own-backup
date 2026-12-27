@@ -619,8 +619,16 @@ impl Job<'_> {
             if lease.wanted() {
                 return (i, Some(Outcome::Busy));
             }
+            if let Some(map) = &self.map {
+                let mut map = map.lock().unwrap();
+                map.working_on(None);
+                map.writing_to(Some((p.place, p.len)));
+            }
             let start = Instant::now();
             let put = put(&self.volume, lease, bytes, p.place);
+            if let Some(map) = &self.map {
+                map.lock().unwrap().writing_to(None);
+            }
             if start.elapsed() > LONGEST && lease.wanted() {
                 let why = format!("The drive took {} s to write, and another program may have written at {} meanwhile.", start.elapsed().as_secs(), p.logical);
                 return (i, Some(Outcome::Damaged("VERIFY_FAILED", why)));

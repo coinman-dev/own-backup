@@ -96,6 +96,12 @@ pub enum DiskEvent<'a> {
         before: &'a Layout,
         after: &'a Layout,
     },
+    /// Refresh is about to move data of the file of this thread: from where, and the places it is
+    /// written to, each a start on the volume and a length in bytes.
+    Moving {
+        from: (u64, u64),
+        to: &'a [(u64, u64)],
+    },
     /// Refresh moved this much more of the file of this thread.
     MovedPart { bytes: u64 },
     /// What scan step 2, or one round of step 3, is going to do. Sent before its first file.

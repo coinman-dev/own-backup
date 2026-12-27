@@ -164,9 +164,10 @@ mod lab {
     }
 
     /// What a window hears of the work: when each report came, what was done
-    /// then, and the file it named.
+    /// then, and the file it named; what each cell of the map shows, and the
+    /// cells that were written.
     #[derive(Default)]
-    struct Heard(Vec<(std::time::Instant, String, String)>);
+    struct Heard(Vec<(std::time::Instant, String, String)>, Vec<u8>, std::collections::BTreeSet<usize>);
 
     async fn listen(heard: std::sync::Arc<std::sync::Mutex<Heard>>) -> Result<()> {
         use tokio_stream::StreamExt;
@@ -178,11 +179,22 @@ mod lab {
                 continue;
             }
             let e: Value = serde_json::from_str(&json)?;
+            if e["phase"] == "started" {
+                let cells = e["map"]["cells"].as_str().unwrap_or("");
+                heard.lock().unwrap().1 = cells.bytes().map(|c| c - b'0').collect();
+            }
             if e["phase"] == "progress" {
+                let number = |v: &Value| v.as_u64().unwrap() as usize;
+                let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+                let mut heard = heard.lock().unwrap();
+                for change in list(&e["map"]["changes"]) {
+                    heard.1[number(&change[0])] = number(&change[1]) as u8;
+                }
+                heard.2.extend(list(&e["map"]["writing"]).iter().map(number));
                 let text = |v: &Value| v.as_str().unwrap_or("").to_string();
                 let p = &e["progress"];
                 let what = format!("{} {}", text(&p["stage"]), text(&p["step"]));
-                heard.lock().unwrap().0.push((std::time::Instant::now(), what, text(&p["file"])));
+                heard.0.push((std::time::Instant::now(), what, text(&p["file"])));
             }
         }
         Ok(())
@@ -197,6 +209,10 @@ mod lab {
             let middle = sorted[sorted.len() / 2];
             let named: std::collections::BTreeSet<&str> = self.0.iter().filter(|h| !h.2.is_empty()).map(|h| h.1.as_str()).collect();
             println!("HEARD {} reports, {middle:.2} s apart; files named in {named:?}, e.g. {:?}", self.0.len(), self.0.iter().rev().find(|h| !h.2.is_empty()).map(|h| &h.2));
+            // What blinked as written is where the refreshed data is now.
+            let moved = self.2.iter().filter(|&&c| self.1[c] >= 6).count();
+            println!("WRITING {} cells blinked, {moved} of them show refreshed data at the end", self.2.len());
+            assert!(!self.2.is_empty() && moved * 10 >= self.2.len() * 9);
             assert!((0.9..1.6).contains(&middle), "{sorted:?}");
             assert!(self.0.iter().any(|h| h.1.starts_with("refresh") && h.2.starts_with(SLOW)));
         }

@@ -422,6 +422,9 @@
           {/each}
           {#if ssd.running}
             <span class="item"><i class="cur"></i>{m.ssd_legend_current()}</span>
+            {#if ssd.running.progress?.stage === 'refresh'}
+              <span class="item"><i class="cur writing"></i>{m.ssd_legend_writing()}</span>
+            {/if}
           {/if}
         </div>
         <p class="muted small note">{m.ssd_map_note()}</p>
@@ -657,6 +660,7 @@
   .legend .item { display: inline-flex; align-items: center; gap: 6px; }
   .legend i { width: 11px; height: 11px; border-radius: 2px; display: inline-block; }
   .legend i.cur { background: var(--map-current); animation: blink 1s steps(1) infinite; }
+  .legend i.cur.writing { background: var(--map-writing); }
   @keyframes blink { 50% { opacity: 0.2; } }
   .note { margin: 8px 0 0; }
 

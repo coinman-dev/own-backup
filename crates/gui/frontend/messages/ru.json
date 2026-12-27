@@ -1609,6 +1609,7 @@
   "ssd_legend_moved": "Обновлено",
   "ssd_legend_still_slow": "Медленно и после обновления",
   "ssd_legend_current": "Читается сейчас",
+  "ssd_legend_writing": "Записывается сейчас",
   "ssd_result_title": "Результат проверки тома {volume}",
   "ssd_result_when": "{date}, длилась {duration}",
   "ssd_result_stopped": "Проверка была остановлена — результат неполный.",
