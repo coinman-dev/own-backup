@@ -32,7 +32,7 @@ use ssd_refresh::reader::{ReadOptions, Sample};
 use ssd_refresh::refresh::RefreshOptions;
 use ssd_refresh::report::{read_refresh, read_scan};
 
-use crate::estimate::RefreshEstimator;
+use crate::estimate::{Current, RefreshEstimator};
 use crate::map::{Cell, DiskMap};
 use crate::scan::{Progress, SAMPLE};
 
@@ -376,19 +376,23 @@ pub fn run(
     let start = Instant::now();
     let todo = work(report, resume.then_some(log))?;
     let estimate = Arc::new(Mutex::new(RefreshEstimator::new(todo.bytes, todo.secs)));
+    let current = Arc::new(Mutex::new(Current::default()));
     {
-        let estimate = estimate.clone();
+        let (estimate, current) = (estimate.clone(), current.clone());
         ctl.set_progress_reporter(Arc::new(move |u: ProgressUpdate| {
             if u.stage == Stage::Refresh {
                 let shown = estimate.lock().unwrap().shown(start.elapsed().as_secs_f64(), &u);
-                on_progress(shown);
+                let (file, file_size) = current.lock().unwrap().file();
+                on_progress(Progress { file, file_size, ..shown });
             }
         }));
     }
     {
         let map = map.clone();
         ctl.set_disk_observer(Arc::new(move |event: &DiskEvent<'_>| {
-            estimate.lock().unwrap().event(start.elapsed().as_secs_f64(), event);
+            let now = start.elapsed().as_secs_f64();
+            estimate.lock().unwrap().event(now, event);
+            current.lock().unwrap().event(now, event);
             if let Some(map) = &map {
                 map.lock().unwrap().event(std::thread::current().id(), 0, event);
             }

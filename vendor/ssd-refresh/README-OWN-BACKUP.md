@@ -131,6 +131,9 @@ Changes (2026-12-25, 2026-12-26):
   usual SIGIO ends the process when another program opens the file in that
   moment. Own Backup writes such files anew itself
   (`crates/refresh/src/in_place.rs`).
+- `src/control.rs`, `src/scan.rs`, `src/refresh.rs` (2026-12-27): the observer is
+  told the path and size of each file before it is taken up
+  (`DiskEvent::File`), for the window to name it.
 - Tests for the observer in `src/control.rs`, `src/progress.rs`,
   `src/reader.rs` and `src/refresh/file_tests.rs`; the new fields in
   `src/gui_messages_tests.rs` and in a test of `src/verify.rs`.

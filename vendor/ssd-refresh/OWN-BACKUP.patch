@@ -127,7 +127,7 @@ index 75dc9c9cfdd4183224bfbf4e51a5d39ab6392ef6..abee01ed21635b4bcdf5b7cfd4e7ec1d
  pub enum SmartStatus {
      Healthy,
 diff --git a/src/control.rs b/src/control.rs
-index e001e99c4e5923e079d0b267e2e35c4bdc592571..a283ef5b5feeb0bb42b85150a80073e4e46683c7 100644
+index e001e99c4e5923e079d0b267e2e35c4bdc592571..5ddabe8b9b09702bc0b4bd55064e8596e0a416dd 100644
 --- a/src/control.rs
 +++ b/src/control.rs
 @@ -5,9 +5,11 @@
@@ -137,13 +137,14 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..a283ef5b5feeb0bb42b85150a80073e4
 +use crate::common::Layout;
 +use crate::reader::ExtentTiming;
  use std::io;
- use std::path::PathBuf;
+-use std::path::PathBuf;
 -use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::path::{Path, PathBuf};
 +use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
  use std::sync::{Arc, Mutex};
  use std::time::{Duration, Instant};
  
-@@ -74,6 +76,98 @@ pub struct ProgressUpdate {
+@@ -74,6 +76,100 @@ pub struct ProgressUpdate {
  
  pub type ProgressReporter = Arc<dyn Fn(ProgressUpdate) + Send + Sync>;
  
@@ -171,6 +172,8 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..a283ef5b5feeb0bb42b85150a80073e4
 +    MovedPart { bytes: u64 },
 +    /// What scan step 2, or one round of step 3, is going to do. Sent before its first file.
 +    Planned { stage: Stage, plan: ReadPlan },
++    /// The file this thread takes up next, for the window to name it. Sent before `FileStarted`.
++    File { path: &'a Path, bytes: u64 },
 +    /// This thread takes up a file. `bytes` is what the plan counted for it; `None`: the plan
 +    /// counted it as a file that is not measured.
 +    FileStarted { bytes: Option<u64>, large: bool },
@@ -242,7 +245,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..a283ef5b5feeb0bb42b85150a80073e4
  pub struct Control {
      key_paused: AtomicBool,
      stop: AtomicBool,
-@@ -85,6 +179,9 @@ pub struct Control {
+@@ -85,6 +181,9 @@ pub struct Control {
      reporter: Mutex<Option<ProgressReporter>>,
      confirmer: Mutex<Option<Confirmer>>,
      cli: AtomicBool,
@@ -252,7 +255,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..a283ef5b5feeb0bb42b85150a80073e4
  }
  
  impl Control {
-@@ -100,9 +197,50 @@ impl Control {
+@@ -100,9 +199,50 @@ impl Control {
              reporter: Mutex::new(None),
              confirmer: Mutex::new(None),
              cli: AtomicBool::new(false),
@@ -303,7 +306,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..a283ef5b5feeb0bb42b85150a80073e4
      /// The command line calls this. Then `cli_note` shows its text.
      pub fn set_cli(&self) {
          self.cli.store(true, Ordering::Relaxed);
-@@ -204,6 +342,56 @@ mod tests {
+@@ -204,6 +344,56 @@ mod tests {
          lines
      }
  
@@ -1822,7 +1825,7 @@ index 7de621401a2b347f5e283cbe4247f218fe552674..40d31ea39889fb4e8146a5a4cc649bc4
 +    }
 +}
 diff --git a/src/refresh.rs b/src/refresh.rs
-index e966f3ac09c3350a1bb62e945c7a0d00d44a1a07..d876939aa30d25899c651e4fb18cc26bf48b6ce3 100644
+index e966f3ac09c3350a1bb62e945c7a0d00d44a1a07..b56a69224dc6eb59ba929084ff350181ab48f1c4 100644
 --- a/src/refresh.rs
 +++ b/src/refresh.rs
 @@ -7,13 +7,13 @@
@@ -1912,11 +1915,15 @@ index e966f3ac09c3350a1bb62e945c7a0d00d44a1a07..d876939aa30d25899c651e4fb18cc26b
          };
          let mut w = CsvWriter::from_locked(locked_out, &HEADER[..width], o.resume)?;
          let prog = Progress::new(
-@@ -429,7 +463,13 @@ fn process_files(
+@@ -429,7 +463,17 @@ fn process_files(
              outcome.status = RunStatus::Stopped;
              break;
          }
-+        // Own Backup: for the estimate of the time left.
++        // Own Backup: for the window, and the estimate of the time left.
++        ctl.disk_event(&DiskEvent::File {
++            path: Path::new(path),
++            bytes: *size,
++        });
 +        ctl.disk_event(&DiskEvent::FileStarted {
 +            bytes: Some(*size),
 +            large: true,
@@ -1926,7 +1933,7 @@ index e966f3ac09c3350a1bb62e945c7a0d00d44a1a07..d876939aa30d25899c651e4fb18cc26b
          let volume_lost = !matches!(
              row.status.as_str(),
              "OK" | "CHANGED" | "DRYRUN" | "CONTROL" | "MISMATCH" | "VERIFY_FAILED"
-@@ -517,10 +557,15 @@ struct Run<'a> {
+@@ -517,10 +561,15 @@ struct Run<'a> {
      ctl: Arc<Control>,
      reloc: Option<Relocator>,
      q: sys::IoQueue,
@@ -1942,7 +1949,7 @@ index e966f3ac09c3350a1bb62e945c7a0d00d44a1a07..d876939aa30d25899c651e4fb18cc26b
      path: String,
      size: u64,
      status: String,
-@@ -585,6 +630,7 @@ impl Run<'_> {
+@@ -585,6 +634,7 @@ impl Run<'_> {
      fn process(&mut self, path: &Path, log: &dyn Fn(&str)) -> Row {
          let mut row = Row {
              path: path.to_string_lossy().into_owned(),
@@ -1951,7 +1958,7 @@ index e966f3ac09c3350a1bb62e945c7a0d00d44a1a07..d876939aa30d25899c651e4fb18cc26b
          };
          if let Err(e) = self.process_inner(path, &mut row, log) {
 diff --git a/src/scan.rs b/src/scan.rs
-index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..bf2e30b2b38bd43d2ac06a98b32dba910afbce71 100644
+index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..d53399138739628d2e9351b62ad2156109ba64bc 100644
 --- a/src/scan.rs
 +++ b/src/scan.rs
 @@ -10,8 +10,10 @@
@@ -2164,12 +2171,13 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..bf2e30b2b38bd43d2ac06a98b32dba91
                  loop {
                      if ctl.stopped() {
                          break;
-@@ -306,7 +405,15 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -306,7 +405,16 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                          small.get(next_small.fetch_add(1, Ordering::Relaxed))
                      };
                      let Some(&i) = pick else { break };
 -                    let (row, first) = scan_one(&files[i].0, vol, o, first_pass, &mut q, seen, ctl);
 +                    let (path, size, unmeasured) = &files[i];
++                    ctl.disk_event(&DiskEvent::File { path, bytes: *size });
 +                    ctl.disk_event(&DiskEvent::FileStarted {
 +                        bytes: unmeasured.is_none().then(|| to_read(*size, o)),
 +                        large: *size >= LARGE_FILE,
@@ -2181,7 +2189,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..bf2e30b2b38bd43d2ac06a98b32dba91
                      if ctl.stopped() && row.status == "ERROR" {
                          break; // stopped during this file: no row, so --resume reads it again
                      }
-@@ -329,6 +436,9 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -329,6 +437,9 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                      if row.status == "ERROR" {
                          prog.add_error();
                      }
@@ -2191,7 +2199,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..bf2e30b2b38bd43d2ac06a98b32dba91
                      if let Err(e) = w.scan_row(row.values(width)) {
                          write_err.get_or_insert(e);
                          ctl.request_stop();
-@@ -363,7 +473,8 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -363,7 +474,8 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
              ctl.paragraph(
                  2,
                  &format!(
@@ -2201,7 +2209,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..bf2e30b2b38bd43d2ac06a98b32dba91
                      priority_words(o.read.measure_priority),
                      RECHECK_GAP.as_secs(),
                      o.read.allowance_ms
-@@ -371,7 +482,7 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -371,7 +483,7 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
              );
          }
          let mut round_start = Instant::now();
@@ -2210,7 +2218,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..bf2e30b2b38bd43d2ac06a98b32dba91
              let todo: Vec<usize> = (0..to_check.len())
                  .filter(|&i| to_check[i].0.slow)
                  .collect();
-@@ -411,6 +522,12 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -411,6 +523,12 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                  fmt_bytes(bytes)
              ));
              round_start = Instant::now();
@@ -2223,11 +2231,12 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..bf2e30b2b38bd43d2ac06a98b32dba91
              let prog = Progress::new(Phase::Recheck(round), todo.len() as u64, bytes, ctl.clone());
              let mut q = sys::IoQueue::new(o.read.qd, o.read.chunk);
              for &i in &todo {
-@@ -419,8 +536,14 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -419,8 +537,15 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                      break;
                  }
                  ctl.wait_while_paused();
-+                file_started(bytes_again(&to_check[i]), &ctl);
++                let row = &to_check[i].0;
++                file_started(&row.path, row.size, bytes_again(&to_check[i]), &ctl);
                  let (row, res) = &mut to_check[i];
 -                recheck(row, res, &vol, o, &mut q, &ctl);
 +                if o.once {
@@ -2239,7 +2248,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..bf2e30b2b38bd43d2ac06a98b32dba91
                  prog.add_file(row.size);
                  if row.slow {
                      prog.add_slow();
-@@ -434,13 +557,21 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -434,13 +559,21 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                  fmt_count(still as u64)
              ));
          }
@@ -2263,7 +2272,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..bf2e30b2b38bd43d2ac06a98b32dba91
          if !to_check.is_empty() {
              ctl.message(&format!(
                  "  The check of {} did not finish. {} not in the report.",
-@@ -481,6 +612,43 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+@@ -481,6 +614,47 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
      Ok(outcome)
  }
  
@@ -2297,7 +2306,11 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..bf2e30b2b38bd43d2ac06a98b32dba91
 +    });
 +}
 +
-+fn file_started(bytes: u64, ctl: &Control) {
++fn file_started(path: &str, size: u64, bytes: u64, ctl: &Control) {
++    ctl.disk_event(&DiskEvent::File {
++        path: Path::new(path),
++        bytes: size,
++    });
 +    ctl.disk_event(&DiskEvent::FileStarted {
 +        bytes: Some(bytes),
 +        large: bytes >= LARGE_FILE,
@@ -2307,7 +2320,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..bf2e30b2b38bd43d2ac06a98b32dba91
  fn fmt_duration(d: Duration) -> String {
      let s = d.as_secs();
      if s >= 3600 {
-@@ -570,6 +738,7 @@ impl Row {
+@@ -570,6 +744,7 @@ impl Row {
  fn after_wait_round(
      to_check: &mut [(Row, ReadResult)],
      vol: &VolumeInfo,
@@ -2315,7 +2328,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..bf2e30b2b38bd43d2ac06a98b32dba91
      o: &ScanOptions,
      width: usize,
      ctl: &Arc<Control>,
-@@ -613,6 +782,7 @@ fn after_wait_round(
+@@ -613,6 +788,7 @@ fn after_wait_round(
          fmt_bytes(bytes)
      ));
      let start = Instant::now();
@@ -2323,19 +2336,19 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..bf2e30b2b38bd43d2ac06a98b32dba91
      let prog = Progress::new(Phase::Recheck(3), todo.len() as u64, bytes, ctl.clone());
      let mut q = sys::IoQueue::new(o.read.qd, o.read.chunk);
      let (mut fast, mut still) = (0u64, 0u64);
-@@ -624,7 +794,10 @@ fn after_wait_round(
+@@ -624,7 +800,10 @@ fn after_wait_round(
          }
          ctl.wait_while_paused();
          let row = &mut to_check[i].0;
 -        match read_after_wait(row, vol, o, &mut q, ctl) {
-+        file_started(to_read(row.size, o), ctl);
++        file_started(&row.path, row.size, to_read(row.size, o), ctl);
 +        let read = read_after_wait(row, vol, volume, o, &mut q, ctl);
 +        ctl.disk_event(&DiskEvent::FileDone { again: false });
 +        match read {
              Ok(res) => {
                  if res.cached {
                      let _ = fill_result(row, &res);
-@@ -664,6 +837,7 @@ fn after_wait_round(
+@@ -664,6 +843,7 @@ fn after_wait_round(
  fn read_after_wait(
      row: &Row,
      vol: &VolumeInfo,
@@ -2343,7 +2356,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..bf2e30b2b38bd43d2ac06a98b32dba91
      o: &ScanOptions,
      q: &mut sys::IoQueue,
      ctl: &Control,
-@@ -672,9 +846,10 @@ fn read_after_wait(
+@@ -672,9 +852,10 @@ fn read_after_wait(
      let mf = sys::open_meta(&path)?;
      let m = sys::meta(&mf)?;
      let l = sys::layout(&mf, &m, vol.block)?;
@@ -2357,7 +2370,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..bf2e30b2b38bd43d2ac06a98b32dba91
      res.complete_read(m.size)?;
      Ok(res)
  }
-@@ -713,6 +888,7 @@ fn recheck(
+@@ -713,6 +894,7 @@ fn recheck(
      row: &mut Row,
      first: &mut ReadResult,
      vol: &VolumeInfo,
@@ -2365,7 +2378,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..bf2e30b2b38bd43d2ac06a98b32dba91
      o: &ScanOptions,
      q: &mut sys::IoQueue,
      ctl: &Control,
-@@ -722,17 +898,77 @@ fn recheck(
+@@ -722,17 +904,77 @@ fn recheck(
          let mf = sys::open_meta(&path)?;
          let m = sys::meta(&mf)?;
          let l = sys::layout(&mf, &m, vol.block)?;
@@ -2448,7 +2461,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..bf2e30b2b38bd43d2ac06a98b32dba91
  /// Step 3: put the result of one more read into the row.
  fn finish_recheck(
      row: &mut Row,
-@@ -757,10 +993,51 @@ fn finish_recheck(
+@@ -757,10 +999,51 @@ fn finish_recheck(
      }
  }
  
@@ -2500,7 +2513,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..bf2e30b2b38bd43d2ac06a98b32dba91
      o: &ScanOptions,
      opts: &ReadOptions,
      q: &mut sys::IoQueue,
-@@ -777,7 +1054,10 @@ fn scan_one(
+@@ -777,7 +1060,10 @@ fn scan_one(
          let mf = sys::open_meta(path)?;
          let m = sys::meta(&mf)?;
          row.size = m.size;
@@ -2512,7 +2525,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..bf2e30b2b38bd43d2ac06a98b32dba91
              row.status = "DUP_LINK".into();
              return Ok(());
          }
-@@ -785,15 +1065,21 @@ fn scan_one(
+@@ -785,15 +1071,21 @@ fn scan_one(
          let kind = Kind::classify(&m, &l);
          row.kind = kind.name().into();
          row.extents = l.on_disk().count();
@@ -2539,7 +2552,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..bf2e30b2b38bd43d2ac06a98b32dba91
              check = Some(res);
          }
          Ok(())
-@@ -1072,4 +1358,16 @@ mod tests {
+@@ -1072,4 +1364,16 @@ mod tests {
          assert_eq!(none[14], "");
          assert_eq!(none[15], "");
      }

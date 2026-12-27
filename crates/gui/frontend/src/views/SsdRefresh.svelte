@@ -90,6 +90,17 @@
     }
   }
 
+  /** What is done with the file named under the map. */
+  function fileText(p: SsdProgress): string {
+    if (p.stage !== 'refresh') return m.ssd_file_read();
+    switch (p.step) {
+      case 'move': return m.ssd_file_move();
+      case 'rewrite': return m.ssd_file_rewrite();
+      case 'check': return m.ssd_file_check();
+      default: return m.ssd_file_read();
+    }
+  }
+
   /** The counts under the stage: files, bytes, speed, what is left. */
   function countsText(p: SsdProgress | null): string {
     if (!p) return '';
@@ -376,6 +387,18 @@
           <span class="muted small">{m.ssd_map_cell({ size: formatBytes(squareBytes) })}</span>
         </div>
         <SsdVolumeMap bind:squareBytes tick={ssd.mapTick} live={!!ssd.running && ssd.running.volume === mapVolume} />
+        {#if ssd.running && ssd.running.volume === mapVolume}
+          {@const p = ssd.running.progress}
+          <div class="now-file">
+            {#if p?.file}
+              <span class="what">{fileText(p)}</span>
+              <span class="file" title={p.file}><bdi>{p.file}</bdi></span>
+              <span class="muted">{formatBytes(p.file_size)}</span>
+            {:else if p?.step === 'move' && selectedRow?.file_system === 'btrfs'}
+              <span class="muted">{m.ssd_file_chunk()}</span>
+            {/if}
+          </div>
+        {/if}
         <div class="legend">
           {#each LEGEND.filter((l) => !['skipped', 'moved', 'still_slow'].includes(l.key ?? '') || (l.key && totals?.[l.key])) as l (l.state)}
             <span class="item">
@@ -589,6 +612,11 @@
   .counts { font-size: 13px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 
   .map-head { display: flex; align-items: center; margin-bottom: 10px; }
+  /* Its height stays between two files. */
+  .now-file { display: flex; gap: 8px; min-height: 20px; line-height: 20px; margin-top: 4px; font-size: 13px; color: var(--text); white-space: nowrap; }
+  .now-file .what { color: var(--text-secondary); }
+  /* The end of a path says more than its start. */
+  .now-file .file { min-width: 0; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; font-weight: 600; }
   .legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 12px; color: var(--text); margin-top: 6px; }
   .legend .item { display: inline-flex; align-items: center; gap: 6px; }
   .legend i { width: 11px; height: 11px; border-radius: 2px; display: inline-block; }

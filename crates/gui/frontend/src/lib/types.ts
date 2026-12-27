@@ -1605,6 +1605,10 @@ export interface SsdProgress {
   moved: number;
   kept: number;
   failed: number;
+  /** The file being read or moved now, and its size; '': none, or many at
+   *  once (btrfs moves chunks of the volume). */
+  file: string;
+  file_size: number;
 }
 
 /** Bytes of the volume in each state of the map. */

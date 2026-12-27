@@ -406,6 +406,7 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                     };
                     let Some(&i) = pick else { break };
                     let (path, size, unmeasured) = &files[i];
+                    ctl.disk_event(&DiskEvent::File { path, bytes: *size });
                     ctl.disk_event(&DiskEvent::FileStarted {
                         bytes: unmeasured.is_none().then(|| to_read(*size, o)),
                         large: *size >= LARGE_FILE,
@@ -536,7 +537,8 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
                     break;
                 }
                 ctl.wait_while_paused();
-                file_started(bytes_again(&to_check[i]), &ctl);
+                let row = &to_check[i].0;
+                file_started(&row.path, row.size, bytes_again(&to_check[i]), &ctl);
                 let (row, res) = &mut to_check[i];
                 if o.once {
                     recheck_pieces(row, res, &vol, volume, o, &mut q, &ctl);
@@ -642,7 +644,11 @@ fn plan_recheck(bytes: impl Iterator<Item = u64>, ctl: &Control) {
     });
 }
 
-fn file_started(bytes: u64, ctl: &Control) {
+fn file_started(path: &str, size: u64, bytes: u64, ctl: &Control) {
+    ctl.disk_event(&DiskEvent::File {
+        path: Path::new(path),
+        bytes: size,
+    });
     ctl.disk_event(&DiskEvent::FileStarted {
         bytes: Some(bytes),
         large: bytes >= LARGE_FILE,
@@ -794,7 +800,7 @@ fn after_wait_round(
         }
         ctl.wait_while_paused();
         let row = &mut to_check[i].0;
-        file_started(to_read(row.size, o), ctl);
+        file_started(&row.path, row.size, to_read(row.size, o), ctl);
         let read = read_after_wait(row, vol, volume, o, &mut q, ctl);
         ctl.disk_event(&DiskEvent::FileDone { again: false });
         match read {

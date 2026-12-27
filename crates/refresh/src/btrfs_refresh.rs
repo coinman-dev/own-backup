@@ -407,7 +407,11 @@ pub(crate) fn run(
         let mut check = |plan: &Plan, files: &[usize], out: &mut Log| -> io::Result<Option<RunStatus>> {
             for &i in files {
                 let f = &plan.files[i];
-                clock.lock().unwrap().p.step = "check".into();
+                {
+                    let p = &mut clock.lock().unwrap().p;
+                    p.step = "check".into();
+                    (p.file, p.file_size) = (name(&f.path), f.size);
+                }
                 let found = match reader.check(f) {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(Some(RunStatus::Stopped)),
                     r => r?,
@@ -437,7 +441,11 @@ pub(crate) fn run(
                     }
                 }
             }
-            clock.lock().unwrap().p.step = "move".into();
+            {
+                let p = &mut clock.lock().unwrap().p;
+                p.step = "move".into();
+                (p.file, p.file_size) = Default::default();
+            }
             Ok(None)
         };
         if let Some(end) = check(&plan, &ready, &mut out)? {

@@ -1794,8 +1794,14 @@ impl BackupService for BackupServiceImpl {
     ) -> Result<Response<Self::StreamEventsStream>, Status> {
         check_auth(&req, &self.service_token)?;
         // Drop "lagged" notices silently; a slow client just misses old events.
-        let mut events =
-            BroadcastStream::new(self.state.events.subscribe()).filter_map(|r| r.ok().map(Ok));
+        let admin = cleanup_asker(&req).admin;
+        let mut events = BroadcastStream::new(self.state.events.subscribe()).filter_map(move |r| {
+            let mut event = r.ok()?;
+            if !admin && event.kind == "ssd_refresh" {
+                event.json = crate::ssd_refresh::without_file_names(&event.json);
+            }
+            Some(Ok(event))
+        });
         // Subscribed first, so nothing falls between the two; a message both
         // here and in the stream only repeats what the window already shows.
         let current = self.state.queue.snapshot().current;

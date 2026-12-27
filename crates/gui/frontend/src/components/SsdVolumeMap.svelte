@@ -5,7 +5,7 @@
   // merged here until the squares are large enough to see. A square shows the
   // most important of what lies in it; those being read now blink.
   //
-  // Drawn on a canvas, not as elements: the map changes four times a second
+  // Drawn on a canvas, not as elements: the map changes every second
   // and has thousands of cells. The cells live in `ssdMap` (not reactive);
   // `tick` says they changed.
   import { onMount } from 'svelte';

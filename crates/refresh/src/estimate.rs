@@ -53,6 +53,75 @@ const LARGE_PIECE: u64 = 4 << 20;
 /// at the start, where the estimate itself is still finding its place.
 const SMOOTH: f64 = 10.0;
 
+/// How fast data comes: the average of about the last second, which is how
+/// often the window is told (owner, 27.12). Data is counted when a whole piece
+/// is there — a move of 16 MiB on an old disk takes a second — so the average
+/// goes from piece to piece, not from tick to tick.
+#[derive(Clone, Copy, Debug, Default)]
+struct Pace {
+    bytes: f64,
+    /// When the last piece came.
+    last: f64,
+    /// Time and bytes the next average starts from.
+    from: (f64, f64),
+    told: f64,
+    mbps: f64,
+}
+
+impl Pace {
+    /// A little less than a second: the library reports each quarter of one.
+    const EVERY: f64 = 0.9;
+    /// Nothing came for so long: it stands still.
+    const QUIET: f64 = 5.0;
+
+    fn add(&mut self, now: f64, bytes: f64) {
+        self.bytes += bytes;
+        self.last = now;
+    }
+
+    fn mbps(&mut self, now: f64) -> f64 {
+        if now - self.told < Self::EVERY {
+            return self.mbps;
+        }
+        self.told = now;
+        if self.bytes > self.from.1 {
+            // A single piece right after the last average is not a speed.
+            let to = if self.last - self.from.0 < Self::EVERY / 2.0 { now } else { self.last };
+            self.mbps = (self.bytes - self.from.1) / 1e6 / (to - self.from.0).max(0.001);
+            self.from = (to, self.bytes);
+        } else if now - self.from.0 > Self::QUIET {
+            self.mbps = 0.0;
+        }
+        self.mbps
+    }
+}
+
+/// The files being read or moved now, by the thread that does it. The window
+/// names the one that takes longest: small ones are gone before they are read.
+#[derive(Default)]
+pub(crate) struct Current(HashMap<std::thread::ThreadId, (f64, String, u64)>);
+
+impl Current {
+    pub(crate) fn event(&mut self, now: f64, event: &DiskEvent<'_>) {
+        let thread = std::thread::current().id();
+        match event {
+            DiskEvent::File { path, bytes } => {
+                self.0.insert(thread, (now, path.to_string_lossy().into_owned(), *bytes));
+            }
+            DiskEvent::FileDone { .. } => {
+                self.0.remove(&thread);
+            }
+            _ => {}
+        }
+    }
+
+    /// Its path and size; an empty path: none.
+    pub(crate) fn file(&self) -> (String, u64) {
+        let longest = self.0.values().min_by(|a, b| a.0.total_cmp(&b.0));
+        longest.map(|(_, path, bytes)| (path.clone(), *bytes)).unwrap_or_default()
+    }
+}
+
 /// Price per unit from recent samples.
 #[derive(Clone, Copy, Debug, Default)]
 struct Rate {
@@ -176,10 +245,9 @@ pub struct Estimator<T> {
     /// other names of one, nor how many parts a large file is read in.
     planned: [u64; 2],
     came: [u64; 2],
-    /// Everything that came from the disk; of it in step 2.
-    arrived: u64,
+    /// What came from the disk in step 2, for the result.
     arrived_step2: u64,
-    /// Of step 2, for the result.
+    /// The files packed by NTFS that step 2 leaves out: their number and bytes.
     compressed: (u64, u64),
     check_started: Option<f64>,
     stage_started: f64,
@@ -189,8 +257,7 @@ pub struct Estimator<T> {
     doubtful: (f64, f64),
     /// What reading the slow files of this round of step 3 once more takes.
     again: f64,
-    speed: f64,
-    speed_at: (f64, u64),
+    pace: Pace,
     shown: Option<(f64, f64)>,
     percent: f64,
 }
@@ -212,15 +279,13 @@ impl<T: Eq + Hash> Estimator<T> {
             other_names: 0,
             planned: [0; 2],
             came: [0; 2],
-            arrived: 0,
             arrived_step2: 0,
             compressed: (0, 0),
             check_started: None,
             stage_started: 0.0,
             doubtful: (0.0, 0.0),
             again: 0.0,
-            speed: 0.0,
-            speed_at: (0.0, 0),
+            pace: Pace::default(),
             shown: None,
             percent: 0.0,
         }
@@ -273,7 +338,7 @@ impl<T: Eq + Hash> Estimator<T> {
                 );
             }
             DiskEvent::Arrived { bytes } => {
-                self.arrived += bytes;
+                self.pace.add(now, bytes as f64);
                 if self.stage == Stage::Read {
                     self.arrived_step2 += bytes;
                 }
@@ -442,12 +507,7 @@ impl<T: Eq + Hash> Estimator<T> {
 
     /// The numbers for one of the library's reports.
     pub fn shown(&mut self, now: f64, u: &ProgressUpdate) -> Shown {
-        let dt = now - self.speed_at.0;
-        if dt >= 0.2 {
-            let current = (self.arrived - self.speed_at.1) as f64 / 1e6 / dt;
-            self.speed += (current - self.speed) * (1.0 - (-dt / 3.0).exp());
-            self.speed_at = (now, self.arrived);
-        }
+        let speed = self.pace.mbps(now);
         let running = now - self.stage_started;
         let raw = match u.stage {
             Stage::Read if self.stage == Stage::Read && running >= WARM_UP => {
@@ -496,7 +556,7 @@ impl<T: Eq + Hash> Estimator<T> {
         Shown {
             bytes_done: if reading { done } else { 0 },
             total_bytes: if reading { done + left } else { 0 },
-            mbps: if reading { self.speed } else { 0.0 },
+            mbps: if reading { speed } else { 0.0 },
             eta_secs: shown.map(|s| s.round().max(1.0) as u64),
             percent: shown.map(|_| self.percent),
             compressed_files: self.compressed.0,
@@ -524,9 +584,7 @@ pub struct RefreshEstimator {
     /// Seconds and bytes of each part: reading, moving, checking.
     parts: [(f64, f64); 3],
     file: Option<RefreshFile>,
-    speed: f64,
-    speed_at: (f64, f64),
-    bytes: f64,
+    pace: Pace,
     shown: Option<(f64, f64)>,
     percent: f64,
 }
@@ -549,9 +607,7 @@ impl RefreshEstimator {
             line: Line::default(),
             parts: [(0.0, 0.0); 3],
             file: None,
-            speed: 0.0,
-            speed_at: (0.0, 0.0),
-            bytes: 0.0,
+            pace: Pace::default(),
             shown: None,
             percent: 0.0,
         }
@@ -580,7 +636,7 @@ impl RefreshEstimator {
                 part.1 += bytes as f64;
                 f.mark = now;
                 f.bytes[f.part] += bytes as f64;
-                self.bytes += bytes as f64;
+                self.pace.add(now, bytes as f64);
             }
             DiskEvent::FileDone { .. } => {
                 let Some(f) = self.file.take() else { return };
@@ -610,12 +666,7 @@ impl RefreshEstimator {
     }
 
     pub fn shown(&mut self, now: f64, u: &ProgressUpdate) -> crate::scan::Progress {
-        let dt = now - self.speed_at.0;
-        if dt >= 0.2 {
-            let current = (self.bytes - self.speed_at.1) / 1e6 / dt;
-            self.speed += (current - self.speed) * (1.0 - (-dt / 3.0).exp());
-            self.speed_at = (now, self.bytes);
-        }
+        let speed = self.pace.mbps(now);
         let share = self.share();
         let size = self.file.as_ref().map_or(0.0, |f| f.size);
         let left_bytes = (u.total_bytes as f64 - self.done.1 - size * share).max(0.0);
@@ -643,7 +694,7 @@ impl RefreshEstimator {
             total_files: u.total_files,
             bytes_done: ((self.done.1 + size * share) as u64).min(u.total_bytes),
             total_bytes: u.total_bytes,
-            mbps: self.speed,
+            mbps: speed,
             eta_secs: Some(value.round().max(1.0) as u64),
             percent: Some(self.percent),
             step: step.into(),
@@ -658,6 +709,54 @@ impl RefreshEstimator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_speed_is_the_average_of_the_last_second() {
+        let mut p = Pace::default();
+        // 1 MB each 10 ms, asked each quarter of a second.
+        for i in 1..=100 {
+            p.add(i as f64 / 100.0, 1e6);
+        }
+        assert!((p.mbps(1.0) - 100.0).abs() < 1.0);
+        for i in 101..=200 {
+            p.add(i as f64 / 100.0, 3e6);
+            assert!((p.mbps(1.0 + 0.25) - 100.0).abs() < 1.0, "not before the second is over");
+        }
+        assert!((p.mbps(2.0) - 300.0).abs() < 3.0, "of this second alone");
+        // Pieces of 16 MB that take 0.8 s each: 20 MB/s, whenever asked.
+        let mut p = Pace::default();
+        let mut next = 0.8;
+        for tick in 1..120 {
+            let now = tick as f64 / 4.0;
+            while next <= now {
+                p.add(next, 16e6);
+                next += 0.8;
+            }
+            let mbps = p.mbps(now);
+            assert!(tick < 4 || (mbps - 20.0).abs() < 0.1, "{mbps} at {now}");
+        }
+        assert!((p.mbps(33.0) - 20.0).abs() < 4.0);
+        assert_eq!(p.mbps(40.0), 0.0, "it stands still");
+        // One piece right after an average, then nothing.
+        let mut p = Pace::default();
+        p.add(1.0, 100e6);
+        p.mbps(1.0);
+        p.add(1.01, 4e6);
+        assert!(p.mbps(2.0) < 5.0);
+    }
+
+    #[test]
+    fn the_file_that_takes_longest_is_named() {
+        let mut c = Current::default();
+        assert_eq!(c.file(), (String::new(), 0));
+        c.event(1.0, &DiskEvent::File { path: std::path::Path::new("large"), bytes: 9 });
+        std::thread::scope(|s| {
+            s.spawn(|| c.event(2.0, &DiskEvent::File { path: std::path::Path::new("small"), bytes: 1 }));
+        });
+        assert_eq!(c.file(), ("large".into(), 9));
+        c.event(3.0, &DiskEvent::FileDone { again: false });
+        assert_eq!(c.file(), ("small".into(), 1));
+    }
 
     const MB: u64 = 1_000_000;
 

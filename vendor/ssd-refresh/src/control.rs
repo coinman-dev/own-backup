@@ -8,7 +8,7 @@
 use crate::common::Layout;
 use crate::reader::ExtentTiming;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -100,6 +100,8 @@ pub enum DiskEvent<'a> {
     MovedPart { bytes: u64 },
     /// What scan step 2, or one round of step 3, is going to do. Sent before its first file.
     Planned { stage: Stage, plan: ReadPlan },
+    /// The file this thread takes up next, for the window to name it. Sent before `FileStarted`.
+    File { path: &'a Path, bytes: u64 },
     /// This thread takes up a file. `bytes` is what the plan counted for it; `None`: the plan
     /// counted it as a file that is not measured.
     FileStarted { bytes: Option<u64>, large: bool },

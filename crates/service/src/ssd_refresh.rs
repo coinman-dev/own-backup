@@ -259,6 +259,22 @@ pub struct StateReply {
     pub running: Option<RunningDto>,
 }
 
+/// How often the window is told (owner, 27.12). A little less than a second:
+/// the work reports each quarter of one.
+const TELL_EVERY: std::time::Duration = std::time::Duration::from_millis(950);
+
+/// An `ssd_refresh` event for a window that is not an administrator's: the
+/// names of other people's files are not for it.
+pub fn without_file_names(json: &str) -> String {
+    let Ok(mut event) = serde_json::from_str::<serde_json::Value>(json) else {
+        return String::new();
+    };
+    if let Some(file) = event.pointer_mut("/progress/file") {
+        *file = "".into();
+    }
+    event.to_string()
+}
+
 /// What goes out as `ssd_refresh` events while a check runs.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
@@ -270,7 +286,7 @@ pub enum EventDto {
         started_at: String,
         map: MapSnapshot,
     },
-    /// About four times a second.
+    /// Once a second ([`TELL_EVERY`]), and once more at the end.
     Progress {
         volume: String,
         progress: Progress,
@@ -461,7 +477,13 @@ impl Refresher {
                 mode: r.mode,
                 volume: r.volume,
                 started_at: r.started_at,
-                progress: r.progress.lock().unwrap().clone(),
+                progress: {
+                    let mut p = r.progress.lock().unwrap().clone();
+                    if !admin {
+                        p.file.clear();
+                    }
+                    p
+                },
                 map: r.map.lock().unwrap().snapshot(),
             }),
         }
@@ -744,8 +766,16 @@ impl Refresher {
             let (progress, map) = (running.progress.clone(), running.map.clone());
             let volume = volume.to_string();
             let tx = Mutex::new(tx);
+            let told = Mutex::new(None::<(std::time::Instant, String)>);
             Arc::new(move |p: Progress| {
                 *progress.lock().unwrap() = p.clone();
+                {
+                    let mut told = told.lock().unwrap();
+                    if told.as_ref().is_some_and(|(at, stage)| at.elapsed() < TELL_EVERY && *stage == p.stage) {
+                        return;
+                    }
+                    *told = Some((std::time::Instant::now(), p.stage.clone()));
+                }
                 let changes = map.lock().unwrap().take_changes();
                 let _ = tx.lock().unwrap().send(EventDto::Progress {
                     volume: volume.clone(),
@@ -772,6 +802,12 @@ impl Refresher {
             for event in rx {
                 emit(&event);
             }
+            // What came after the last second: the map stays on the screen.
+            emit(&EventDto::Progress {
+                volume: volume.into(),
+                progress: running.progress.lock().unwrap().clone(),
+                map: running.map.lock().unwrap().take_changes(),
+            });
             worker.join().unwrap_or_else(|_| Err(io::Error::other("the work panicked")))
         }))
     }
@@ -1106,6 +1142,51 @@ mod tests {
             external: d.model.contains("USB"),
             virtual_disk: d.model.contains("iSCSI"),
         })
+    }
+
+    /// The work reports four times a second; the window hears once, at once of
+    /// a new stage, and of what came last.
+    #[test]
+    fn the_window_is_told_once_a_second_and_nothing_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssd = Refresher::new(dir.path().to_path_buf());
+        let map = Arc::new(Mutex::new(DiskMap::with_cells(64 << 20, 64)));
+        let told = Mutex::new(Vec::new());
+        let emit = |e: &EventDto| {
+            if let EventDto::Progress { progress, map, .. } = e {
+                told.lock().unwrap().push((progress.stage.clone(), progress.files_done, map.changes.len()));
+            }
+        };
+        let work = |w: &Run<'_>| -> io::Result<LastScan> {
+            for i in 0..=9u64 {
+                w.map.lock().unwrap().mark_used(&[0xFF; 2048], (i + 1) * 256, 4096);
+                let stage = if i == 0 { "find" } else { "read" };
+                (w.on_progress)(Progress { stage: stage.into(), files_done: i, ..Default::default() });
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            Err(io::Error::other("over"))
+        };
+        assert!(ssd.with_events("scan", "C:", map, &|| false, &emit, work).unwrap().is_err());
+        let told = told.into_inner().unwrap();
+        assert_eq!((told[0].0.as_str(), told[1].0.as_str(), told[1].1), ("find", "read", 1), "{told:?}");
+        assert!((4..=5).contains(&told.len()), "{told:?}");
+        assert_eq!(told.last().unwrap().1, 9, "{told:?}");
+        assert_eq!(told.iter().map(|t| t.2).sum::<usize>(), 10, "every changed cell once: {told:?}");
+    }
+
+    #[test]
+    fn a_window_without_rights_does_not_hear_names_of_files() {
+        let event = EventDto::Progress {
+            volume: "C:".into(),
+            progress: Progress { file: r"C:\Users\a\secret.txt".into(), files_done: 5, ..Default::default() },
+            map: MapChanges::default(),
+        };
+        let json = without_file_names(&serde_json::to_string(&event).unwrap());
+        assert!(!json.contains("secret"), "{json}");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!((v["phase"].as_str(), v["progress"]["files_done"].as_u64()), (Some("progress"), Some(5)));
+        let other = without_file_names(r#"{"phase":"finished","volume":"C:"}"#);
+        assert!(other.contains("finished"));
     }
 
     #[test]

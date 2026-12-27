@@ -432,7 +432,7 @@ impl Meter {
         self.done += foretold(bytes, mbps);
         self.speed.1 += bytes;
         let secs = self.speed.0.elapsed().as_secs_f64();
-        if secs > 2.0 {
+        if secs > 0.9 {
             self.p.mbps = self.speed.1 as f64 / 1e6 / secs;
             self.speed = (Instant::now(), 0);
         }
@@ -817,6 +817,7 @@ impl Job<'_> {
                 if (self.stop)() {
                     return Ok(RunStatus::Stopped);
                 }
+                (self.meter.p.file, self.meter.p.file_size) = (name(&f.path), f.size);
                 self.meter.tell(false);
                 let outcome = self.rewrite(&mut f)?;
                 let (status, why) = match &outcome {

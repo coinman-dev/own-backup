@@ -22,7 +22,7 @@ use ssd_refresh::reader::{ReadOptions, Sample};
 use ssd_refresh::scan::ScanOptions;
 use ssd_refresh::{SmartStatus, VolumeInfo};
 
-use crate::estimate::{Estimator, Shown};
+use crate::estimate::{Current, Estimator, Shown};
 use crate::map::DiskMap;
 
 /// The large files start this much before the small ones, so that the speed
@@ -103,6 +103,12 @@ pub struct Progress {
     pub kept: u64,
     #[serde(default)]
     pub failed: u64,
+    /// The file being read or moved now, and its size; empty: none, or many
+    /// at once (btrfs moves chunks of the volume).
+    #[serde(default)]
+    pub file: String,
+    #[serde(default)]
+    pub file_size: u64,
 }
 
 impl Progress {
@@ -367,11 +373,13 @@ pub fn run(
     }));
     let start = Instant::now();
     let estimate = Arc::new(Mutex::new(Estimator::new(Duration::ZERO)));
+    let current = Arc::new(Mutex::new(Current::default()));
     {
-        let estimate = estimate.clone();
+        let (estimate, current) = (estimate.clone(), current.clone());
         ctl.set_progress_reporter(Arc::new(move |u: ProgressUpdate| {
             let shown = estimate.lock().unwrap().shown(start.elapsed().as_secs_f64(), &u);
-            on_progress(Progress::new(&u, &shown));
+            let (file, file_size) = current.lock().unwrap().file();
+            on_progress(Progress { file, file_size, ..Progress::new(&u, &shown) });
         }));
     }
     {
@@ -379,6 +387,7 @@ pub fn run(
         let weak = Arc::downgrade(&ctl);
         ctl.set_disk_observer(Arc::new(move |event: &DiskEvent<'_>| {
             let thread = std::thread::current().id();
+            current.lock().unwrap().event(start.elapsed().as_secs_f64(), event);
             if matches!(event, DiskEvent::Read { .. }) {
                 let mut e = estimate.lock().unwrap();
                 e.event(thread, start.elapsed().as_secs_f64(), event);

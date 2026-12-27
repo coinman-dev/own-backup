@@ -463,7 +463,11 @@ fn process_files(
             outcome.status = RunStatus::Stopped;
             break;
         }
-        // Own Backup: for the estimate of the time left.
+        // Own Backup: for the window, and the estimate of the time left.
+        ctl.disk_event(&DiskEvent::File {
+            path: Path::new(path),
+            bytes: *size,
+        });
         ctl.disk_event(&DiskEvent::FileStarted {
             bytes: Some(*size),
             large: true,
