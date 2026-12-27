@@ -3159,7 +3159,8 @@ fn identify_disks(
     keys: Option<&own_backup_backup::seal::context::ArchiveKeys>,
 ) {
     use own_backup_backup::source_identity::{gpt_disk_id, is_disk_number};
-    if job.disk_source.is_none() {
+    // On Linux a disk is known by its device already.
+    if job.disk_source.as_ref().is_none_or(|d| d.device.is_some()) {
         return;
     }
     for base in chains.iter_mut().filter_map(|c| c.images.first_mut()) {

@@ -8,7 +8,7 @@
 //! `ssd_refresh_lab '{"op":"volumes"}'` sends one request and prints the reply.
 #[cfg(any(windows, target_os = "linux"))]
 mod lab {
-    use own_backup_client::{ArchiveSecret, BackupClient};
+    use own_backup_client::{ArchiveSecret, BackupClient, ClientEvent};
     use own_backup_core::{Job, JobRun};
     use serde_json::{json, Value};
     use std::collections::BTreeMap;
@@ -163,6 +163,60 @@ mod lab {
         }
     }
 
+    /// What a window hears of the work: when each report came, what was done
+    /// then, and the file it named.
+    #[derive(Default)]
+    struct Heard(Vec<(std::time::Instant, String, String)>);
+
+    async fn listen(heard: std::sync::Arc<std::sync::Mutex<Heard>>) -> Result<()> {
+        use tokio_stream::StreamExt;
+        let mut c = client().await?;
+        let mut events = std::pin::pin!(c.stream_events().await?);
+        while let Some(event) = events.next().await {
+            let ClientEvent::Unknown { kind, json } = event else { continue };
+            if kind != "ssd_refresh" {
+                continue;
+            }
+            let e: Value = serde_json::from_str(&json)?;
+            if e["phase"] == "progress" {
+                let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+                let p = &e["progress"];
+                let what = format!("{} {}", text(&p["stage"]), text(&p["step"]));
+                heard.lock().unwrap().0.push((std::time::Instant::now(), what, text(&p["file"])));
+            }
+        }
+        Ok(())
+    }
+
+    impl Heard {
+        /// Reports come once a second, and name files of the volume.
+        fn check(&self) {
+            let gaps: Vec<f64> = self.0.windows(2).map(|w| (w[1].0 - w[0].0).as_secs_f64()).collect();
+            let mut sorted = gaps.clone();
+            sorted.sort_by(f64::total_cmp);
+            let middle = sorted[sorted.len() / 2];
+            let named: std::collections::BTreeSet<&str> = self.0.iter().filter(|h| !h.2.is_empty()).map(|h| h.1.as_str()).collect();
+            println!("HEARD {} reports, {middle:.2} s apart; files named in {named:?}, e.g. {:?}", self.0.len(), self.0.iter().rev().find(|h| !h.2.is_empty()).map(|h| &h.2));
+            assert!((0.9..1.6).contains(&middle), "{sorted:?}");
+            assert!(self.0.iter().any(|h| h.1.starts_with("refresh") && h.2.starts_with(SLOW)));
+        }
+    }
+
+    /// A copy on another disk is opened while the SSD is refreshed.
+    async fn mounted(c: &mut BackupClient, image: &str) -> Result<()> {
+        let secret = ArchiveSecret::default();
+        #[cfg(windows)]
+        let at = c.mount_image(image, false, &secret).await?;
+        #[cfg(not(windows))]
+        let at = {
+            let keep = Some(own_backup_common::engine_dto::IdentityChoice::Keep);
+            c.mount_image_choosing(image, false, keep, &secret).await?
+        };
+        println!("MOUNTED {at}");
+        c.unmount_image(image).await?;
+        Ok(())
+    }
+
     pub async fn run() -> Result<()> {
         let mut c = client().await?;
         let before = contents(SLOW_ROOT)?;
@@ -219,6 +273,11 @@ mod lab {
         assert_eq!((facts["files"].as_u64(), facts["resumes"].as_bool()), (Some(slow), Some(false)));
         assert_eq!(facts["jobs"][0]["name"], "Slow");
 
+        let heard = std::sync::Arc::new(std::sync::Mutex::new(Heard::default()));
+        let listener = tokio::spawn({
+            let heard = heard.clone();
+            async move { listen(heard).await.map_err(|e| e.to_string()) }
+        });
         // A copy comes due in the middle; then the stop.
         let mut other = client().await?;
         let work = tokio::spawn(async move {
@@ -250,7 +309,8 @@ mod lab {
                 println!("QUEUE {queue:?}");
                 assert!(queue.current.is_none() && queue.pending == [job.id.clone()] && queue.machine.is_some());
                 assert_eq!(queue.behind_machine, queue.pending);
-                copy(&mut c, &beside.id).await?;
+                let other = copy(&mut c, &beside.id).await?;
+                mounted(&mut c, &other.image_path).await?;
                 let state = c.ssd_refresh(&json!({"op": "state"})).await?;
                 let queue = c.get_queue().await?;
                 println!("BESIDE refresh still runs: {} moved {} QUEUE {queue:?}", !state["running"].is_null(), state["running"]["progress"]["moved"]);
@@ -259,6 +319,8 @@ mod lab {
                 asked = true;
             }
         }
+        listener.abort();
+        heard.lock().unwrap().check();
         let stopped: Value = work.await?.map_err(|e| format!("refresh: {e}"))?;
         println!("STOPPED {}", stopped["refresh"]["summary"]);
         assert_eq!(stopped["refresh"]["summary"]["status"], "stopped");
