@@ -3813,7 +3813,7 @@ pub fn delete_job_files(store: &JobStore, job: &Job) -> JobFilesDeleted {
 
 /// Every folder there is reason to think a job wrote into: the one it is
 /// configured for now, plus the parents of everything its history names.
-fn job_folders(store: &JobStore, job: &Job) -> Vec<PathBuf> {
+pub fn job_folders(store: &JobStore, job: &Job) -> Vec<PathBuf> {
     let mut folders: Vec<PathBuf> = Vec::new();
     let mut push = |p: PathBuf| {
         if !p.as_os_str().is_empty() && !folders.contains(&p) {

@@ -123,6 +123,7 @@ impl BackupServiceImpl {
     /// For an operation that may run beside others, holding only
     /// `resources` (`own_backup_core::busy`): a chain's folder, the medium
     /// builder, a stick.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     async fn reserve_on<I, S>(
         &self,
         what: &str,
@@ -134,6 +135,37 @@ impl BackupServiceImpl {
         S: Into<String>,
     {
         self.take(own_backup_core::busy::Doing::new(what, which).shared(resources))
+            .await
+    }
+
+    /// [`Self::reserve_on`] for an operation on copies: the chains in
+    /// `folders`, and `more`. It says which disks the folders are on, so it
+    /// runs beside a check or a refresh of an SSD that is not one of them
+    /// (owner, 27.12: a copy on F: could not be mounted while H: was
+    /// refreshed). `elsewhere`: folders it touches without holding a chain.
+    async fn reserve_copies(
+        &self,
+        what: &str,
+        which: &str,
+        folders: Vec<std::path::PathBuf>,
+        elsewhere: Vec<std::path::PathBuf>,
+        more: &[&str],
+    ) -> Result<own_backup_core::busy::Reservation, Status> {
+        use own_backup_core::busy::{chain_resource, Doing};
+        let mut resources: Vec<String> = folders.iter().map(|f| chain_resource(f)).collect();
+        resources.extend(more.iter().map(|r| r.to_string()));
+        let disks = tokio::task::spawn_blocking(move || {
+            let mut all = Vec::new();
+            for folder in folders.iter().chain(&elsewhere) {
+                all.extend(own_backup_core::job_disks::disks_of_folder(
+                    &folder.to_string_lossy(),
+                )?);
+            }
+            Some(all)
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?;
+        self.take(Doing::new(what, which).shared(resources).on_disks(disks))
             .await
     }
 
@@ -1462,12 +1494,13 @@ impl BackupService for BackupServiceImpl {
                     // folders a backup writes and a restore reads, so it takes
                     // the machine's slot like the rest (audit AUD-02).
                     let _slot = self
-                        .reserve_on(
+                        .reserve_copies(
                             &tr!("grpc_server.busy_delete_copies"),
                             &job.name,
-                            [own_backup_core::busy::chain_resource(std::path::Path::new(
-                                &job.dest_folder,
-                            ))],
+                            vec![job.dest_folder.clone().into()],
+                            // Copies stayed where the job wrote before.
+                            own_backup_core::job_folders(&self.state.store, &job),
+                            &[],
                         )
                         .await?;
                     own_backup_core::delete_job_files(&self.state.store, &job)
@@ -2197,12 +2230,12 @@ impl BackupService for BackupServiceImpl {
             let path = std::path::PathBuf::from(&p.image_path);
             let keys = manual_keys_off_thread(path.clone(), p.secret).await?;
             let slot = self
-                .reserve_on(
+                .reserve_copies(
                     &tr!("grpc_server.busy_validation"),
                     &p.image_path,
-                    [own_backup_core::busy::image_chain_resource(
-                        std::path::Path::new(&p.image_path),
-                    )],
+                    vec![folder_of(&p.image_path)],
+                    vec![],
+                    &[],
                 )
                 .await?;
             info!(image = %p.image_path, "VerifyImage RPC started");
@@ -2310,12 +2343,13 @@ impl BackupService for BackupServiceImpl {
         // increment onto the very image this is about to delete the moment the
         // slot is let go.
         let slot = self
-            .reserve_on(
+            .reserve_copies(
                 &tr!("grpc_server.busy_delete_copies"),
                 &job.name,
-                [own_backup_core::busy::chain_resource(std::path::Path::new(
-                    &job.dest_folder,
-                ))],
+                vec![job.dest_folder.clone().into()],
+                // Copies stayed where the job wrote before.
+                own_backup_core::job_folders(&self.state.store, &job),
+                &[],
             )
             .await?;
         if self.state.queue.snapshot().current.as_deref() == Some(p.job_id.as_str()) {
@@ -2383,12 +2417,12 @@ impl BackupService for BackupServiceImpl {
             // the first — and before the slot is taken, like any manual verify.
             let keys = manual_keys_off_thread(first.0.clone(), p.secret).await?;
             let slot = self
-                .reserve_on(
+                .reserve_copies(
                     &tr!("grpc_server.busy_validation"),
                     &job.name,
-                    [own_backup_core::busy::chain_resource(std::path::Path::new(
-                        &job.dest_folder,
-                    ))],
+                    vec![job.dest_folder.clone().into()],
+                    targets.iter().map(|t| folder_of(&t.0)).collect(),
+                    &[],
                 )
                 .await?;
             info!(job = %p.job_id, images = targets.len(), all_versions = p.all_versions, "VerifyJob RPC started");
@@ -2519,12 +2553,12 @@ impl BackupService for BackupServiceImpl {
 
         let keys = manual_keys_off_thread(image.clone(), p.secret).await?;
         let slot = self
-            .reserve_on(
+            .reserve_copies(
                 &tr!("grpc_server.busy_export"),
                 &p.image_path,
-                [own_backup_core::busy::image_chain_resource(
-                    std::path::Path::new(&p.image_path),
-                )],
+                vec![folder_of(&p.image_path)],
+                vec![folder_of(&p.target_path)],
+                &[],
             )
             .await?;
         info!(image = %p.image_path, target = %p.target_path, "ExportImage RPC started");
@@ -2611,12 +2645,12 @@ impl BackupService for BackupServiceImpl {
             // makes: it refuses an image that has a mount beside it.
             let keys = manual_keys_off_thread(path.clone(), p.secret).await?;
             let slot = self
-                .reserve_on(
+                .reserve_copies(
                     &tr!("grpc_server.busy_mount"),
                     &p.image_path,
-                    [own_backup_core::busy::image_chain_resource(
-                        std::path::Path::new(&p.image_path),
-                    )],
+                    vec![folder_of(&p.image_path)],
+                    vec![],
+                    &[],
                 )
                 .await?;
             let mount_point = tokio::task::spawn_blocking(move || {
@@ -2675,12 +2709,12 @@ impl BackupService for BackupServiceImpl {
             // As on Windows: the slot is held for the attach only, so the
             // chain does not change under it (audit AUD-02).
             let slot = self
-                .reserve_on(
+                .reserve_copies(
                     &tr!("grpc_server.busy_mount"),
                     &p.image_path,
-                    [own_backup_core::busy::image_chain_resource(
-                        std::path::Path::new(&p.image_path),
-                    )],
+                    vec![folder_of(&p.image_path)],
+                    vec![],
+                    &[],
                 )
                 .await?;
             let mount_point = tokio::task::spawn_blocking(move || {
@@ -3697,15 +3731,12 @@ impl BackupService for BackupServiceImpl {
             .pending_job(&p.token)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let slot = self
-            .reserve_on(
+            .reserve_copies(
                 &tr!("grpc_server.busy_archive_setup"),
                 &prepared.name,
-                [
-                    own_backup_core::busy::chain_resource(std::path::Path::new(
-                        &prepared.dest_folder,
-                    )),
-                    "archive-keys".to_string(),
-                ],
+                vec![prepared.dest_folder.clone().into()],
+                vec![],
+                &["archive-keys"],
             )
             .await?;
         let queue = self.state.queue.snapshot();
@@ -3755,13 +3786,12 @@ impl BackupService for BackupServiceImpl {
             .get(&p.job_id)
             .ok_or_else(|| Status::not_found(tr!("grpc_server.job_not_found").into_owned()))?;
         let slot = self
-            .reserve_on(
+            .reserve_copies(
                 &tr!("grpc_server.busy_archive_reauthorize"),
                 &job.name,
-                [
-                    own_backup_core::busy::chain_resource(std::path::Path::new(&job.dest_folder)),
-                    "archive-keys".to_string(),
-                ],
+                vec![job.dest_folder.clone().into()],
+                vec![],
+                &["archive-keys"],
             )
             .await?;
         let queue = self.state.queue.snapshot();
@@ -5170,6 +5200,12 @@ impl BackupServiceImpl {
     }
 }
 
+/// The folder a file is in: for a copy, its chain's.
+fn folder_of(file: impl AsRef<std::path::Path>) -> std::path::PathBuf {
+    let folder = file.as_ref().parent();
+    folder.unwrap_or(std::path::Path::new("")).to_path_buf()
+}
+
 /// Who asks for a cleanup: their SID and whether they may clean other users'
 /// folders (an administrator's window). Development over TCP has no caller;
 /// a debug build lets it clean anyone's, a release build nobody's.
@@ -6134,6 +6170,30 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), tonic::Code::NotFound);
         assert!(!dir.path().join("jobs.json").exists());
+    }
+
+    /// While an SSD is refreshed: copies on another disk may be opened,
+    /// checked and deleted; those on it, and in a folder that cannot be
+    /// placed, may not.
+    #[tokio::test]
+    async fn copies_on_another_disk_are_at_hand_while_an_ssd_is_refreshed() {
+        use own_backup_core::busy::Doing;
+        let dir = tempfile::tempdir().unwrap();
+        let svc = make_service(dir.path());
+        let folder = dir.path().to_path_buf();
+        let here = own_backup_core::job_disks::disks_of_folder(&folder.to_string_lossy());
+        let mount = || svc.reserve_copies("mount", "a.obk", vec![folder.clone()], vec![], &[]);
+        let ssd = |disks| svc.state.busy.reserve(Doing::new("ssd", "H:").on_disks(Some(disks))).unwrap();
+
+        let refresh = ssd(vec![u32::MAX]);
+        assert_eq!(mount().await.is_ok(), here.is_some());
+        let nowhere = std::path::PathBuf::new();
+        let unknown = svc.reserve_copies("export", "a.obk", vec![folder.clone()], vec![nowhere], &[]);
+        assert_eq!(unknown.await.unwrap_err().code(), tonic::Code::FailedPrecondition);
+        drop(refresh);
+
+        let _refresh = ssd(here.unwrap_or_default());
+        assert_eq!(mount().await.unwrap_err().code(), tonic::Code::FailedPrecondition);
     }
 
     /// Проверка «занято?» и захват — одно действие. Раньше план восстановления
