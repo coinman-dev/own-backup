@@ -272,7 +272,7 @@ pub(crate) struct DiskImagePlan {
     /// Identity and file name of the parent image, for a child.
     pub(crate) parent: Option<(Uuid, String)>,
     /// Who the disk is, sealed into the container as its source id
-    /// (`DiskPlatform::disk_identity`): `disk<N>` on Windows.
+    /// (`DiskPlatform::disk_identity`): the disk's GUID on Windows.
     pub(crate) source_id: String,
     /// Already resolved: 1–19.
     pub(crate) zstd_level: i32,

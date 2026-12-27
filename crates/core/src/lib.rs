@@ -3136,9 +3136,65 @@ fn chain_belongs_to(
     token: &str,
     identity: &Option<String>,
 ) -> bool {
+    use own_backup_backup::source_identity::{is_disk_number, is_gpt_disk_id};
     match (identity, &base.source_id) {
-        (Some(mine), Some(theirs)) => mine.eq_ignore_ascii_case(theirs),
+        // A Windows copy that says only the number of its disk, and could
+        // not be asked for more ([`identify_disks`]): the name, as before.
+        (Some(mine), Some(theirs)) if !(is_gpt_disk_id(mine) && is_disk_number(theirs)) => {
+            mine.eq_ignore_ascii_case(theirs)
+        }
         _ => image_token(&base.image_path).is_some_and(|t| t.eq_ignore_ascii_case(token)),
+    }
+}
+
+/// Puts the disk's own identity in the place of its number in the chains of a
+/// whole-disk job on Windows ([`own_backup_backup::source_identity::gpt_disk_id`]):
+/// each copy keeps the description of its disk, sealed when it is encrypted.
+/// A copy that cannot be opened, or has no GUID in it, stays as it is: then
+/// nothing says it is of this disk, and nothing deletes it.
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+fn identify_disks(
+    job: &Job,
+    chains: &mut [own_backup_backup::chains::Chain],
+    keys: Option<&own_backup_backup::seal::context::ArchiveKeys>,
+) {
+    use own_backup_backup::source_identity::{gpt_disk_id, is_disk_number};
+    if job.disk_source.is_none() {
+        return;
+    }
+    for base in chains.iter_mut().filter_map(|c| c.images.first_mut()) {
+        let numbered = base.source_id.as_deref().is_some_and(is_disk_number);
+        // A copy without encryption records no source; its name has the number.
+        let named = || {
+            base.source_id.is_none()
+                && image_token(&base.image_path)
+                    .is_some_and(|t| is_disk_number(&t.to_ascii_lowercase()))
+        };
+        if !numbered && !named() {
+            continue;
+        }
+        let sidecar = match own_backup_backup::sidecar::read_sidecar_with_keys(
+            &base.image_path,
+            keys,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::debug!(image = %base.image_path.display(), error = %e, "the disk of this copy is known by its number only");
+                continue;
+            }
+        };
+        // Named like a disk, but a copy of one volume.
+        if !numbered && sidecar.disk_manifest.is_none() {
+            continue;
+        }
+        // A Linux disk is known by its device, not by this.
+        let disk = sidecar
+            .info
+            .source_disk_layout
+            .filter(|d| d.stable_device.is_empty());
+        if let Some(id) = disk.and_then(|d| gpt_disk_id(&d.disk_guid)) {
+            base.source_id = Some(id);
+        }
     }
 }
 
@@ -3233,9 +3289,12 @@ fn chain_number_in_name(path: &Path) -> Option<u32> {
 fn next_chain_number(
     job: &Job,
     folder: &Path,
+    keys: Option<&own_backup_backup::seal::context::ArchiveKeys>,
     of_source: impl Fn(&own_backup_backup::chains::ChainImage) -> bool,
 ) -> u32 {
-    let chains = own_backup_backup::chains::list_job_chains(folder, &job.id).unwrap_or_default();
+    let mut chains =
+        own_backup_backup::chains::list_job_chains(folder, &job.id).unwrap_or_default();
+    identify_disks(job, &mut chains, keys);
     let mine: Vec<_> = chains
         .iter()
         .filter(|c| c.images.first().is_some_and(&of_source))
@@ -3253,7 +3312,7 @@ fn next_chain_number(
 fn next_chain_number_for_volume(job: &Job, folder: &Path, device: &str) -> u32 {
     let token = file_token(job, device);
     let identity = own_backup_backup::source_identity::stable_source_id(device);
-    next_chain_number(job, folder, |base| {
+    next_chain_number(job, folder, None, |base| {
         chain_belongs_to(base, &token, &identity)
     })
 }
@@ -3265,8 +3324,11 @@ fn next_chain_number_for_disk(
     folder: &Path,
     tag: &str,
     identity: &Option<String>,
+    keys: Option<&own_backup_backup::seal::context::ArchiveKeys>,
 ) -> u32 {
-    next_chain_number(job, folder, |base| chain_belongs_to(base, tag, identity))
+    next_chain_number(job, folder, keys, |base| {
+        chain_belongs_to(base, tag, identity)
+    })
 }
 
 fn image_name(job: &Job, token: &str, kind: &str, chain: Option<u32>, stamp: &str) -> PathBuf {
@@ -3480,7 +3542,7 @@ pub fn plan_run_for_disk_at(
     disk_number: u32,
     now: chrono::DateTime<chrono::Utc>,
 ) -> RunPlan {
-    plan_run_for_disk_tag_at(job, folder, &format!("disk{disk_number}"), &None, now)
+    plan_run_for_disk_tag_at(job, folder, &format!("disk{disk_number}"), &None, None, now)
 }
 
 /// [`plan_run_for_disk`] for the disk whose images carry `tag`
@@ -3493,8 +3555,9 @@ pub fn plan_run_for_disk_tag(
     folder: &Path,
     tag: &str,
     identity: &Option<String>,
+    keys: Option<&own_backup_backup::seal::context::ArchiveKeys>,
 ) -> RunPlan {
-    plan_run_for_disk_tag_at(job, folder, tag, identity, chrono::Utc::now())
+    plan_run_for_disk_tag_at(job, folder, tag, identity, keys, chrono::Utc::now())
 }
 
 /// [`plan_run_for_disk_tag`] with the clock passed in.
@@ -3503,6 +3566,7 @@ pub fn plan_run_for_disk_tag_at(
     folder: &Path,
     tag: &str,
     identity: &Option<String>,
+    keys: Option<&own_backup_backup::seal::context::ArchiveKeys>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> RunPlan {
     use own_backup_backup::chains::list_job_chains;
@@ -3517,6 +3581,8 @@ pub fn plan_run_for_disk_tag_at(
         Ok(c) => c,
         Err(_) => return RunPlan::full(),
     };
+    let mut chains = chains;
+    identify_disks(job, &mut chains, keys);
     // Keep only this disk's chains (by identity, else base tagged `disk<N>`),
     // newest last.
     let Some(chain) = chains
@@ -3571,7 +3637,11 @@ pub fn plan_run_for_disk_tag_at(
 /// evict the other's. Failures are logged, never propagated. `protected` lists
 /// the images just created (one per volume); their chains are always exempt.
 #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
-fn apply_retention(job: &Job, protected: &[(String, PathBuf)]) {
+fn apply_retention(
+    job: &Job,
+    protected: &[(String, PathBuf)],
+    keys: Option<&own_backup_backup::seal::context::ArchiveKeys>,
+) {
     use own_backup_backup::chains::{
         delete_chain, list_job_chains_strict, plan_retention_protected, RetentionRules,
     };
@@ -3602,13 +3672,14 @@ fn apply_retention(job: &Job, protected: &[(String, PathBuf)]) {
         return;
     }
     let folder = PathBuf::from(&job.dest_folder);
-    let all_chains = match list_job_chains_strict(&folder, &job.id) {
+    let mut all_chains = match list_job_chains_strict(&folder, &job.id) {
         Ok(c) => c,
         Err(e) => {
             warn!(job = %job.name, error = %e, "Retention scan failed");
             return;
         }
     };
+    identify_disks(job, &mut all_chains, keys);
 
     // One pass per source identity, not per display label. Old images without
     // an identity are left alone when the current source has one.
@@ -4419,13 +4490,14 @@ fn apply_consolidation(
     // never ends would be a far worse bug than a chain left one version long.
     const MAX_STEPS: usize = 64;
     for _ in 0..MAX_STEPS {
-        let chains = match list_job_chains_strict(&folder, &job.id) {
+        let mut chains = match list_job_chains_strict(&folder, &job.id) {
             Ok(c) => c,
             Err(e) => {
                 warn!(job = %job.name, error = %e, "Consolidation scan failed");
                 return result;
             }
         };
+        identify_disks(job, &mut chains, keys);
         let groups: std::collections::HashSet<(String, Option<String>)> = protected
             .iter()
             .filter_map(|(token, path)| {
@@ -4772,17 +4844,18 @@ async fn perform_disk_backup(
     // doubt resolves to a full. VHDX children are `.avhdx` (Windows convention);
     // qcow2 children stay `.qcow2` (the role lives in the sidecar).
     let folder = PathBuf::from(&job.dest_folder);
-    let plan = plan_run_for_disk(job, &folder, ds.disk_number);
+    let disk_tag = format!("disk{}", ds.disk_number);
+    let identity = own_backup_backup::source_identity::windows_disk_id(ds.disk_number);
+    let plan = plan_run_for_disk_tag(job, &folder, &disk_tag, &identity, keys.as_ref());
     // Name carries the kind tag (full/inc/diff) so a glance at the folder tells
     // full from child — the extension alone can't (a qcow2 child is still
     // `.qcow2`). Token position matches the per-volume scheme so `image_token`
     // reads `disk<N>` from `<name>_disk<N>_<tag>_<stamp>`.
-    let disk_tag = format!("disk{}", ds.disk_number);
     let (image_path, full_image_path) = output_paths_for(
         job,
         &disk_tag,
         &plan,
-        next_chain_number_for_disk(job, &folder, &disk_tag, &None),
+        next_chain_number_for_disk(job, &folder, &disk_tag, &identity, keys.as_ref()),
     );
 
     let partitions: Vec<DiskPartitionBackup> = ds
@@ -5287,12 +5360,12 @@ async fn perform_disk_backup(
     let folder = PathBuf::from(&job.dest_folder);
     let tag = ds.file_tag();
     let identity = ds.chain_identity();
-    let plan = plan_run_for_disk_tag(job, &folder, &tag, &identity);
+    let plan = plan_run_for_disk_tag(job, &folder, &tag, &identity, keys.as_ref());
     let (image_path, full_image_path) = output_paths_for(
         job,
         &tag,
         &plan,
-        next_chain_number_for_disk(job, &folder, &tag, &identity),
+        next_chain_number_for_disk(job, &folder, &tag, &identity, keys.as_ref()),
     );
 
     // Every partition held before a block is copied; one that cannot be is
@@ -7649,7 +7722,7 @@ mod tests {
         };
         assert_eq!(ds.file_tag(), "disk");
 
-        let plan = plan_run_for_disk_tag(&job, d, &ds.file_tag(), &ds.chain_identity());
+        let plan = plan_run_for_disk_tag(&job, d, &ds.file_tag(), &ds.chain_identity(), None);
         assert_eq!(plan.kind, "incremental");
         assert_eq!(plan.base_image.as_deref(), Some(d.join(old_full).as_path()));
         assert_eq!(
@@ -7657,7 +7730,7 @@ mod tests {
             Some(d.join(old_inc).as_path())
         );
         assert_eq!(
-            next_chain_number_for_disk(&job, d, &ds.file_tag(), &ds.chain_identity()),
+            next_chain_number_for_disk(&job, d, &ds.file_tag(), &ds.chain_identity(), None),
             5,
             "the next full of this disk follows its own chain 4, not the other disk's 9"
         );
@@ -7669,13 +7742,13 @@ mod tests {
         assert_eq!(numbered.file_tag(), "disk1");
         let tag = numbered.file_tag();
         let id = numbered.chain_identity();
-        let plan = plan_run_for_disk_tag(&job, d, &tag, &id);
+        let plan = plan_run_for_disk_tag(&job, d, &tag, &id, None);
         assert_eq!(plan.kind, "incremental");
         assert_eq!(
             plan.parent_image.as_deref(),
             Some(d.join(old_inc).as_path())
         );
-        assert_eq!(next_chain_number_for_disk(&job, d, &tag, &id), 5);
+        assert_eq!(next_chain_number_for_disk(&job, d, &tag, &id, None), 5);
 
         // The versions list keeps the old chain and the new full of one disk
         // in one group, whatever their names.
@@ -7774,7 +7847,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut job = Job::default();
         job.id = "job1".into();
-        let next = || next_chain_number_for_disk(&job, dir.path(), "disk4", &None);
+        let next = || next_chain_number_for_disk(&job, dir.path(), "disk4", &None, None);
         assert_eq!(next(), 1, "an empty folder starts at 1");
 
         // Two chains from before the numbers: the next one is the third.
@@ -7979,6 +8052,116 @@ mod tests {
         assert!(!report.complete());
     }
 
+    /// The owner's disk became `disk5` when another one was plugged in
+    /// (2026-12-27): its copies made as `disk4` are of the same disk. Those of
+    /// the disk that is `disk4` now, or that do not say, are not.
+    #[test]
+    fn a_windows_disk_keeps_its_chain_and_its_retention_under_a_new_number() {
+        use own_backup_backup::sidecar::{read_sidecar, write_sidecar, ChainRole};
+        use own_backup_backup::sidecar_path_for;
+        const MINE: &str = "CEFE2DB3-0CFE-4F78-D1C8-5A9915267A71";
+        const OTHER: &str = "E36315E5-0757-4EEA-2AAB-A57B9B9AB109";
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let put =
+            |name: &str, parent: Option<&str>, id: Option<&str>, guid: Option<&str>, at: &str| {
+                let role = parent.map_or(ChainRole::Full, |_| ChainRole::Incremental);
+                put_real_image(d, name, role, parent, "job1", at);
+                let path = sidecar_path_for(&d.join(name));
+                let mut s = read_sidecar(&path).unwrap();
+                s.info.source_id = id.map(Into::into);
+                s.info.source_disk_layout = guid.map(|g| {
+                    let mut disk = s.manifest.source_disk.clone();
+                    disk.disk_guid = g.into();
+                    disk
+                });
+                write_sidecar(&path, &s.info, &s.manifest, &s.checksums).unwrap();
+                d.join(name)
+            };
+        let old = put(
+            "j_disk4_5-full_1.qcow2",
+            None,
+            Some("disk4"),
+            Some(MINE),
+            "2026-12-01T00:00:00Z",
+        );
+        let old_inc = put(
+            "j_disk4_5-inc_2.qcow2",
+            Some("j_disk4_5-full_1.qcow2"),
+            Some("disk4"),
+            Some(MINE),
+            "2026-12-08T00:00:00Z",
+        );
+        let foreign = put(
+            "j_disk4_1-full_3.qcow2",
+            None,
+            Some("disk4"),
+            Some(OTHER),
+            "2026-12-09T00:00:00Z",
+        );
+        let silent = put(
+            "j_disk5_1-full_4.qcow2",
+            None,
+            Some("disk5"),
+            None,
+            "2026-11-02T00:00:00Z",
+        );
+        // Named like a disk; nothing in it says it is of a whole one.
+        let unsaid = put(
+            "j_disk5_2-full_5.qcow2",
+            None,
+            None,
+            Some(MINE),
+            "2026-11-03T00:00:00Z",
+        );
+
+        let mut job = Job {
+            id: "job1".into(),
+            dest_folder: d.display().to_string(),
+            disk_source: Some(DiskSourceSpec {
+                disk_number: 5,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        job.scheme.method = "incremental".into();
+        job.scheme.full_every_n = 5;
+        let me = own_backup_backup::source_identity::gpt_disk_id(MINE);
+        let plan = plan_run_for_disk_tag(&job, d, "disk5", &me, None);
+        assert_eq!(
+            (plan.kind, plan.parent_image.as_deref()),
+            ("incremental", Some(old_inc.as_path()))
+        );
+        assert_eq!(next_chain_number_for_disk(&job, d, "disk5", &me, None), 6);
+
+        let new = put(
+            "j_disk5_6-full_6.qcow2",
+            None,
+            me.as_deref(),
+            Some(MINE),
+            "2026-12-27T00:00:00Z",
+        );
+        job.scheme.method = "full".into();
+        job.scheme.keep_chains = Some(1);
+        apply_retention(&job, &[("disk5".into(), new.clone())], None);
+        assert!(
+            !old.exists() && !old_inc.exists(),
+            "the same disk under its old number"
+        );
+        assert!(new.exists() && foreign.exists() && silent.exists() && unsaid.exists());
+
+        // A full copy an earlier version made as `disk5` counts as well.
+        let legacy = put(
+            "j_disk5_7-full_7.qcow2",
+            None,
+            Some("disk5"),
+            Some(MINE),
+            "2026-12-28T00:00:00Z",
+        );
+        apply_retention(&job, &[("disk5".into(), legacy.clone())], None);
+        assert!(!new.exists() && legacy.exists() && foreign.exists());
+    }
+
     #[test]
     fn retention_does_not_delete_bases_when_an_image_is_unreadable() {
         let dir = tempfile::tempdir().unwrap();
@@ -7990,7 +8173,7 @@ mod tests {
         job.id = "job1".into();
         job.dest_folder = dir.path().display().to_string();
         job.scheme.keep_chains = Some(1);
-        apply_retention(&job, &[("C".into(), new_base.clone())]);
+        apply_retention(&job, &[("C".into(), new_base.clone())], None);
         assert!(old_base.exists() && new_base.exists());
     }
 
@@ -8077,6 +8260,7 @@ mod tests {
                 ("DATA".into(), new_a.clone()),
                 ("DATA".into(), new_b.clone()),
             ],
+            None,
         );
         assert!(!old_a.exists() && !old_b.exists());
         assert!(new_a.exists() && new_b.exists());
