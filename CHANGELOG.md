@@ -2,6 +2,37 @@
 
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **SSD refresh** (Windows and Linux), a new section of the window. Data written to an SSD long
+  ago can become slow to read. The check reads the files of a volume on an internal SSD, changes
+  nothing and lists the slow ones. The refresh writes them to the same disk anew — on Windows
+  (NTFS) and on ext4 by moving them to a new place, on Btrfs by moving parts of the volume, on
+  NTFS, exFAT and FAT32 in Linux by writing the same data again — and compares each file by its
+  SHA-256. A map of the volume shows the work and the file in hand; it goes on with the window
+  closed, and can be stopped and continued later. Each later check tells whether the refreshed
+  files are still fast or the disk is worn out. See the guide, "SSD refresh".
+
+### Changed
+
+- **A job waits for a restore or for work on an SSD in the queue, and says what for,** instead of
+  standing at 0 %. During a check or a refresh of an SSD only the jobs that involve that disk
+  wait; backups on other disks can be mounted, validated, exported and deleted meanwhile.
+
+### Fixed
+
+- **Whole-disk jobs on Windows no longer lose their disk when its number changes.** When another
+  disk was plugged in and Windows numbered the disks anew, the next run started a new chain and
+  the old backups were never removed. Backups now record the disk's own identifier; earlier ones
+  are recognised by the description of the disk inside them, and the next successful run removes
+  those the job's settings do not keep.
+- **A mounted backup gets a drive letter even if its volume is marked "no drive letter".** The
+  mark came from the original volume, which had a letter of its own.
+- **Linux: after an upgrade of the package the tray icon switches to the new program by itself.**
+- The `tao` library is updated to a version without the vulnerability RUSTSEC-2026-0717.
+
 ## 0.2.5-beta — 2026-12-22
 
 ### Changed

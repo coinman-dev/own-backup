@@ -1529,7 +1529,7 @@
   "ssd_stopping": "Stopping…",
   "ssd_pick_hint": "Choose a volume in the table.",
   "ssd_ready_hint": "Volume {volume} will be checked.",
-  "ssd_refresh_ready": "Slow files on volume {volume}: {count}. They can be refreshed.",
+  "ssd_refresh_ready": "Volume {volume} has slow files: {count}. They can be refreshed.",
   "ssd_resume_hint": "The refresh of volume {volume} was stopped. It can go on from the same place.",
   "ssd_other_running": "Volume {volume} is being checked.",
   "ssd_stage_waiting": "Waiting for its turn…",

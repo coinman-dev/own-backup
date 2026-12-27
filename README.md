@@ -89,6 +89,10 @@ The interface is in English and Russian, with light, dark and system themes.
   handlers, on Linux apt, logs and snap. An analysis shows what will go; the
   automatic cleanup on a schedule and the cleanup before a copy are done by
   the service with no window.
+- **SSD refresh** (Windows and Linux): finds files that have become slow to read
+  on an internal SSD and writes them to the same disk anew, each compared by
+  its SHA-256; a map of the volume shows the work. Later checks tell whether
+  the speed lasts or the disk is worn out.
 - **Linux partitions in Total Commander** (Windows): a plugin shows the files
   of this computer's ext2/3/4 and btrfs partitions, also inside LVM and LUKS,
   read-only and in place — the other partitions of that disk stay in use.

@@ -65,7 +65,8 @@ token. No network port is opened.
 ![The Backup page with a job selected](../images/en/backup-dashboard.png)
 
 The left column is the menu: **Backup**, **Restore**, **Boot menu**, **Tools**,
-**Activity**, **Cleanup** ([Disk cleanup](14-cleanup.md)), **Settings**, **Help**. The next column on the **Backup** page
+**Activity**, **Cleanup** ([Disk cleanup](14-cleanup.md)), **SSD refresh**
+([SSD refresh](15-ssd-refresh.md)), **Settings**, **Help**. The next column on the **Backup** page
 lists the backup jobs; the right part shows the selected job: what it backs up,
 where to, when it last ran and what the backup holds by file type.
 

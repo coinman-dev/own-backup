@@ -89,6 +89,7 @@
 - Restore of a partition or a whole bootable disk with its UEFI boot entries; the disk the system runs from is protected. Single files: mount a backup as a disk.
 - Boot media: one built from the computer's own Windows Recovery Environment, and a Linux one (Debian 13 live, UEFI with Secure Boot or BIOS).
 - Disk cleanup on Windows and Linux, with an analysis first and an optional cleanup before a backup.
+- SSD refresh on Windows and Linux: finds files that have become slow to read and writes them anew.
 - A backup made on Windows opens, validates and restores on Linux, and back.
 
 Interface in English and Russian, light and dark themes. No advertising, no telemetry, no update checks.
@@ -112,6 +113,7 @@ This is a public beta: check an important backup by restoring it before you rely
 - Восстановление раздела или целого загрузочного диска вместе с записями загрузки UEFI; диск, с которого работает система, защищён. Отдельные файлы — подключив копию как диск.
 - Загрузочные носители: из среды восстановления самой Windows этого компьютера и носитель Linux (Debian 13 live, UEFI с Secure Boot или BIOS).
 - Очистка диска в Windows и Linux: сначала анализ, по желанию — очистка перед копией.
+- Обновление SSD: старые файлы, ставшие медленными, записываются заново.
 - Копия, сделанная в Windows, открывается, проверяется и восстанавливается в Linux, и наоборот.
 
 Интерфейс на русском и английском, светлая и тёмная темы. Нет рекламы, телеметрии и проверки обновлений.
