@@ -9,7 +9,7 @@ Say ((Get-PhysicalDisk | ForEach-Object { "$($_.DeviceId) $($_.FriendlyName) $($
 $r = New-Object Random 5
 New-Item -ItemType Directory 'V:\data\packed' -Force | Out-Null
 function Put($name, $mb) { $b = New-Object byte[] ([int]($mb * 1MB)); $r.NextBytes($b); [IO.File]::WriteAllBytes("V:\data\$name", $b) }
-1..10 | ForEach-Object { Put "large$_.bin" (30 + $_) }
+1..18 | ForEach-Object { Put "large$_.bin" (30 + $_) }
 1..40 | ForEach-Object { Put "small$_.bin" (0.05 * $_) }
 cmd /c 'compact /c V:\data\packed >nul'
 1..3 | ForEach-Object { $t = (("line $_ of a text " * 40 + [Guid]::NewGuid()) * 20000); [IO.File]::WriteAllText("V:\data\packed\text$_.txt", $t) }

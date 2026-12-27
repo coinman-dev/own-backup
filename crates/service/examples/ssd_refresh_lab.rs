@@ -334,7 +334,7 @@ mod lab {
         assert!(facts["resumes"] == true && facts["files"].as_u64() < Some(slow));
         // The service stopped in the middle, and then killed.
         let mut done_files = stopped["refresh"]["summary"]["done_files"].as_u64().unwrap_or(0);
-        for (moved, end) in [(3, "stop"), (3, "kill")] {
+        for (moved, end) in [(1, "stop"), (1, "kill")] {
             let mut other = client().await?;
             let work = tokio::spawn(async move {
                 let _ = other.ssd_refresh(&json!({"op": "refresh", "volume": SLOW})).await;
@@ -345,6 +345,7 @@ mod lab {
                 if state["running"]["progress"]["moved"].as_u64().unwrap_or(0) >= moved {
                     break;
                 }
+                assert!(!work.is_finished(), "too few files: the refresh ended before it could be interrupted");
             }
             let at = std::time::Instant::now();
             end_service(end)?;

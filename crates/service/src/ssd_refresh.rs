@@ -732,8 +732,10 @@ impl Refresher {
         record(summary, false)
     }
 
+    /// To the millisecond: a check of a small fast volume takes less than a
+    /// second, and the next one must not find its report there already.
     fn file_name(&self, volume: &str, at: chrono::DateTime<chrono::Utc>, what: &str) -> String {
-        format!("{}-{}{what}.csv", file_stem(volume), at.format("%Y%m%d-%H%M%S"))
+        format!("{}-{}{what}.csv", file_stem(volume), at.format("%Y%m%d-%H%M%S%3f"))
     }
 
     fn write_record(&self, last: &LastScan) -> io::Result<()> {
@@ -1204,6 +1206,14 @@ mod tests {
         assert!((4..=5).contains(&told.len()), "{told:?}");
         assert_eq!(told.last().unwrap().1, 9, "{told:?}");
         assert_eq!(told.iter().map(|t| t.2).sum::<usize>(), 10, "every changed cell once: {told:?}");
+    }
+
+    #[test]
+    fn two_checks_of_one_second_have_reports_of_their_own() {
+        let ssd = Refresher::new(PathBuf::new());
+        let at = |ms: i64| chrono::DateTime::from_timestamp_millis(1_798_390_506_000 + ms).unwrap();
+        assert_ne!(ssd.file_name("H:", at(100), ""), ssd.file_name("H:", at(900), ""));
+        assert!(ssd.file_name("H:", at(7), "-refresh").ends_with("-20261227-165506007-refresh.csv"));
     }
 
     #[test]
