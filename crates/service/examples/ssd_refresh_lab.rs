@@ -169,10 +169,11 @@ mod lab {
     #[derive(Default)]
     struct Heard(Vec<(std::time::Instant, String, String)>, Vec<u8>, std::collections::BTreeSet<usize>);
 
-    async fn listen(heard: std::sync::Arc<std::sync::Mutex<Heard>>) -> Result<()> {
+    async fn listen(heard: std::sync::Arc<std::sync::Mutex<Heard>>, ready: tokio::sync::oneshot::Sender<()>) -> Result<()> {
         use tokio_stream::StreamExt;
         let mut c = client().await?;
         let mut events = std::pin::pin!(c.stream_events().await?);
+        let _ = ready.send(());
         while let Some(event) = events.next().await {
             let ClientEvent::Unknown { kind, json } = event else { continue };
             if kind != "ssd_refresh" {
@@ -209,10 +210,12 @@ mod lab {
             let middle = sorted[sorted.len() / 2];
             let named: std::collections::BTreeSet<&str> = self.0.iter().filter(|h| !h.2.is_empty()).map(|h| h.1.as_str()).collect();
             println!("HEARD {} reports, {middle:.2} s apart; files named in {named:?}, e.g. {:?}", self.0.len(), self.0.iter().rev().find(|h| !h.2.is_empty()).map(|h| &h.2));
-            // What blinked as written is where the refreshed data is now.
+            // What blinked as written is where the refreshed data is now, or is
+            // free again: Btrfs writes its own records elsewhere each time.
             let moved = self.2.iter().filter(|&&c| self.1[c] >= 6).count();
-            println!("WRITING {} cells blinked, {moved} of them show refreshed data at the end", self.2.len());
-            assert!(!self.2.is_empty() && moved * 10 >= self.2.len() * 9);
+            let other: Vec<(usize, u8)> = self.2.iter().map(|&c| (c, self.1[c])).filter(|c| c.1 < 6).collect();
+            println!("WRITING {} cells blinked, {moved} of them show refreshed data at the end; the others {other:?}", self.2.len());
+            assert!(moved > 0 && other.iter().all(|c| c.1 == 0));
             assert!((0.9..1.6).contains(&middle), "{sorted:?}");
             assert!(self.0.iter().any(|h| h.1.starts_with("refresh") && h.2.starts_with(SLOW)));
         }
@@ -290,10 +293,12 @@ mod lab {
         assert_eq!(facts["jobs"][0]["name"], "Slow");
 
         let heard = std::sync::Arc::new(std::sync::Mutex::new(Heard::default()));
+        let (ready, listening) = tokio::sync::oneshot::channel();
         let listener = tokio::spawn({
             let heard = heard.clone();
-            async move { listen(heard).await.map_err(|e| e.to_string()) }
+            async move { listen(heard, ready).await.map_err(|e| e.to_string()) }
         });
+        listening.await?;
         // A copy comes due in the middle; then the stop.
         let mut other = client().await?;
         let work = tokio::spawn(async move {
