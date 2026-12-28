@@ -418,7 +418,7 @@ fn sector(root: &Path) -> io::Result<u64> {
 
 /// What tells that the file is as it was at a stop. Not the whole key of the
 /// library: the number of the last change in it is ours too.
-fn state(m: &Meta) -> String {
+pub(crate) fn state(m: &Meta) -> String {
     format!("{}:{}:{}", m.size, m.mtime, m.ctime)
 }
 

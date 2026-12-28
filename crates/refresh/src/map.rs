@@ -340,6 +340,17 @@ impl DiskMap {
         self.apply(&pieces, true);
     }
 
+    /// The same of a slow file that was written anew up to `at`.
+    pub fn known_in_part(&mut self, layout: &Layout, at: u64) {
+        let mut pieces = Vec::new();
+        for (e, start) in layout.on_disk().filter_map(|e| Some((e, e.physical?))) {
+            let new = at.saturating_sub(e.logical).min(e.len);
+            pieces.push(Piece { start, len: new, state: Cell::Moved });
+            pieces.push(Piece { start: start + new, len: e.len - new, state: Cell::Slow });
+        }
+        self.apply(&pieces, true);
+    }
+
     /// A move of all that lay in one part of the volume: what was in use
     /// before it, and what is now, each place's start and length. Returns
     /// the new places.
@@ -804,6 +815,18 @@ mod tests {
         assert_eq!(&snap.cells[..6], "003050");
         assert_eq!(snap.totals.slow, MIB);
         assert_eq!(snap.totals.ok, MIB);
+    }
+
+    #[test]
+    fn a_file_written_in_part_is_refreshed_up_to_there() {
+        let mut map = DiskMap::with_cells(64 * MIB, 64);
+        let mut l = layout(&[(40 * MIB, 10 * MIB), (8 * MIB, 10 * MIB)]);
+        l.extents[1].logical = 10 * MIB;
+        map.known_in_part(&l, 14 * MIB);
+        let t = map.snapshot().totals;
+        assert_eq!((t.moved, t.slow), (14 * MIB, 6 * MIB));
+        assert_eq!(&map.snapshot().cells[7..19], "066665555550");
+        assert_eq!(&map.snapshot().cells[39..51], "066666666660");
     }
 
     #[test]

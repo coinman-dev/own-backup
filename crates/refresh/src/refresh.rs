@@ -292,24 +292,43 @@ pub fn recall(root: &Path, report: &Path, log: Option<&Path>, within: Duration) 
     let block = sys::volume(root)?.block;
     let start = Instant::now();
     let files = found(report, log)?;
+    #[cfg(any(windows, target_os = "linux"))]
+    let half = log.map(crate::rewrite::reached).transpose()?.unwrap_or_default();
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let half: std::collections::HashMap<String, (u64, String)> = Default::default();
     let mut drawn = 0usize;
     for (path, size, state) in &files {
         if start.elapsed() > within {
             break;
         }
-        // Gone, or not the file that was read.
-        let Ok(file) = sys::open_meta(Path::new(path)) else { continue };
-        let Ok(meta) = sys::meta(&file) else { continue };
-        if meta.size != *size {
-            continue;
-        }
-        if let Ok(layout) = sys::layout(&file, &meta, block) {
-            map.known(&layout, *state);
-            drawn += 1;
-        }
+        let half = half.get(path).filter(|_| *state == Cell::Slow);
+        drawn += usize::from(draw(&mut map, Path::new(path), *size, *state, half, block));
     }
     tracing::info!(files = files.len(), drawn, secs = start.elapsed().as_secs_f64(), "the map is drawn from the last check");
     Ok(map)
+}
+
+/// One file of [`recall`]. `half`: a stop left it written anew where it lies
+/// up to there, in this state (`rewrite::reached`). That part is not gone
+/// over again, so nothing would show it as refreshed later.
+pub(crate) fn draw(map: &mut DiskMap, path: &Path, size: u64, state: Cell, half: Option<&(u64, String)>, block: u64) -> bool {
+    use ssd_refresh::sys;
+    // Gone, or not the file that was read.
+    let Ok(file) = sys::open_meta(path) else { return false };
+    let Ok(meta) = sys::meta(&file) else { return false };
+    if meta.size != size {
+        return false;
+    }
+    let Ok(layout) = sys::layout(&file, &meta, block) else { return false };
+    #[cfg(windows)]
+    let now = crate::in_place_win::state(&meta);
+    #[cfg(not(windows))]
+    let now = meta.key();
+    match half.filter(|(_, then)| *then == now) {
+        Some((at, _)) => map.known_in_part(&layout, *at),
+        None => map.known(&layout, state),
+    }
+    true
 }
 
 /// Turns on the rights the library asks for, for the whole process. The

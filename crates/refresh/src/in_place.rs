@@ -919,6 +919,12 @@ mod tests {
             if s.done_files >= found.measured_files {
                 break s;
             }
+            // A service restarted now shows the same, the half of a file too.
+            let restarted = recall(&root, &report, Some(&log), Duration::from_secs(60)).unwrap().snapshot().totals;
+            let now = map.lock().unwrap().snapshot().totals;
+            let new = |t: &crate::map::Totals| t.moved + t.still_slow;
+            println!("RESTARTED {} MiB, was {} MiB", new(&restarted) >> 20, new(&now) >> 20);
+            assert!(new(&restarted).abs_diff(new(&now)) < 24 << 20);
             assert!(parts < 6);
         };
         assert!(parts > 2, "it was stopped and went on");

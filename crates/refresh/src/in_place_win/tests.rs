@@ -383,6 +383,15 @@ fn a_stop_in_a_file_is_gone_on_from() {
     let done = reached(&log).unwrap()[&name(&path)].0;
     assert!(done > 0 && done <= 20 * M);
     assert_eq!(look(&path), before);
+    // The map of a service that was restarted then.
+    let drawn = || {
+        let mut map = DiskMap::new(1 << 40);
+        let half = reached(&log).unwrap().remove(&name(&path));
+        assert!(crate::refresh::draw(&mut map, &path, 50 * M, crate::map::Cell::Slow, half.as_ref(), sizes(&path).0));
+        let t = map.snapshot().totals;
+        (t.moved, t.slow)
+    };
+    assert_eq!(drawn(), (done, 50 * M - done));
     let (end, _) = refresh(&[&path], &log, true, &|| false);
     assert_eq!(end.unwrap(), RunStatus::Completed);
     let rows = read_refresh(&log).unwrap();
@@ -393,6 +402,7 @@ fn a_stop_in_a_file_is_gone_on_from() {
     asked.store(0, Ordering::Relaxed);
     let _ = refresh(&[&path], &log, false, &|| asked.fetch_add(1, Ordering::Relaxed) >= 6);
     std::fs::write(&path, Noise(10).bytes(50 << 20)).unwrap();
+    assert_eq!(drawn(), (0, 50 * M));
     let _ = refresh(&[&path], &log, true, &|| false);
     assert_eq!(read_refresh(&log).unwrap().last().unwrap()["moved_bytes"], (50 * M).to_string());
 }
