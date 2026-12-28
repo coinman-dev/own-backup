@@ -5181,7 +5181,7 @@ impl BackupServiceImpl {
             let last_copy = |id: &str| store.last_success(id).map(|r| r.finished_at);
             let mut jobs = jobs_of_volume(&volume, &store.list(), &last_copy, &same);
             // What is written anew in its place is nothing new to a copy.
-            jobs.iter_mut().for_each(|j| j.grows &= !work.in_place);
+            jobs.iter_mut().for_each(|j| j.grows &= !work.in_place || work.moved_bytes > 0);
             Ok(Preflight {
                 work,
                 resumes: last.refresh.as_ref().is_some_and(|r| r.unfinished()),

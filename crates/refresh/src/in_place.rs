@@ -38,15 +38,13 @@ use own_backup_backup::fat_map::{build_fat_used_map, RawVolume};
 use own_backup_backup::ntfs_map::ntfs_free_map;
 use own_backup_backup::used_sectors::UsedSectorMap;
 use ssd_refresh::common::{Extent, Kind, Layout, Meta};
-use ssd_refresh::outcome::RunStatus;
 use ssd_refresh::reader::ReadOptions;
-use ssd_refresh::report::read_refresh;
 use ssd_refresh::sys::{self, AlignedBuf};
 
-use crate::btrfs_refresh::as_layout;
 use crate::linux::Usage;
 use crate::map::DiskMap;
-use crate::refresh::{summary, RefreshSummary, Work, NEW_DATA_MBPS};
+use crate::refresh::{summary, RefreshSummary, Work};
+use crate::rewrite::{all, batch, foretold, part, reached, show_written, Meter, Outcome, Piece, Rewrite, Slow, Speed, BATCH, NOTE, PIECE};
 use crate::run_log::{name, waiting, Log, Row};
 use crate::scan::Progress;
 
@@ -58,18 +56,9 @@ const FAT: i64 = 0x4D44;
 /// volume in it, so a page that is not the file's alone is not written: with
 /// clusters smaller than this a few bytes at the edges stay as they are.
 const PAGE: u64 = 4096;
-/// Read, and written, at once: as in the check, and what another program may
-/// have to wait for.
-const PIECE: u64 = 4 << 20;
-/// Written before it is read again and compared.
-const BATCH: u64 = 64 << 20;
 /// A drive that hangs for this long in one write: the kernel lets a waiting
 /// program in after 45 seconds, whatever is under way here.
 const LONGEST: Duration = Duration::from_secs(40);
-/// How far a large file is goes to the log this often, for a run that is
-/// killed.
-const NOTE: Duration = Duration::from_secs(60);
-
 fn statfs(file: &File) -> Option<libc::statfs> {
     // SAFETY: plain data, filled by the call.
     let mut s: libc::statfs = unsafe { std::mem::zeroed() };
@@ -293,19 +282,6 @@ impl Drop for Lease<'_> {
     }
 }
 
-/// A part of a file in one place.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Piece {
-    logical: u64,
-    /// On the volume: whole pages, `whole` bytes, of which the first `len` are
-    /// of the file; what is left of its last cluster goes with them.
-    place: u64,
-    whole: usize,
-    len: u64,
-    /// The first of an extent: what the file system said is checked with it.
-    first: bool,
-}
-
 /// The pieces of a file of `size` bytes from `from` on, on a volume of
 /// `volume` bytes with this `cluster`. `None`: it lies where the volume has
 /// nothing.
@@ -335,75 +311,6 @@ fn pieces(l: &Layout, size: u64, from: u64, volume: u64, cluster: u64) -> Option
     Some(out)
 }
 
-/// How many of `pieces` are written before they are compared.
-fn batch(pieces: &[Piece]) -> usize {
-    let mut bytes = 0;
-    let fits = pieces.iter().take_while(|p| {
-        bytes += p.whole as u64;
-        bytes <= BATCH
-    });
-    fits.count().max(1)
-}
-
-/// How fast a file was read, and whether a part of it was slow: judged as in
-/// the check, by 4 MiB and more.
-#[derive(Default)]
-struct Speed {
-    bytes: u64,
-    secs: f64,
-    part: (u64, f64),
-    slow: bool,
-}
-
-impl Speed {
-    fn add(&mut self, bytes: u64, secs: f64, o: &ReadOptions) {
-        self.bytes += bytes;
-        self.secs += secs;
-        // Each request may take a moment longer.
-        self.part = (self.part.0 + bytes, self.part.1 + secs - o.allowance_ms / 1000.0);
-        if self.part.0 >= PIECE {
-            self.close(o);
-        }
-    }
-    fn close(&mut self, o: &ReadOptions) {
-        let (bytes, secs) = std::mem::take(&mut self.part);
-        self.slow |= secs > bytes as f64 / 1e6 / o.threshold_mbps;
-    }
-    fn mbps(&self) -> f64 {
-        if self.secs > 0.0 { self.bytes as f64 / 1e6 / self.secs } else { 0.0 }
-    }
-}
-
-/// A slow file of the check.
-struct Slow {
-    path: PathBuf,
-    size: u64,
-    mbps: f64,
-    /// What lies before this was written already, when the file was in the
-    /// state `key` ([`Meta::key`]).
-    from: u64,
-    key: Option<String>,
-}
-
-/// What became of a file.
-#[derive(Debug)]
-enum Outcome {
-    Done,
-    /// The person stopped it; [`Slow::from`] tells how far it is.
-    Stopped,
-    /// Another program writes to it, or wants to.
-    Busy,
-    Left(&'static str, String),
-    Damaged(&'static str, String),
-    /// The drive does not take what is written; nothing was lost.
-    Refused(io::Error),
-}
-
-/// Seconds that a file takes: read slowly once, written, read again.
-fn foretold(bytes: u64, mbps: f64) -> f64 {
-    bytes as f64 / 1e6 * (1.0 / mbps.max(0.1) + 2.0 / NEW_DATA_MBPS)
-}
-
 /// What a refresh of `report` does here, for the warnings.
 pub(crate) fn work(mut work: Work) -> Work {
     // Read slowly once, not twice; and written where it lies.
@@ -412,48 +319,6 @@ pub(crate) fn work(mut work: Work) -> Work {
     }
     work.in_place = true;
     work
-}
-
-/// How far the run is, for the window.
-struct Meter {
-    start: Instant,
-    /// Foretold seconds: of all, and of what is done.
-    total: f64,
-    done: f64,
-    p: Progress,
-    told: Instant,
-    speed: (Instant, u64),
-    tell: Arc<dyn Fn(Progress) + Send + Sync>,
-}
-
-impl Meter {
-    fn add(&mut self, bytes: u64, mbps: f64) {
-        self.p.bytes_done += bytes;
-        self.done += foretold(bytes, mbps);
-        self.speed.1 += bytes;
-        let secs = self.speed.0.elapsed().as_secs_f64();
-        if secs > 0.9 {
-            self.p.mbps = self.speed.1 as f64 / 1e6 / secs;
-            self.speed = (Instant::now(), 0);
-        }
-    }
-    /// So much of a file will not be done.
-    fn leave(&mut self, bytes: u64, mbps: f64) {
-        self.p.total_bytes = self.p.total_bytes.saturating_sub(bytes);
-        self.total -= foretold(bytes, mbps);
-    }
-    fn tell(&mut self, now: bool) {
-        if !now && self.told.elapsed() < Duration::from_millis(250) {
-            return;
-        }
-        self.told = Instant::now();
-        let elapsed = self.start.elapsed().as_secs_f64();
-        // How much longer than foretold it takes.
-        let pace = if elapsed > 10.0 && self.done > 0.0 { elapsed / self.done } else { 1.0 };
-        self.p.percent = Some((100.0 * self.done / self.total.max(0.001)).clamp(self.p.percent.unwrap_or(0.0), 100.0));
-        self.p.eta_secs = (elapsed > 3.0).then_some(((self.total - self.done).max(0.0) * pace).round() as u64);
-        (self.tell)(self.p.clone());
-    }
 }
 
 struct Job<'a> {
@@ -466,13 +331,6 @@ struct Job<'a> {
     map: Option<Arc<Mutex<DiskMap>>>,
     meter: Meter,
     log: Log,
-}
-
-/// The first `len` bytes of `buf` from `at` on.
-fn part(buf: &mut AlignedBuf, at: usize, len: usize) -> &mut [u8] {
-    assert!(at + len <= buf.len());
-    // SAFETY: inside the buffer, which is borrowed for as long.
-    unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().add(at), len) }
 }
 
 /// Reads until `buf` is full or the file ends.
@@ -495,7 +353,7 @@ fn read_up_to(file: &File, buf: &mut [u8], at: u64) -> io::Result<usize> {
 
 impl Job<'_> {
     /// Write the file `f` anew where it lies.
-    fn rewrite(&mut self, f: &mut Slow) -> io::Result<Outcome> {
+    fn write_anew(&mut self, f: &mut Slow) -> io::Result<Outcome> {
         let file = match sys::open_meta(&f.path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Outcome::Left("SKIP_MISSING", e.to_string())),
@@ -698,11 +556,7 @@ impl Job<'_> {
             at += p.whole;
         }
         if let Some(map) = &self.map {
-            let places: Vec<(u64, u64)> = pieces.iter().map(|p| (p.place, p.len)).collect();
-            let mut map = map.lock().unwrap();
-            map.places_changed(&places, &[]);
-            map.places_changed(&[], &places);
-            map.still_slow(&as_layout(&slow));
+            show_written(map, pieces, &slow);
         }
         // All of it is there, but the drive does not promise to keep it.
         flushed.err().map(Outcome::Refused)
@@ -736,20 +590,6 @@ fn put(volume: &Volume, lease: &Lease<'_>, bytes: &[u8], place: u64) -> io::Resu
 /// there could not be compared with what the file reads.
 fn movable(kind: Kind) -> bool {
     matches!(kind, Kind::Normal | Kind::Sparse)
-}
-
-/// How far the files are that a stop cut short, and the state each had.
-fn reached(log: &Path) -> io::Result<HashMap<String, (u64, String)>> {
-    if !log.exists() {
-        return Ok(HashMap::new());
-    }
-    let rows = read_refresh(log)?.into_iter().filter(|r| r["status"] == "PARTIAL");
-    Ok(rows
-        .filter_map(|mut r| {
-            let at = r["detail"].strip_prefix("at ")?.parse().ok()?;
-            Some((r.remove("path")?, (at, r.remove("meta_key")?)))
-        })
-        .collect())
 }
 
 /// As [`crate::refresh::run`], on the volume at `root`.
@@ -805,7 +645,7 @@ pub(crate) fn run(
         },
         log: Log::open(log, resume)?,
     };
-    let status = job.all(files);
+    let status = all(&mut job, files).map(|(status, _)| status);
     if let Some(map) = &job.map {
         let mut map = map.lock().unwrap();
         map.working_on(None);
@@ -815,50 +655,18 @@ pub(crate) fn run(
     summary(report, log, status?)
 }
 
-impl Job<'_> {
-    fn all(&mut self, mut files: Vec<Slow>) -> io::Result<RunStatus> {
-        // Often a program needs a file for a moment only: it is asked again
-        // after the others.
-        for last in [false, true] {
-            let mut again = Vec::new();
-            for mut f in files {
-                if (self.stop)() {
-                    return Ok(RunStatus::Stopped);
-                }
-                (self.meter.p.file, self.meter.p.file_size) = (name(&f.path), f.size);
-                self.meter.tell(false);
-                let outcome = self.rewrite(&mut f)?;
-                let (status, why) = match &outcome {
-                    Outcome::Done => {
-                        self.meter.p.files_done += 1;
-                        self.meter.p.moved += 1;
-                        continue;
-                    }
-                    Outcome::Stopped => return Ok(RunStatus::Stopped),
-                    Outcome::Busy if !last => {
-                        again.push(f);
-                        continue;
-                    }
-                    Outcome::Busy => ("SKIP_BUSY", "Another program has it open for writing.".into()),
-                    Outcome::Left(status, why) | Outcome::Damaged(status, why) => (*status, why.clone()),
-                    Outcome::Refused(e) => ("MOVE_FAILED", e.to_string()),
-                };
-                self.log.write(Row { path: &name(&f.path), size: f.size, status, before_mbps: f.mbps, detail: &why, ..Default::default() })?;
-                self.meter.p.files_done += 1;
-                match outcome {
-                    Outcome::Damaged(..) => {
-                        self.meter.p.failed += 1;
-                        return Ok(RunStatus::DataMismatch);
-                    }
-                    Outcome::Refused(e) => return Err(e),
-                    _ if status == "MOVE_FAILED" => self.meter.p.failed += 1,
-                    _ => self.meter.p.kept += 1,
-                }
-                self.meter.leave(f.size - f.from, f.mbps);
-            }
-            files = again;
-        }
-        Ok(RunStatus::Completed)
+impl Rewrite for Job<'_> {
+    fn rewrite(&mut self, f: &mut Slow) -> io::Result<Outcome> {
+        self.write_anew(f)
+    }
+    fn stopped(&self) -> bool {
+        (self.stop)()
+    }
+    fn meter(&mut self) -> &mut Meter {
+        &mut self.meter
+    }
+    fn log(&mut self) -> &mut Log {
+        &mut self.log
     }
 }
 
@@ -947,7 +755,7 @@ mod tests {
 
     #[test]
     fn the_time_is_that_of_one_slow_read() {
-        let w = work(Work { files: 1, bytes: 400_000_000, mbps: 20.0, secs: 41.0, write_bytes: 400_000_000, in_place: false });
+        let w = work(Work { files: 1, bytes: 400_000_000, mbps: 20.0, secs: 41.0, write_bytes: 400_000_000, ..Default::default() });
         assert!(w.in_place && (w.secs - 22.0).abs() < 0.01, "{w:?}");
     }
 

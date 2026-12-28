@@ -6,7 +6,6 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use ssd_refresh::common::Kind;
@@ -59,7 +58,7 @@ pub(crate) struct Log {
 
 impl Log {
     pub fn open(log: &Path, resume: bool) -> io::Result<Log> {
-        Ok(Log { rows: CsvWriter::create(log, &REFRESH_HEADER, resume)?, file: File::open(log)? })
+        Ok(Log { rows: CsvWriter::create(log, &REFRESH_HEADER, resume)?, file: File::options().append(true).open(log)? })
     }
 
     pub fn write(&mut self, r: Row<'_>) -> io::Result<()> {
@@ -96,5 +95,5 @@ impl Log {
 
 /// A path as the reports write it.
 pub(crate) fn name(p: &Path) -> String {
-    String::from_utf8_lossy(p.as_os_str().as_bytes()).into_owned()
+    p.to_string_lossy().into_owned()
 }

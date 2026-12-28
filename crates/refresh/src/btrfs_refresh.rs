@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ssd_refresh::common::{Extent, Kind, Layout, Meta};
+use ssd_refresh::common::{Kind, Meta};
 use ssd_refresh::control::Control;
 use ssd_refresh::outcome::RunStatus;
 use ssd_refresh::reader::{read_file, ReadOptions, ReadResult, Sample};
@@ -558,12 +558,6 @@ fn reader_hash(vol: &ssd_refresh::VolumeInfo, ctl: &Arc<Control>, path: &Path) -
     let layout = sys::layout(&file, &meta, vol.block)?;
     let mut q = sys::IoQueue::new(options.qd, options.chunk);
     Ok(read_file(&mut q, &file, meta.size, &layout, false, true, &options, ctl)?.sha256)
-}
-
-/// The places of a list as those of one file.
-pub(crate) fn as_layout(places: &[(u64, u64)]) -> Layout {
-    let extents = places.iter().map(|&(p, len)| Extent { logical: 0, len, physical: Some(p) }).collect();
-    Layout { extents, known: true, ..Default::default() }
 }
 
 #[cfg(test)]

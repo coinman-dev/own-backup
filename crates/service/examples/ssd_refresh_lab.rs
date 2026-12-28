@@ -291,6 +291,8 @@ mod lab {
         println!("PREFLIGHT {facts}");
         assert_eq!((facts["files"].as_u64(), facts["resumes"].as_bool()), (Some(slow), Some(false)));
         assert_eq!(facts["jobs"][0]["name"], "Slow");
+        #[cfg(windows)]
+        assert!(facts["in_place"] == true && facts["moved_files"].as_u64() < Some(5));
 
         let heard = std::sync::Arc::new(std::sync::Mutex::new(Heard::default()));
         let (ready, listening) = tokio::sync::oneshot::channel();

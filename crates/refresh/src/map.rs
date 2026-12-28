@@ -28,6 +28,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::thread::ThreadId;
 
 use serde::Serialize;
+#[cfg(any(windows, target_os = "linux"))]
+use ssd_refresh::common::Extent;
 use ssd_refresh::common::Layout;
 use ssd_refresh::control::{DiskEvent, Stage};
 use ssd_refresh::reader::places;
@@ -341,15 +343,14 @@ impl DiskMap {
     /// A move of all that lay in one part of the volume: what was in use
     /// before it, and what is now, each place's start and length. Returns
     /// the new places.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn places_changed(&mut self, before: &[(u64, u64)], after: &[(u64, u64)]) -> Vec<(u64, u64)> {
-        use crate::btrfs_refresh::as_layout;
         let new = self.relocate(&as_layout(before), &as_layout(after));
         new.iter().map(|p| (p.start, p.len)).collect()
     }
 
     /// The place that is being written; `None`: it is written.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn writing_to(&mut self, place: Option<(u64, u64)>) {
         self.written.extend(self.writing.drain().flat_map(|(_, cells)| cells));
         if let Some(place) = place {
@@ -365,7 +366,7 @@ impl DiskMap {
     }
 
     /// The part of the volume that is being moved; `None`: none now.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn working_on(&mut self, place: Option<(u64, u64)>) {
         let cells = place.map(|p| self.cells_of([p]));
         self.current.clear();
@@ -373,7 +374,7 @@ impl DiskMap {
     }
 
     /// The file moved to `layout` is slow there as well.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn still_slow(&mut self, layout: &Layout) {
         let mut pieces: Vec<Piece> = layout
             .on_disk()
@@ -580,6 +581,13 @@ impl DiskMap {
             self.dirty.push(cell as u32);
         }
     }
+}
+
+/// The places of a list as those of one file.
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn as_layout(places: &[(u64, u64)]) -> Layout {
+    let extents = places.iter().map(|&(p, len)| Extent { logical: 0, len, physical: Some(p) }).collect();
+    Layout { extents, known: true, ..Default::default() }
 }
 
 /// The places of a file on the disk: start and length.

@@ -1,6 +1,8 @@
-//! The refresh: `ssd_refresh::refresh::run` over the slow files of a check.
+//! The refresh of the slow files of a check.
 //!
-//! For each file the library reads it whole and hashes it, asks the file
+//! On NTFS on Windows most of them are written anew where they lie
+//! ([`crate::in_place_win`]). The others, and all on ext4, are moved by
+//! `ssd_refresh::refresh::run`: for each file the library reads it whole and hashes it, asks the file
 //! system to move its data to free places (NTFS: `FSCTL_MOVE_FILE`, what the
 //! Windows defragmenter uses; ext4: `EXT4_IOC_MOVE_EXT`, what e4defrag uses),
 //! and reads it again: the same hash, or the run stops. On btrfs the files
@@ -50,9 +52,12 @@ pub struct Work {
     /// What is written: the files; on btrfs all that lies in one chunk with
     /// them.
     pub write_bytes: u64,
-    /// The files are written anew where they lie (Linux: NTFS, exFAT, FAT):
-    /// for an incremental copy nothing changes.
+    /// The files are written anew where they lie (Windows; on Linux NTFS,
+    /// exFAT, FAT): for an incremental copy nothing changes.
     pub in_place: bool,
+    /// Of them moved all the same (Windows: compressed and encrypted ones).
+    pub moved_files: usize,
+    pub moved_bytes: u64,
 }
 
 /// New data on a SATA SSD, for the first estimate.
@@ -104,6 +109,10 @@ pub fn work_on(root: &Path, report: &Path, log: Option<&Path>) -> io::Result<Wor
         return Ok(crate::in_place::work(work));
     } else if work.files > 0 && crate::btrfs::device(root).is_some() {
         return crate::btrfs_refresh::work(root, report, log, work);
+    }
+    #[cfg(windows)]
+    if crate::in_place_win::is_here(root) {
+        return crate::in_place_win::work(report, log, work);
     }
     let _ = root;
     Ok(work)
@@ -366,6 +375,25 @@ pub fn run(
             return crate::in_place::run(root, report, log, resume, force, stop, map, on_progress);
         }
     }
+    #[cfg(windows)]
+    if crate::in_place_win::is_here(root) {
+        return crate::in_place_win::run(root, report, log, resume, force, stop, map, on_progress);
+    }
+    moved(root, report, log, resume, force, stop, map, on_progress)
+}
+
+/// The same, all files by a move: the library's own way.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moved(
+    root: &Path,
+    report: &Path,
+    log: &Path,
+    resume: bool,
+    force: bool,
+    stop: &(dyn Fn() -> bool + Sync),
+    map: Option<Arc<Mutex<DiskMap>>>,
+    on_progress: Arc<dyn Fn(Progress) + Send + Sync>,
+) -> io::Result<RefreshSummary> {
     let ctl = Control::new(None);
     ctl.set_logger(Arc::new(|line: &str| {
         let line = line.trim_end();
@@ -431,6 +459,8 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use super::moved as moved_all;
 
     fn write(path: &Path, header: &[&str], rows: &[&[(&str, &str)]]) {
         let mut text = header.join(",") + "\n";
@@ -576,7 +606,11 @@ mod tests {
         };
         let packed = data.join("packed");
         std::fs::create_dir(&packed).unwrap();
-        run_tool(&["compact.exe".as_ref(), "/c".as_ref(), packed.as_ref()]);
+        // NTFS packs nothing on a volume with clusters of more than 4 KiB.
+        let packs = sys::volume(&data).unwrap().block <= 4096;
+        if packs {
+            run_tool(&["compact.exe".as_ref(), "/c".as_ref(), packed.as_ref()]);
+        }
         let half: Vec<u8> = noise(30 << 20).iter().enumerate().map(|(i, b)| if i % 65536 < 20000 { *b } else { 0 }).collect();
         put("packed/half.bin", &half);
         (0..50).for_each(|i| put(&format!("packed/small{i}.bin"), &half[i * 65536..][..40_000 + i * 3000]));
@@ -636,20 +670,28 @@ mod tests {
         let map = Arc::new(Mutex::new(crate::scan::volume_map(&data).unwrap()));
         let used = map.lock().unwrap().snapshot().totals.used;
         let held = std::fs::File::options().write(true).open(data.join("held.bin")).unwrap();
-        // Stopped after a while, and continued: the large file is among the
-        // first, so the stop comes in the middle of one.
+        // Begun by a version that moved every file, and stopped after a while:
+        // the large file is among the first, so the stop comes in the middle
+        // of one. Gone on with by this one, and stopped again.
         let moved = Arc::new(Mutex::new(0u64));
         let seen = moved.clone();
         let stop = {
             let moved = moved.clone();
-            move || *moved.lock().unwrap() > 40 << 20
+            move || *moved.lock().unwrap() > 30 << 20
         };
         let on_progress = Arc::new(move |p: Progress| {
             *seen.lock().unwrap() = p.bytes_done;
             println!("  {} {} {}/{} eta {:?} {:?} %", p.step, p.moved, p.bytes_done >> 20, p.total_bytes >> 20, p.eta_secs, p.percent.map(|p| p.round()));
         });
-        let first = run(&data, &report, &log, false, true, &stop, Some(map.clone()), on_progress).unwrap();
+        let first = moved_all(&data, &report, &log, false, true, &stop, Some(map.clone()), on_progress.clone()).unwrap();
         println!("STOPPED {first:?}");
+        let half: Vec<String> = read_refresh(&log).unwrap().into_iter().map(|r| r["path"].clone()).collect();
+        println!("BEGUN {half:?}");
+        let middle = look();
+        *moved.lock().unwrap() = 0;
+        let second = run(&data, &report, &log, true, true, &stop, Some(map.clone()), on_progress).unwrap();
+        println!("STOPPED {second:?}");
+        assert!(second.status == "stopped" && second.done_files > first.done_files);
         assert_eq!(look().values().map(|f| &f.0).collect::<Vec<_>>(), before.values().map(|f| &f.0).collect::<Vec<_>>());
         let start = Instant::now();
         let s = run(&data, &report, &log, true, true, &|| false, Some(map.clone()), Arc::new(|_| {})).unwrap();
@@ -658,24 +700,28 @@ mod tests {
         let after = look();
         assert!(before.keys().eq(after.keys()));
         let mut stayed = Vec::new();
-        for (path, (bytes, time, places)) in &before {
+        for (path, (bytes, time, _)) in &before {
             let now = &after[path];
             assert!(*bytes == now.0, "other data in {}", path.display());
             assert_eq!(*time, now.1, "{}", path.display());
-            if places.iter().any(|p| now.2.contains(p)) {
-                stayed.push(path.file_name().unwrap().to_string_lossy().into_owned());
+            if middle[path].2 == now.2 && !now.2.is_empty() {
+                stayed.push(path.strip_prefix(&data).unwrap().to_string_lossy().into_owned());
+            } else if !half.contains(&path.to_string_lossy().into_owned()) && !now.2.is_empty() {
+                assert!(packs && path.starts_with(&packed), "{} is written where it lies", path.display());
             }
         }
-        println!("STAYED {stayed:?}");
+        println!("STAYED {} of {}: {stayed:?}", stayed.len(), before.len());
+        assert!(!packs || stayed.iter().filter(|n| n.starts_with("packed")).count() <= 2);
+        assert!(stayed.contains(&"odd.bin".into()));
         assert_eq!(s.kept.get("busy"), Some(&1), "the file held open");
-        assert!(stayed.contains(&"held.bin".to_string()) && stayed.len() <= 3);
+        assert_eq!(s.kept.get("protected"), Some(&1), "the read-only file");
         assert!(s.damaged.is_empty() && !s.kept.contains_key("failed"), "{s:?}");
         let rows = read_refresh(&log).unwrap();
-        let of = |name: &str| rows.iter().find(|r| r["path"].ends_with(name)).unwrap();
+        let of = |name: &str| rows.iter().rfind(|r| r["path"].ends_with(name)).unwrap();
         for name in ["large.bin", "odd.bin", "half.bin", "sparse.bin"] {
             assert_eq!(of(name)["status"], "OK", "{name}: {}", of(name)["detail"]);
         }
-        assert!(of("half.bin")["sha_after"].starts_with("packed:"));
+        assert_eq!(of("half.bin")["sha_after"].starts_with("packed:"), packs);
         let t = map.lock().unwrap().snapshot().totals;
         println!("MAP used {used} -> {t:?}");
         // The rest of the large file read fast after the stop and stayed.
@@ -690,5 +736,27 @@ mod tests {
         let extra = sum(again).checked_sub(sum(t)).unwrap();
         assert!(extra < 100 << 20, "{again:?}");
         assert!((again.used + again.ok + sum(again)).abs_diff(used) < 4 << 20);
+    }
+
+    /// How long the slow files of `OB_SSD_MOVE_DIR` take by a move, and
+    /// written where they lie. The folder is on a disk that reads slowly.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "native: moves files, needs administrator rights and a slow disk"]
+    fn both_ways_are_timed() {
+        let Ok(dir) = std::env::var("OB_SSD_MOVE_DIR") else { return };
+        let dir = PathBuf::from(dir);
+        let out = std::env::temp_dir();
+        let report = out.join("timed.csv");
+        let found = crate::scan::run(&dir, &report, &crate::scan::Settings::default(), &|| false, None, Arc::new(|_| {})).unwrap();
+        println!("SLOW files {} MiB {}", found.slow_files, found.slow_file_bytes >> 20);
+        prepare();
+        type Way = fn(&Path, &Path, &Path, bool, bool, &(dyn Fn() -> bool + Sync), Option<Arc<Mutex<DiskMap>>>, Arc<dyn Fn(Progress) + Send + Sync>) -> io::Result<RefreshSummary>;
+        for (name, way) in [("moved", moved_all as Way), ("in place", run as Way), ("moved", moved_all as Way), ("in place", run as Way)] {
+            let log = out.join(format!("timed-{}.csv", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()));
+            let start = Instant::now();
+            let s = way(&dir, &report, &log, false, false, &|| false, None, Arc::new(|_| {})).unwrap();
+            println!("TIMED {name}: {:.1} s, files {} of {}, {} MiB, kept {:?}", start.elapsed().as_secs_f64(), s.moved_files, s.total_files, s.moved_bytes >> 20, s.kept);
+        }
     }
 }

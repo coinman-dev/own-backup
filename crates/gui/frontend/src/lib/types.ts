@@ -1766,8 +1766,12 @@ export interface SsdPreflight {
   secs: number;
   /** What is written: the files, on btrfs with all that lies around them. */
   write_bytes: number;
-  /** The files are written anew where they lie (Linux: NTFS, exFAT, FAT32). */
+  /** The files are written anew where they lie (Windows; Linux: NTFS, exFAT,
+   *  FAT32). */
   in_place: boolean;
+  /** Of them moved all the same (Windows: compressed and encrypted ones). */
+  moved_files: number;
+  moved_bytes: number;
   /** Goes on with a refresh that was stopped. */
   resumes: boolean;
   is_system: boolean;

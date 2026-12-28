@@ -36,7 +36,7 @@ Only volumes on **internal SSDs** (SATA and NVMe):
 
 | System | Filesystems | How the files are refreshed |
 |---|---|---|
-| Windows | NTFS | Windows moves the file to a new place on the same disk, the way its defragmenter does |
+| Windows | NTFS | the same data is written to the same place, and the SSD puts it into new cells; compressed and encrypted files and those other programs hold are moved to a new place on the same disk by Windows, the way its defragmenter does |
 | Linux | ext4 | the system moves the file to a new place |
 | Linux | Btrfs on one disk | whole parts of the volume are moved; snapshots and shared copies of files are kept |
 | Linux | NTFS (the kernel's ntfs3 driver), exFAT, FAT32 | the same data is written to the same place, and the SSD puts it into new cells |
@@ -68,13 +68,13 @@ most important of what lies in it:
 
 - **Normal speed** and **Slow** — what the check found;
 - **Doubtful, to be read again** — a piece that read slowly once;
-- **Refreshed** — the new place of a file;
-- **Slow after the refresh too** — the new place read slowly as well;
+- **Refreshed** — data written anew lies here;
+- **Slow after the refresh too** — what was written anew read slowly as well;
 - **Compressed, not checked** and **In use, not checked** — the check did not get
   there or cannot measure it.
 
 The cells the disk works with now blink: **Being read now** and, during a refresh,
-**Being written now**, where the data is moved to. On Btrfs the place written is
+**Being written now**. On Btrfs the place written is
 seen once a part of the volume has been moved.
 
 Under the map is the file being read, moved or checked now. On Btrfs there is no
@@ -82,11 +82,13 @@ name during a move: a part of the volume holds parts of several files.
 
 ## How the data is kept safe
 
-- Each file is read and compared by its checksum (SHA-256) before the move and
-  after it. If they differ, the refresh stops and names the file: bring it back
-  from a backup. On Btrfs the filesystem itself checks the integrity.
-- The system does the moving. Where data is written to the same place (NTFS, exFAT
-  and FAT32 on Linux), it is read again at once and compared.
+- What is written to the same place is read from the disk at once and compared with
+  what was there. Until then the data stays in memory too.
+- Files are moved by the system, and the program compares each by its checksum
+  (SHA-256) before and after. On Btrfs the filesystem itself checks the integrity.
+- If they differ, the refresh stops and names the file: bring it back from a backup.
+- On Windows another program opens a file that is being written a little later: the
+  system has it wait until the piece is written and compared.
 - Files that another program holds open for writing, and files protected from
   writing, stay as they are. The result opens their list.
 - On Linux, files compressed by NTFS are neither checked nor refreshed — that can
@@ -100,8 +102,10 @@ name during a move: a part of the volume holds parts of several files.
 - Backups on other disks can be mounted, validated, exported and deleted. A restore
   and building a boot medium wait for the end.
 - Shutdown or sleep after a backup does not happen while a refresh runs.
+- Files written to the same place do not make the next backup larger. Other programs
+  that watch files for changes (synchronization, Windows Search) may read them again.
 - To an incremental or differential backup, moved data is new data: the next backup
-  grows by about its size. Where data is written to the same place, it does not.
+  grows by about its size.
 - Windows may delete restore points to free space; an LVM snapshot keeps the moved
   data in itself. The window warns before the start about what the volume has.
 

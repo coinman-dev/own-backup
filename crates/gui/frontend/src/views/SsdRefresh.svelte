@@ -195,14 +195,17 @@
     if (btrfs) w.push({ text: m.ssd_pre_what_btrfs({ count: p.files, size, write }) }, { text: m.ssd_pre_verify_btrfs() });
     else if (p.in_place) w.push({ text: m.ssd_pre_what_in_place({ count: p.files, size }) });
     else w.push({ text: isWindows() ? m.ssd_pre_what({ count: p.files, size }) : m.ssd_pre_what_linux({ count: p.files, size }) });
+    // On Windows some files are moved all the same.
+    const windowsInPlace = p.in_place && isWindows();
+    if (windowsInPlace && p.moved_files > 0) w.push({ text: m.ssd_pre_moved({ count: p.moved_files, size: formatBytes(p.moved_bytes) }) });
     w.push({ text: m.ssd_pre_time({ time: roughTime(p.secs) }) });
     const fresh = p.jobs.filter((j) => j.last_copy && Date.now() - Date.parse(j.last_copy) < 14 * DAY);
     if (p.jobs.length === 0) w.push({ text: m.ssd_pre_no_job({ volume: p.volume }), strong: true });
     else if (fresh.length === 0) w.push({ text: m.ssd_pre_old_copy({ jobs: jobList(p) }), strong: true });
     else w.push({ text: m.ssd_pre_copy({ jobs: jobList(p) }) });
     const grows = p.jobs.filter((j) => j.grows);
-    if (grows.length > 0) w.push({ text: m.ssd_pre_grows({ jobs: grows.map((j) => `«${j.name}»`).join(', '), size: write }) });
-    else if (p.in_place && p.jobs.length > 0) w.push({ text: m.ssd_pre_same() });
+    if (grows.length > 0) w.push({ text: m.ssd_pre_grows({ jobs: grows.map((j) => `«${j.name}»`).join(', '), size: p.in_place ? formatBytes(p.moved_bytes) : write }) });
+    else if (p.in_place && p.jobs.length > 0) w.push({ text: windowsInPlace ? m.ssd_pre_same_windows() : m.ssd_pre_same() });
     if (p.shadow_copies) {
       // Windows makes room for its own; a snapshot of LVM that is full is lost.
       if (isWindows()) w.push({ text: m.ssd_pre_shadow({ count: p.shadow_copies }) });
@@ -216,7 +219,7 @@
     if (packedStay && packed && packed.compressed_files > 0) {
       w.push({ text: m.ssd_compressed_linux({ count: packed.compressed_files, size: formatBytes(packed.compressed_bytes) }), strong: true });
     }
-    w.push({ text: btrfs ? m.ssd_pre_left_btrfs() : p.in_place ? m.ssd_pre_left_in_place() : m.ssd_pre_left() });
+    w.push({ text: btrfs ? m.ssd_pre_left_btrfs() : windowsInPlace ? m.ssd_pre_left_windows() : p.in_place ? m.ssd_pre_left_in_place() : m.ssd_pre_left() });
     return w;
   }
   const jobList = (p: SsdPreflight) =>
@@ -287,7 +290,7 @@
       {/if}
     </div>
     <p class="lead">{m.ssd_lead()}</p>
-    <p class="lead later">{isWindows() ? m.ssd_lead_refresh() : m.ssd_lead_refresh_linux()}</p>
+    <p class="lead later">{m.ssd_lead_refresh()}</p>
 
     {#if ssd.admin === false}
       <div class="elevate">
