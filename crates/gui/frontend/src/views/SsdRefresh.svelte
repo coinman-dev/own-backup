@@ -353,7 +353,8 @@
                   </td>
                   <td>
                     {#each v.disks as d, i (i)}
-                      <div class="disk">{d.model || '—'}{#if d.media_type}<span class="sub">{` · ${d.media_type}`}</span>{/if}</div>
+                      <div class="disk">{d.model || '—'}</div>
+                      {#if d.media_type}<div class="sub">{d.media_type}</div>{/if}
                     {/each}
                     {#if v.unsuitable}<div class="why">{why(v)}</div>{/if}
                   </td>
