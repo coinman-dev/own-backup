@@ -9,7 +9,7 @@
       "before": "b0361c39e20938f277395442ac9e1630dccefb230bf5e01148028c8276076f3e"
     },
     "src/control.rs": {
-      "after": "bb37f2dd21182eed8b9c987e3580e1f3dc1f286c32bb66d9017c5cb7b7fb8a6b",
+      "after": "bc32bfbdc7a3e874858b7c652c7d660d1946afd331e1034c30c4d7954d6b15cf",
       "before": "bb746979f7f4e155622983b01be3a50f90953e8ba26aabba08288041bea262ea"
     },
     "src/csv.rs": {
@@ -25,7 +25,7 @@
       "before": "68518b3d3278efe68c161ccc186772b7708ab562e81fcf4141ca0e27128b3f5b"
     },
     "src/reader.rs": {
-      "after": "6dda8bfcf9a89b84916c72000e625c274d029e5b51d2d0f72d368c870557e3bf",
+      "after": "f001f47172d8e4edb650f168f50055e1a5fd527dd5cf508f34a864bb7934f60c",
       "before": "bec54ec4c5bfa3ea62a18e5e802e22ec2ed4651d27d36103ef693b92a225b043"
     },
     "src/refresh.rs": {
@@ -41,7 +41,7 @@
       "before": "632f8702b1e444da0fd2ab2ffb1f66fb018a69f8b044ab7cae8765f2616f67dd"
     },
     "src/scan.rs": {
-      "after": "b790a20664642f7da28237b7c4f2f4029677ea5c190c5e5ec56563c2a2a21e47",
+      "after": "83882d462c9c136168e7ea801cf27ec5006bd1abf103ddf03787b4e4bd0acdfb",
       "before": "83b6ac04c1d59fbf6c665c51364afd876862711ae28a85d73a53e267ba227459"
     },
     "src/sys/linux.rs": {

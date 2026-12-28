@@ -4999,10 +4999,10 @@ impl BackupService for BackupServiceImpl {
                 let volume = named(&volume)?;
                 return json_reply(&self.ssd_preflight(volume).await?);
             }
-            Op::Scan { volume } => (named(&volume)?, false),
-            Op::Refresh { volume } => (named(&volume)?, true),
+            Op::Scan { volume, whole } => (named(&volume)?, false, whole),
+            Op::Refresh { volume } => (named(&volume)?, true, false),
         };
-        let (volume, refresh) = volume;
+        let (volume, refresh, whole) = volume;
         let disks = machine_disks().await?;
         let row = tokio::task::spawn_blocking(move || table(&disks))
             .await
@@ -5080,7 +5080,7 @@ impl BackupService for BackupServiceImpl {
                     let emit = |e: &EventDto| emit_engine(&events, "ssd_refresh", e);
                     match to_move {
                         Some(last) => ssd.refresh(last, &cancelled, &emit),
-                        None => ssd.scan(&volume, &cancelled, &emit),
+                        None => ssd.scan(&volume, whole, &cancelled, &emit),
                     }
                 })
                 .await

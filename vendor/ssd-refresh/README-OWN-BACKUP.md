@@ -93,6 +93,8 @@ Changes (2026-12-25, 2026-12-26):
   pieces of the other files on the check list (`ReadOptions::only`). A stop
   keeps what is decided. On a slow SATA SSD (793 of 977 files) the rounds of
   upstream would have taken about three times as long as step 2 (1 h 35 min).
+  With `Sample::every` equal to `Sample::piece` nothing is left out: such a file
+  is decided as early, but read to its end.
 - `src/refresh.rs`, `src/refresh/file.rs`, `src/reader.rs`, `src/control.rs`,
   `src/sys/linux.rs`, `src/sys/windows/relocation.rs`: the refresh on a disk
   where each file takes minutes. `RefreshOptions::once` — one whole read before

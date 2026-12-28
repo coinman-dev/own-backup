@@ -30,7 +30,8 @@ pub struct ReadOptions {
     /// also then, but it times pieces of `Sample::piece` bytes, so that both judge alike.
     pub sample: Option<Sample>,
     /// Own Backup: read only the pieces at these offsets in the file, of those that would be
-    /// read. For a second read of the slow ones (`ReadResult::keep_faster_pieces`).
+    /// read; in rising order. For a second read of the slow ones
+    /// (`ReadResult::keep_faster_pieces`).
     pub only: Option<Vec<u64>>,
     /// Own Backup: a stop request ends the read with `ErrorKind::Interrupted`. A large slow file
     /// takes an hour.
@@ -52,7 +53,8 @@ pub struct Sample {
     pub every: u64,
     /// Read no more of a file once this many of its pieces are slow, and they took this long
     /// together: it is slow, and a refresh rewrites all of it. The time keeps a short moment
-    /// when other programs use the disk from deciding.
+    /// when other programs use the disk from deciding. With `every` = `piece` the file is read to
+    /// its end all the same; it is only decided (`ReadResult::cut`).
     pub enough: Option<(u32, Duration)>,
 }
 
@@ -133,7 +135,8 @@ pub struct ReadResult {
     pub short_read: bool,
     pub sha256: Option<[u8; 32]>,
     pub extents: Vec<ExtentTiming>,
-    /// Own Backup: enough of it was slow, the rest was not read (`Sample::enough`).
+    /// Own Backup: enough of it was slow (`Sample::enough`). The rest was not read, unless the
+    /// sample leaves nothing out.
     pub cut: bool,
 }
 
@@ -416,8 +419,9 @@ pub fn read_file(
         segs = split_segments(&segs, sample.piece, &mut res);
     }
     if let Some(only) = &opt.only {
-        segs.retain(|s| s.extent.is_some() && only.contains(&s.offset));
-        res.extents.retain(|e| only.contains(&e.offset));
+        let wanted = |offset: u64| only.binary_search(&offset).is_ok();
+        segs.retain(|s| s.extent.is_some() && wanted(s.offset));
+        res.extents.retain(|e| wanted(e.offset));
         segs.iter_mut().enumerate().for_each(|(i, s)| s.extent = Some(i));
     }
     if sample.is_some() || opt.only.is_some() {
@@ -468,6 +472,7 @@ pub fn read_file(
     let mut err: Option<io::Error> = None;
     // Own Backup: see `Sample::enough`.
     let enough = sample.and_then(|s| s.enough);
+    let to_the_end = sample.is_some_and(|s| s.every <= s.piece);
     let (mut slow_pieces, mut slow_time) = (0, Duration::ZERO);
 
     while done < chunks.len() {
@@ -563,7 +568,7 @@ pub fn read_file(
             break;
         }
         // An extent ends before the next one starts, so here one is complete.
-        if let (Some((pieces, time)), true) = (enough, done == next && next < chunks.len()) {
+        if let (Some((pieces, time)), true) = (enough, !res.cut && done == next && next < chunks.len()) {
             let e = chunks[done - 1].extent;
             if let Some(e) = e.filter(|_| e != chunks[next].extent) {
                 let (Some(begin), Some(end)) = (first_issue[e], last_done[e]) else {
@@ -577,6 +582,9 @@ pub fn read_file(
                 }
                 if slow_pieces >= pieces && slow_time >= time {
                     res.cut = true;
+                    if to_the_end {
+                        continue;
+                    }
                     res.extents.truncate(e + 1);
                     if !res.short_read {
                         res.file_bytes = size;
@@ -980,6 +988,17 @@ mod tests {
         // Slow, but not for long: all pieces are read.
         let res = read(&mut queue, &opt(Some((2, Duration::from_secs(3600)))));
         assert_eq!((res.cut, res.extents.len()), (false, 4));
+        // Nothing is left out: decided as early, but read to the end.
+        let mut whole = opt(Some((2, Duration::ZERO)));
+        whole.sample = whole.sample.map(|s| Sample { every: s.piece, ..s });
+        let all = read(&mut queue, &whole);
+        assert_eq!((all.cut, all.extents.len(), all.disk_bytes), (true, 25, size));
+        all.complete_read(size).unwrap();
+        assert_eq!(all.slow_bytes(), size);
+        // Only some of its pieces, in rising order.
+        whole.only = Some(vec![8 * MIB, 40 * MIB]);
+        let two = read(&mut queue, &whole);
+        assert_eq!((two.extents.len(), two.disk_bytes), (2, 8 * MIB));
 
         // With a hash all is read, and the pieces are timed alone.
         let hashed = {

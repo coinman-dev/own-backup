@@ -127,7 +127,7 @@ index 75dc9c9cfdd4183224bfbf4e51a5d39ab6392ef6..abee01ed21635b4bcdf5b7cfd4e7ec1d
  pub enum SmartStatus {
      Healthy,
 diff --git a/src/control.rs b/src/control.rs
-index e001e99c4e5923e079d0b267e2e35c4bdc592571..469b540deb0babf3851397ce568bd9f0aba8bcf7 100644
+index e001e99c4e5923e079d0b267e2e35c4bdc592571..5fb29134843382f262dadb16e8db7ae5e461ede7 100644
 --- a/src/control.rs
 +++ b/src/control.rs
 @@ -5,9 +5,11 @@
@@ -144,7 +144,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..469b540deb0babf3851397ce568bd9f0
  use std::sync::{Arc, Mutex};
  use std::time::{Duration, Instant};
  
-@@ -74,6 +76,106 @@ pub struct ProgressUpdate {
+@@ -74,6 +76,107 @@ pub struct ProgressUpdate {
  
  pub type ProgressReporter = Arc<dyn Fn(ProgressUpdate) + Send + Sync>;
  
@@ -160,7 +160,8 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..469b540deb0babf3851397ce568bd9f0
 +        stage: Stage,
 +        extents: &'a [ExtentTiming],
 +        layout: &'a Layout,
-+        /// The rest of the file was not read: enough of it was slow (`Sample::enough`).
++        /// Enough of it was slow, it is decided (`Sample::enough`); what `extents` lacks was not
++        /// read.
 +        cut: bool,
 +    },
 +    /// Refresh moved data of one file, fully or in part: its places before and after the move.
@@ -251,7 +252,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..469b540deb0babf3851397ce568bd9f0
  pub struct Control {
      key_paused: AtomicBool,
      stop: AtomicBool,
-@@ -85,6 +187,9 @@ pub struct Control {
+@@ -85,6 +188,9 @@ pub struct Control {
      reporter: Mutex<Option<ProgressReporter>>,
      confirmer: Mutex<Option<Confirmer>>,
      cli: AtomicBool,
@@ -261,7 +262,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..469b540deb0babf3851397ce568bd9f0
  }
  
  impl Control {
-@@ -100,9 +205,50 @@ impl Control {
+@@ -100,9 +206,50 @@ impl Control {
              reporter: Mutex::new(None),
              confirmer: Mutex::new(None),
              cli: AtomicBool::new(false),
@@ -312,7 +313,7 @@ index e001e99c4e5923e079d0b267e2e35c4bdc592571..469b540deb0babf3851397ce568bd9f0
      /// The command line calls this. Then `cli_note` shows its text.
      pub fn set_cli(&self) {
          self.cli.store(true, Ordering::Relaxed);
-@@ -204,6 +350,56 @@ mod tests {
+@@ -204,6 +351,56 @@ mod tests {
          lines
      }
  
@@ -490,7 +491,7 @@ index 1d171683e64ee8df3d9f49f4afd533ec226ff272..53ac16035a4d00cc8a27bf2e20b780a9
      fn eta_uses_bytes_when_total_is_known() {
          // 25% of the bytes in 10 s: 30 s are left.
 diff --git a/src/reader.rs b/src/reader.rs
-index 4609b4d01d742bfa4f688beacd09b7decd488e83..21af7612dd4e4288b16ea8917cdb0514c35705fd 100644
+index 4609b4d01d742bfa4f688beacd09b7decd488e83..d7e083b72d2c47465df15234818f11d9a1fa6a0e 100644
 --- a/src/reader.rs
 +++ b/src/reader.rs
 @@ -2,7 +2,7 @@
@@ -502,7 +503,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..21af7612dd4e4288b16ea8917cdb0514
  use crate::sys::IoQueue;
  use crate::sys::ReadHandle;
  use sha2::{Digest, Sha256};
-@@ -25,6 +25,59 @@ pub struct ReadOptions {
+@@ -25,6 +25,61 @@ pub struct ReadOptions {
      /// Priority of re-checks and of the before/after reads of refresh. VeryLow is throttled by the
      /// system and gives misleading timings.
      pub measure_priority: Priority,
@@ -511,7 +512,8 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..21af7612dd4e4288b16ea8917cdb0514
 +    /// also then, but it times pieces of `Sample::piece` bytes, so that both judge alike.
 +    pub sample: Option<Sample>,
 +    /// Own Backup: read only the pieces at these offsets in the file, of those that would be
-+    /// read. For a second read of the slow ones (`ReadResult::keep_faster_pieces`).
++    /// read; in rising order. For a second read of the slow ones
++    /// (`ReadResult::keep_faster_pieces`).
 +    pub only: Option<Vec<u64>>,
 +    /// Own Backup: a stop request ends the read with `ErrorKind::Interrupted`. A large slow file
 +    /// takes an hour.
@@ -533,7 +535,8 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..21af7612dd4e4288b16ea8917cdb0514
 +    pub every: u64,
 +    /// Read no more of a file once this many of its pieces are slow, and they took this long
 +    /// together: it is slow, and a refresh rewrites all of it. The time keeps a short moment
-+    /// when other programs use the disk from deciding.
++    /// when other programs use the disk from deciding. With `every` = `piece` the file is read to
++    /// its end all the same; it is only decided (`ReadResult::cut`).
 +    pub enough: Option<(u32, Duration)>,
 +}
 +
@@ -562,7 +565,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..21af7612dd4e4288b16ea8917cdb0514
  }
  
  impl Default for ReadOptions {
-@@ -36,6 +89,9 @@ impl Default for ReadOptions {
+@@ -36,6 +91,9 @@ impl Default for ReadOptions {
              allowance_ms: 2.0,
              io_priority: Priority::VeryLow,
              measure_priority: Priority::Normal,
@@ -572,7 +575,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..21af7612dd4e4288b16ea8917cdb0514
          }
      }
  }
-@@ -71,11 +127,14 @@ pub struct ReadResult {
+@@ -71,11 +129,15 @@ pub struct ReadResult {
      pub source: Option<ReadSource>,
      pub disk_bytes: u64,
      /// File bytes read, including holes but excluding alignment padding.
@@ -582,12 +585,13 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..21af7612dd4e4288b16ea8917cdb0514
      pub short_read: bool,
      pub sha256: Option<[u8; 32]>,
      pub extents: Vec<ExtentTiming>,
-+    /// Own Backup: enough of it was slow, the rest was not read (`Sample::enough`).
++    /// Own Backup: enough of it was slow (`Sample::enough`). The rest was not read, unless the
++    /// sample leaves nothing out.
 +    pub cut: bool,
  }
  
  #[derive(Clone, Debug, PartialEq, Eq)]
-@@ -97,6 +156,11 @@ impl ReadResult {
+@@ -97,6 +159,11 @@ impl ReadResult {
          self.extents.iter().any(|e| e.slow)
      }
      pub fn slow_bytes(&self) -> u64 {
@@ -599,7 +603,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..21af7612dd4e4288b16ea8917cdb0514
          self.extents
              .iter()
              .filter(|e| e.slow)
-@@ -147,7 +211,28 @@ impl ReadResult {
+@@ -147,7 +214,28 @@ impl ReadResult {
          mark_slow(&mut self.extents, opt);
      }
  
@@ -628,7 +632,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..21af7612dd4e4288b16ea8917cdb0514
          if self.short_read || self.file_bytes != size {
              return Err(io::Error::new(
                  io::ErrorKind::UnexpectedEof,
-@@ -297,19 +382,56 @@ pub fn read_file(
+@@ -297,19 +385,57 @@ pub fn read_file(
  ) -> io::Result<ReadResult> {
      // Cached reads can check data, but cannot measure disk speed.
      let measure = measure && !f.cached;
@@ -671,8 +675,9 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..21af7612dd4e4288b16ea8917cdb0514
 +        segs = split_segments(&segs, sample.piece, &mut res);
 +    }
 +    if let Some(only) = &opt.only {
-+        segs.retain(|s| s.extent.is_some() && only.contains(&s.offset));
-+        res.extents.retain(|e| only.contains(&e.offset));
++        let wanted = |offset: u64| only.binary_search(&offset).is_ok();
++        segs.retain(|s| s.extent.is_some() && wanted(s.offset));
++        res.extents.retain(|e| wanted(e.offset));
 +        segs.iter_mut().enumerate().for_each(|(i, s)| s.extent = Some(i));
 +    }
 +    if sample.is_some() || opt.only.is_some() {
@@ -690,17 +695,18 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..21af7612dd4e4288b16ea8917cdb0514
  
      let chunk = opt.chunk as u64;
      let mut chunks = Vec::new();
-@@ -344,6 +466,9 @@ pub fn read_file(
+@@ -344,6 +470,10 @@ pub fn read_file(
      let mut done = 0usize;
      let mut inflight = 0usize;
      let mut err: Option<io::Error> = None;
 +    // Own Backup: see `Sample::enough`.
 +    let enough = sample.and_then(|s| s.enough);
++    let to_the_end = sample.is_some_and(|s| s.every <= s.piece);
 +    let (mut slow_pieces, mut slow_time) = (0, Duration::ZERO);
  
      while done < chunks.len() {
          // keep the queue full
-@@ -351,6 +476,10 @@ pub fn read_file(
+@@ -351,6 +481,10 @@ pub fn read_file(
              if !can_issue(&chunks, next, done) {
                  break;
              }
@@ -711,7 +717,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..21af7612dd4e4288b16ea8917cdb0514
              if ctl.is_paused() {
                  if inflight > 0 {
                      break; // let requests already sent finish before pausing
-@@ -368,7 +497,12 @@ pub fn read_file(
+@@ -368,7 +502,12 @@ pub fn read_file(
              if let Some(e) = c.extent {
                  first_issue[e].get_or_insert(now);
              }
@@ -725,7 +731,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..21af7612dd4e4288b16ea8917cdb0514
                  Ok(()) => {
                      inflight += 1;
                      next += 1;
-@@ -402,6 +536,11 @@ pub fn read_file(
+@@ -402,6 +541,11 @@ pub fn read_file(
              if let Some(e) = c.extent {
                  last_done[e] = Some(last_done[e].map_or(ts, |t| t.max(ts)));
                  res.disk_bytes += (n as u64).min(c.len);
@@ -737,7 +743,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..21af7612dd4e4288b16ea8917cdb0514
              }
              if c.offset < size {
                  let want = c.len.min(size - c.offset);
-@@ -410,7 +549,12 @@ pub fn read_file(
+@@ -410,7 +554,12 @@ pub fn read_file(
                      res.short_read = true;
                  }
                  if let Some(h) = hasher.as_mut() {
@@ -751,12 +757,12 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..21af7612dd4e4288b16ea8917cdb0514
                  }
              }
              done += 1;
-@@ -418,6 +562,29 @@ pub fn read_file(
+@@ -418,6 +567,32 @@ pub fn read_file(
          if err.is_some() && inflight == 0 {
              break;
          }
 +        // An extent ends before the next one starts, so here one is complete.
-+        if let (Some((pieces, time)), true) = (enough, done == next && next < chunks.len()) {
++        if let (Some((pieces, time)), true) = (enough, !res.cut && done == next && next < chunks.len()) {
 +            let e = chunks[done - 1].extent;
 +            if let Some(e) = e.filter(|_| e != chunks[next].extent) {
 +                let (Some(begin), Some(end)) = (first_issue[e], last_done[e]) else {
@@ -770,6 +776,9 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..21af7612dd4e4288b16ea8917cdb0514
 +                }
 +                if slow_pieces >= pieces && slow_time >= time {
 +                    res.cut = true;
++                    if to_the_end {
++                        continue;
++                    }
 +                    res.extents.truncate(e + 1);
 +                    if !res.short_read {
 +                        res.file_bytes = size;
@@ -781,7 +790,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..21af7612dd4e4288b16ea8917cdb0514
      }
      if let Some(e) = err {
          return Err(e);
-@@ -435,6 +602,16 @@ pub fn read_file(
+@@ -435,6 +610,16 @@ pub fn read_file(
      }
      if measure {
          mark_slow(&mut res.extents, opt);
@@ -798,7 +807,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..21af7612dd4e4288b16ea8917cdb0514
      }
      res.sha256 = hasher.map(|h| h.finalize().into());
      Ok(res)
-@@ -512,10 +689,462 @@ fn build_segments(layout: &Layout, end: u64, measure: bool, res: &mut ReadResult
+@@ -512,10 +697,473 @@ fn build_segments(layout: &Layout, end: u64, measure: bool, res: &mut ReadResult
      segs
  }
  
@@ -1093,6 +1102,17 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..21af7612dd4e4288b16ea8917cdb0514
 +        // Slow, but not for long: all pieces are read.
 +        let res = read(&mut queue, &opt(Some((2, Duration::from_secs(3600)))));
 +        assert_eq!((res.cut, res.extents.len()), (false, 4));
++        // Nothing is left out: decided as early, but read to the end.
++        let mut whole = opt(Some((2, Duration::ZERO)));
++        whole.sample = whole.sample.map(|s| Sample { every: s.piece, ..s });
++        let all = read(&mut queue, &whole);
++        assert_eq!((all.cut, all.extents.len(), all.disk_bytes), (true, 25, size));
++        all.complete_read(size).unwrap();
++        assert_eq!(all.slow_bytes(), size);
++        // Only some of its pieces, in rising order.
++        whole.only = Some(vec![8 * MIB, 40 * MIB]);
++        let two = read(&mut queue, &whole);
++        assert_eq!((two.extents.len(), two.disk_bytes), (2, 8 * MIB));
 +
 +        // With a hash all is read, and the pieces are timed alone.
 +        let hashed = {
@@ -1261,7 +1281,7 @@ index 4609b4d01d742bfa4f688beacd09b7decd488e83..21af7612dd4e4288b16ea8917cdb0514
      #[test]
      fn cached_reads_hash_data_without_disk_measurements() {
          use std::io::Write;
-@@ -563,6 +1192,100 @@ mod tests {
+@@ -563,6 +1211,100 @@ mod tests {
          std::fs::remove_file(path).unwrap();
      }
  
@@ -1964,7 +1984,7 @@ index e966f3ac09c3350a1bb62e945c7a0d00d44a1a07..b56a69224dc6eb59ba929084ff350181
          };
          if let Err(e) = self.process_inner(path, &mut row, log) {
 diff --git a/src/scan.rs b/src/scan.rs
-index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..d53399138739628d2e9351b62ad2156109ba64bc 100644
+index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..cd6d60271359948c54f2cab3d0ea2dff86c8192a 100644
 --- a/src/scan.rs
 +++ b/src/scan.rs
 @@ -10,8 +10,10 @@
@@ -2384,7 +2404,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..d53399138739628d2e9351b62ad21561
      o: &ScanOptions,
      q: &mut sys::IoQueue,
      ctl: &Control,
-@@ -722,17 +904,77 @@ fn recheck(
+@@ -722,17 +904,78 @@ fn recheck(
          let mf = sys::open_meta(&path)?;
          let m = sys::meta(&mf)?;
          let l = sys::layout(&mf, &m, vol.block)?;
@@ -2437,6 +2457,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..d53399138739628d2e9351b62ad21561
 +        let slow = first.extents.iter().filter(|e| e.slow).map(|e| e.offset);
 +        let opt = ReadOptions {
 +            only: same.then(|| slow.collect()),
++            interrupt: false, // short, and a file read halfway would count as fast
 +            ..o.read.clone()
 +        };
 +        let res = read_file(q, data.handle(), data.size, &data.layout, true, false, &opt, ctl)?;
@@ -2467,7 +2488,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..d53399138739628d2e9351b62ad21561
  /// Step 3: put the result of one more read into the row.
  fn finish_recheck(
      row: &mut Row,
-@@ -757,10 +999,51 @@ fn finish_recheck(
+@@ -757,10 +1000,51 @@ fn finish_recheck(
      }
  }
  
@@ -2519,7 +2540,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..d53399138739628d2e9351b62ad21561
      o: &ScanOptions,
      opts: &ReadOptions,
      q: &mut sys::IoQueue,
-@@ -777,7 +1060,10 @@ fn scan_one(
+@@ -777,7 +1061,10 @@ fn scan_one(
          let mf = sys::open_meta(path)?;
          let m = sys::meta(&mf)?;
          row.size = m.size;
@@ -2531,7 +2552,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..d53399138739628d2e9351b62ad21561
              row.status = "DUP_LINK".into();
              return Ok(());
          }
-@@ -785,15 +1071,21 @@ fn scan_one(
+@@ -785,15 +1072,21 @@ fn scan_one(
          let kind = Kind::classify(&m, &l);
          row.kind = kind.name().into();
          row.extents = l.on_disk().count();
@@ -2558,7 +2579,7 @@ index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..d53399138739628d2e9351b62ad21561
              check = Some(res);
          }
          Ok(())
-@@ -1072,4 +1364,16 @@ mod tests {
+@@ -1072,4 +1365,16 @@ mod tests {
          assert_eq!(none[14], "");
          assert_eq!(none[15], "");
      }

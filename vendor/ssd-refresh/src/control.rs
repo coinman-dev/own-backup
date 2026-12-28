@@ -88,7 +88,8 @@ pub enum DiskEvent<'a> {
         stage: Stage,
         extents: &'a [ExtentTiming],
         layout: &'a Layout,
-        /// The rest of the file was not read: enough of it was slow (`Sample::enough`).
+        /// Enough of it was slow, it is decided (`Sample::enough`); what `extents` lacks was not
+        /// read.
         cut: bool,
     },
     /// Refresh moved data of one file, fully or in part: its places before and after the move.

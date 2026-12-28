@@ -115,8 +115,9 @@ export function loadState(quiet = false): Promise<void> {
   return asking;
 }
 
-/** Check `volume`; returns when the check ends. */
-export const startScan = (volume: string) => start(volume, api.ssdScan);
+/** Check `volume`; returns when the check ends. `whole`: large files are read
+ *  to their end, not in pieces. */
+export const startScan = (volume: string, whole: boolean) => start(volume, (v) => api.ssdScan(v, whole));
 
 /** Move the slow files of `volume`'s last check, or go on where a stop left;
  *  returns when it ends. */

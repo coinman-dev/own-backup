@@ -2,7 +2,7 @@
 //!
 //! The settings are those of ssd-refresh's own window (8 files read at a
 //! time, 100 MB/s, the default extra time, no hashes), but for three: the
-//! reads have normal priority, large files are read in pieces ([`SAMPLE`]),
+//! reads have normal priority, large files are judged by pieces ([`SAMPLE`]),
 //! and only doubtful pieces are read a second time (`ScanOptions::once`).
 //! The library's messages are English prose and go to the service log; the
 //! window is built from the numbers ([`Progress`], [`ScanSummary`]) and says
@@ -47,6 +47,14 @@ pub(crate) const SAMPLE: Sample = Sample {
     enough: Some((3, Duration::from_secs(1))),
 };
 
+/// Every piece, none left out ([`Settings::whole`]). Timed and decided as in
+/// [`SAMPLE`]: a slow place does not vanish in the average of a large file,
+/// and a file that is slow for certain is not read a second time.
+const WHOLE: Sample = Sample {
+    every: SAMPLE.piece,
+    ..SAMPLE
+};
+
 /// How the check reads.
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -54,6 +62,9 @@ pub struct Settings {
     pub threshold_mbps: f64,
     /// Files read at the same time in step 2.
     pub parallel: usize,
+    /// Large files are read to their end, not in pieces: on a volume of large
+    /// files eight times as much; where they are slow, more.
+    pub whole: bool,
 }
 
 impl Default for Settings {
@@ -61,6 +72,7 @@ impl Default for Settings {
         Settings {
             threshold_mbps: ReadOptions::default().threshold_mbps,
             parallel: 8,
+            whole: false,
         }
     }
 }
@@ -85,6 +97,9 @@ pub struct Progress {
     pub eta_secs: Option<u64>,
     /// Of the whole check, for the bar.
     pub percent: Option<f64>,
+    /// A check that reads large files to their end ([`Settings::whole`]).
+    #[serde(default)]
+    pub whole: bool,
     /// `check`: files with doubtful places so far; `slow`: slow ones, in this step.
     pub check: u64,
     pub slow: u64,
@@ -210,8 +225,12 @@ pub struct ScanSummary {
     /// Of the slow files, read once more after the wait: fast again, slow.
     pub fast_after_wait: usize,
     pub still_slow_after_wait: usize,
-    /// Bytes read from the disk in step 2; of large files, only the pieces.
+    /// Bytes read from the disk in step 2; of large files, only the pieces,
+    /// unless it was `whole`.
     pub read_bytes: u64,
+    /// Large files were read to their end ([`Settings::whole`]).
+    #[serde(default)]
+    pub whole: bool,
     /// Of the skipped files, those compressed by NTFS, and their size: 0
     /// when they were measured on the volume, as the service does. Not in
     /// the records of the first test build.
@@ -228,7 +247,7 @@ impl ScanSummary {
         o: &ScanOutcome,
         read_bytes: u64,
         (compressed_files, compressed_bytes): (u64, u64),
-        threshold: f64,
+        settings: &Settings,
         health: Health,
     ) -> Self {
         ScanSummary {
@@ -249,9 +268,10 @@ impl ScanSummary {
             fast_after_wait: o.fast_after_wait,
             still_slow_after_wait: o.still_slow_after_wait,
             read_bytes,
+            whole: settings.whole,
             compressed_files,
             compressed_bytes,
-            threshold_mbps: threshold,
+            threshold_mbps: settings.threshold_mbps,
             health,
         }
     }
@@ -333,7 +353,9 @@ fn options(root: &Path, report: &Path, settings: &Settings) -> ScanOptions {
             // holds each read back while anything else uses the disk: on a
             // system volume the check took six times as long.
             io_priority: Priority::Normal,
-            sample: Some(SAMPLE),
+            sample: Some(if settings.whole { WHOLE } else { SAMPLE }),
+            // A large file on a slow disk takes an hour.
+            interrupt: true,
             ..ReadOptions::default()
         },
         after_wait: Duration::ZERO,
@@ -375,11 +397,11 @@ pub fn run(
     let estimate = Arc::new(Mutex::new(Estimator::new(Duration::ZERO)));
     let current = Arc::new(Mutex::new(Current::default()));
     {
-        let (estimate, current) = (estimate.clone(), current.clone());
+        let (estimate, current, whole) = (estimate.clone(), current.clone(), settings.whole);
         ctl.set_progress_reporter(Arc::new(move |u: ProgressUpdate| {
             let shown = estimate.lock().unwrap().shown(start.elapsed().as_secs_f64(), &u);
             let (file, file_size) = current.lock().unwrap().file();
-            on_progress(Progress { file, file_size, ..Progress::new(&u, &shown) });
+            on_progress(Progress { file, file_size, whole, ..Progress::new(&u, &shown) });
         }));
     }
     {
@@ -446,7 +468,7 @@ pub fn run(
             &outcome,
             read_bytes,
             compressed,
-            settings.threshold_mbps,
+            settings,
             health,
         )),
         other => Err(io::Error::other(format!("the check could not run: {other:?}"))),
@@ -551,6 +573,48 @@ mod tests {
             Arc::new(|_| {})
         )
         .is_err());
+    }
+
+    /// A large file in both modes: in pieces, and to its end.
+    #[test]
+    fn a_whole_check_reads_large_files_to_their_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        const SIZE: u64 = 100 << 20;
+        let bytes: Vec<u8> = (0..SIZE).map(|i| (i >> 9) as u8 ^ i as u8).collect();
+        let mut large = std::fs::File::create(data.join("large.bin")).unwrap();
+        std::io::Write::write_all(&mut large, &bytes).unwrap();
+        // Without this ext4 has no place for it yet.
+        large.sync_all().unwrap();
+        drop(large);
+        let check = |whole: bool| {
+            let settings = Settings { whole, ..Default::default() };
+            let last = Arc::new(Mutex::new(Progress::default()));
+            let sink = last.clone();
+            let report = dir.path().join(format!("{whole}.csv"));
+            let told = Arc::new(move |p| *sink.lock().unwrap() = p);
+            let s = run(&data, &report, &settings, &|| false, None, told).unwrap();
+            assert_eq!((s.status.as_str(), s.whole), ("completed", whole));
+            let last = last.lock().unwrap().clone();
+            assert_eq!(last.whole, whole);
+            s
+        };
+        let (pieces, whole) = (check(false), check(true));
+        // Where the places are not known (tmpfs), it is one piece in both modes.
+        let placed = {
+            use ssd_refresh::sys;
+            let f = sys::open_meta(&data.join("large.bin")).unwrap();
+            let block = sys::volume(&data).unwrap().block;
+            sys::layout(&f, &sys::meta(&f).unwrap(), block).unwrap().known
+        };
+        println!("placed {placed}: {} and {}", pieces.read_bytes, whole.read_bytes);
+        if whole.measured_files == 1 {
+            assert_eq!(whole.read_bytes, SIZE);
+        }
+        if whole.measured_files == 1 && placed {
+            assert!(pieces.read_bytes < SIZE, "{}", pieces.read_bytes);
+        }
     }
 
     #[test]

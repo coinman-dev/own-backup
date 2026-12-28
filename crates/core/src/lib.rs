@@ -573,6 +573,8 @@ pub struct SsdRefreshSummary {
     pub slow_bytes: u64,
     /// Bytes read.
     pub read_bytes: u64,
+    /// A check that read large files to their end, not in pieces.
+    pub whole: bool,
     /// A refresh: files moved, their size, their speed before and after
     /// (MB/s), files left where they were, and files whose data could not be
     /// confirmed after the move.

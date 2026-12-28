@@ -109,7 +109,7 @@ export const api = {
    *  the check under way. Progress and the map come on `ssd-refresh-progress`. */
   ssdVolumes: () => invoke<SsdVolumeRow[]>('ssd_refresh', { op: { op: 'volumes' } }),
   ssdLast: (volume: string) => invoke<SsdLastScan | null>('ssd_refresh', { op: { op: 'last', volume } }),
-  ssdScan: (volume: string) => invoke<SsdLastScan>('ssd_refresh', { op: { op: 'scan', volume } }),
+  ssdScan: (volume: string, whole: boolean) => invoke<SsdLastScan>('ssd_refresh', { op: { op: 'scan', volume, whole } }),
   /** `kept`: only the files left for `reason`. */
   ssdFiles: <T>(volume: string, list: 'slow' | 'kept', reason: string | null, offset: number, limit: number) =>
     invoke<SsdFilesPage<T>>('ssd_refresh', { op: { op: 'files', volume, list, reason, offset, limit } }),

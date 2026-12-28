@@ -1579,6 +1579,8 @@ export type SsdStage = 'find' | 'read' | 'recheck' | 'refresh' | string;
 
 export interface SsdProgress {
   stage: SsdStage;
+  /** A check that reads large files to their end. */
+  whole?: boolean;
   /** Step 3's round: 1, 2, or 3 after the wait; 0 elsewhere. */
   round: number;
   files_done: number;
@@ -1677,6 +1679,8 @@ export interface SsdScanSummary {
   fast_after_wait: number;
   still_slow_after_wait: number;
   read_bytes: number;
+  /** Large files were read to their end, not in pieces. Not in older records. */
+  whole?: boolean;
   /** Of the skipped files, those compressed by NTFS; 0 in records of the first test build. */
   compressed_files: number;
   compressed_bytes: number;
@@ -1815,6 +1819,8 @@ export interface SsdRefreshSummary {
   slow_file_bytes: number;
   slow_bytes: number;
   read_bytes: number;
+  /** A check that read large files to their end. */
+  whole?: boolean;
   /** `mode: 'refresh'`. */
   moved_files: number;
   moved_bytes: number;

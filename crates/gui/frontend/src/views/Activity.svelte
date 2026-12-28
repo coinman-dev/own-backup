@@ -302,6 +302,7 @@
                 {:else}
                 <div><span class="k">{m.act_ssd_files()}</span><span class="v">{c.files}</span></div>
                 <div><span class="k">{m.act_ssd_slow()}</span><span class="v">{c.slow_files}{#if c.slow_files > 0} ({formatBytes(c.slow_file_bytes)}){/if}</span></div>
+                {#if c.whole}<div><span class="k">{m.ssd_res_mode()}</span><span class="v">{m.ssd_mode_whole()}</span></div>{/if}
                 <div><span class="k">{m.act_ssd_read()}</span><span class="v">{formatBytes(c.read_bytes)}</span></div>
                 {/if}
                 <div><span class="k">{m.act_time()}</span><span class="v">{formatDuration(r.duration_secs)}</span></div>

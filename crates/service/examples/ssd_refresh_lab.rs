@@ -396,9 +396,11 @@ mod lab {
 
         // A later check compares the refreshed files with what they were, over
         // all parts of the refresh; and the check after it still does.
-        for _ in 0..2 {
-            let again = c.ssd_refresh(&json!({"op": "scan", "volume": SLOW})).await?;
+        for whole in [false, true] {
+            let again = c.ssd_refresh(&json!({"op": "scan", "volume": SLOW, "whole": whole})).await?;
             println!("SINCE {}", again["since"]);
+            println!("WHOLE {whole} read {} MiB", again["summary"]["read_bytes"].as_u64().unwrap_or(0) >> 20);
+            assert_eq!(again["summary"]["whole"], whole);
             let (s, moved) = (&again["since"], &done["refresh"]["summary"]["moved_files"]);
             assert!(moved.as_u64() > Some(10) && s["files"] == *moved, "{moved} were moved");
             assert!(s["before_mbps"].as_f64() > Some(0.0) && s["now_mbps"].as_f64() > Some(0.0));

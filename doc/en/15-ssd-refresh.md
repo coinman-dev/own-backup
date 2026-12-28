@@ -16,8 +16,9 @@ to do.
 1. Open **SSD refresh**. On Windows the window must run as administrator — the
    **Restart as administrator** button does that; on Linux it takes root or a
    member of the `sudo` group.
-2. Choose a volume and press **Check the read speed**. The check usually takes a
-   few minutes, longer on a large or slow disk.
+2. Choose a volume, press **Check the read speed** and choose the mode. The
+   **Quick scan** usually does: it takes a few minutes, longer on a large or slow
+   disk.
 3. If there are slow files, press **Refresh the slow files…**. A window with the
    warnings opens: how much will be written, how long it takes, whether there is a
    recent backup. Tick the box and press **Start the refresh**.
@@ -46,9 +47,17 @@ are greyed out, with the reason. The boot medium has no such section.
 
 ## The check
 
-The check reads the files straight from the disk, past the cache. Files up to 4 MiB
-are read whole, larger ones in pieces: 4 MiB of each 32 MiB, the start and the end.
-Below 100 MB/s a read counts as slow; doubtful pieces are read a second time.
+The check reads the files straight from the disk, past the cache. It has two modes:
+
+- **Quick scan** — files up to 4 MiB are read whole, larger ones in part: 4 MiB of
+  each 32 MiB, the start and the end. Data written together ages together, so these
+  parts find nearly everything. A file that is slow for certain is read no further.
+- **Full scan** — all files are read whole. It also finds short slow places inside
+  large files. This usually takes several times as long, and on a slow disk can take
+  many hours.
+
+Below 100 MB/s a read counts as slow; doubtful pieces are read a second time. A check
+that was stopped cannot be continued, only started anew.
 
 Keep the disk idle during the check: other programs' reads and writes spoil the
 measurement.

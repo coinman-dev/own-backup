@@ -61,8 +61,12 @@ pub enum Request {
         limit: usize,
     },
     /// Check the read speed of the volume (`"C:"`, `"/home"`); returns when
-    /// it ends.
-    Scan { volume: String },
+    /// it ends. `whole`: large files to their end, not in pieces.
+    Scan {
+        volume: String,
+        #[serde(default)]
+        whole: bool,
+    },
     /// What a refresh of the volume would do, for the warnings before it.
     Preflight { volume: String },
     /// Move the slow files its last check found to new places; or go on with
@@ -502,9 +506,11 @@ impl Refresher {
     /// Check `volume` (`C:`), with the machine's slot already held. Blocks
     /// until the check ends. `cancelled`: the slot's own cancel (the stop
     /// button of the engine, the service stopping). `emit` sends an event.
+    /// `whole`: see [`Settings::whole`].
     pub fn scan(
         &self,
         volume: &str,
+        whole: bool,
         cancelled: &(dyn Fn() -> bool + Sync),
         emit: &(dyn Fn(&EventDto) + Sync),
     ) -> Result<io::Result<LastScan>, Busy> {
@@ -512,17 +518,17 @@ impl Refresher {
             Ok(m) => Arc::new(Mutex::new(m)),
             Err(e) => return Ok(Err(e)),
         };
-        self.with_events("scan", volume, map, cancelled, emit, |w| self.scan_with(w))
+        self.with_events("scan", volume, map, cancelled, emit, |w| self.scan_with(w, whole))
     }
 
-    fn scan_with(&self, w: &Run<'_>) -> io::Result<LastScan> {
+    fn scan_with(&self, w: &Run<'_>, whole: bool) -> io::Result<LastScan> {
         ensure_private_dir(&self.dir)?;
         let name = self.file_name(w.volume, w.started, "");
         let report = self.dir.join(&name);
         let result = own_backup_refresh::scan::run(
             &root(w.volume),
             &report,
-            &Settings::default(),
+            &Settings { whole, ..Settings::default() },
             w.stopped,
             Some(w.map.clone()),
             w.on_progress.clone(),
@@ -1016,6 +1022,7 @@ pub fn activity_record(
             slow_file_bytes: summary.map_or(0, |s| s.slow_file_bytes),
             slow_bytes: summary.map_or(0, |s| s.slow_bytes),
             read_bytes: summary.map_or(0, |s| s.read_bytes),
+            whole: summary.is_some_and(|s| s.whole),
             ..Default::default()
         }),
         ..Default::default()
@@ -1234,7 +1241,9 @@ mod tests {
     #[test]
     fn requests_read_as_the_window_sends_them() {
         let r: Request = serde_json::from_str(r#"{"op":"scan","volume":"C:"}"#).unwrap();
-        assert!(matches!(r, Request::Scan { volume } if volume == "C:"));
+        assert!(matches!(r, Request::Scan { volume, whole: false } if volume == "C:"));
+        let r = serde_json::from_str(r#"{"op":"scan","volume":"C:","whole":true}"#).unwrap();
+        assert!(matches!(r, Request::Scan { whole: true, .. }));
         let r: Request = serde_json::from_str(r#"{"op":"volumes"}"#).unwrap();
         assert!(matches!(r, Request::Volumes));
     }

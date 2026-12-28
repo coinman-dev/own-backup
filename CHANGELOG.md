@@ -8,7 +8,8 @@
 
 - **SSD refresh** (Windows and Linux), a new section of the window. Data written to an SSD long
   ago can become slow to read. The check reads the files of a volume on an internal SSD, changes
-  nothing and lists the slow ones. The refresh writes them to the same disk anew — on NTFS,
+  nothing and lists the slow ones; a quick scan reads large files in part, a full scan reads
+  all files whole. The refresh writes them to the same disk anew — on NTFS,
   exFAT and FAT32 the same data to the same place, on ext4 by moving them to a new place, on
   Btrfs by moving parts of the volume — and compares each file. On Windows compressed files and
   those in use are moved. A map of the volume shows the work, the file in hand

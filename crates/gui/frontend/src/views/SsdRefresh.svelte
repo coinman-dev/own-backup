@@ -81,7 +81,7 @@
     if (!p) return m.ssd_stage_starting();
     switch (p.stage) {
       case 'find': return m.ssd_stage_find();
-      case 'read': return m.ssd_stage_read();
+      case 'read': return p.whole ? m.ssd_stage_read_whole() : m.ssd_stage_read();
       case 'recheck': return m.ssd_stage_recheck();
       case 'refresh':
         if (p.step === 'rewrite') return m.ssd_stage_rewrite();
@@ -171,6 +171,13 @@
   /** The driver of Linux does not tell where files packed by NTFS lie: they are
    *  neither checked nor refreshed here. On Windows both work. */
   const packedStay = $derived(!isWindows() && selectedRow?.file_system === 'ntfs');
+
+  /** The window where the person chooses how to check. */
+  let choosing = $state(false);
+  function check(whole: boolean) {
+    choosing = false;
+    if (selectedRow) void startScan(selectedRow.volume, whole);
+  }
 
   let agreed = $state(false);
   /** Focus goes into the window with the warnings, so that Escape closes it. */
@@ -504,6 +511,7 @@
               {/if}
             </div>
             {#if s.slow_files > 0}<div><span class="k">{m.ssd_res_slow_size()}</span><span class="v">{formatBytes(s.slow_file_bytes)}</span></div>{/if}
+            <div><span class="k">{m.ssd_res_mode()}</span><span class="v">{s.whole ? m.ssd_mode_whole() : m.ssd_mode_quick()}</span></div>
             <div><span class="k">{m.ssd_res_read()}</span><span class="v">{formatBytes(s.read_bytes)}</span></div>
             <div><span class="k">{m.ssd_res_threshold()}</span><span class="v">{m.ssd_speed({ speed: Math.round(s.threshold_mbps) })}</span></div>
             <div>
@@ -539,7 +547,7 @@
               <p class="muted small note">{m.ssd_compressed_skip(packed)}</p>
             {/if}
           {/if}
-          <p class="muted small note">{m.ssd_sample_note()}</p>
+          <p class="muted small note">{s.whole ? m.ssd_whole_note() : m.ssd_sample_note()}</p>
         </div>
       {/if}
     {/if}
@@ -561,17 +569,35 @@
         {ssd.cancelling ? m.ssd_stopping() : m.ssd_stop()}
       </button>
     {:else if ssd.admin && canRefresh && !ssd.waiting}
-      <button class="btn outline" onclick={() => selectedRow && startScan(selectedRow.volume)}>{m.ssd_check_again()}</button>
+      <button class="btn outline" onclick={() => (choosing = true)}>{m.ssd_check_again()}</button>
       <button class="btn green" disabled={ssd.asking} onclick={ask}>{unfinished ? m.ssd_resume_ask() : m.ssd_refresh_ask()}</button>
     {:else if ssd.admin && !ssd.waiting}
       <button
         class="btn green"
         disabled={!selectedRow || !!selectedRow.unsuitable}
-        onclick={() => selectedRow && startScan(selectedRow.volume)}>{m.ssd_check()}</button
+        onclick={() => (choosing = true)}>{m.ssd_check()}</button
       >
     {/if}
   </div>
 </div>
+
+{#if choosing && selectedRow && !busy}
+  <Modal open wide title={m.ssd_mode_title({ volume: selectedRow.volume })} onClose={() => (choosing = false)}>
+    <div class="modes">
+      <button class="mode" use:focus onclick={() => check(false)}>
+        <b>{m.ssd_mode_quick()}</b>
+        <span>{m.ssd_mode_quick_what()}</span>
+        <span class="muted">{m.ssd_mode_quick_when()}</span>
+      </button>
+      <button class="mode" onclick={() => check(true)}>
+        <b>{m.ssd_mode_whole()}</b>
+        <span>{m.ssd_mode_whole_what({ size: formatBytes(selectedRow.used_bytes) })}</span>
+        <span class="muted">{m.ssd_mode_whole_when()}</span>
+      </button>
+    </div>
+    {#if unfinished}<p class="attention">{m.ssd_mode_unfinished()}</p>{/if}
+  </Modal>
+{/if}
 
 {#if ssd.preflight && ssd.preflight.volume === ssd.selected && !busy}
   {@const p = ssd.preflight}
@@ -602,6 +628,11 @@
 {/if}
 
 <style>
+  .modes { display: flex; flex-direction: column; gap: 10px; }
+  .mode { display: flex; flex-direction: column; gap: 4px; padding: 12px 16px; text-align: left; font: inherit; font-size: 13px; line-height: 1.5; color: var(--text); background: var(--card-bg); border: 1px solid var(--border-strong); border-radius: 8px; cursor: pointer; }
+  .mode b { font-size: 14px; color: var(--head); }
+  .mode:hover, .mode:focus-visible { border-color: var(--accent-text); background: var(--accent-soft); }
+  .modes + .attention { margin: 12px 0 0; }
   .page { height: 100%; display: flex; flex-direction: column; }
   .scroll { flex: 1; overflow: auto; padding: 30px 44px; display: flex; flex-direction: column; gap: 16px; }
   .title-row { display: flex; align-items: center; gap: 16px; }

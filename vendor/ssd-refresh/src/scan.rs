@@ -948,6 +948,7 @@ fn recheck_pieces(
         let slow = first.extents.iter().filter(|e| e.slow).map(|e| e.offset);
         let opt = ReadOptions {
             only: same.then(|| slow.collect()),
+            interrupt: false, // short, and a file read halfway would count as fast
             ..o.read.clone()
         };
         let res = read_file(q, data.handle(), data.size, &data.layout, true, false, &opt, ctl)?;
