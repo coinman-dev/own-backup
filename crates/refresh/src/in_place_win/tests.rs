@@ -118,6 +118,16 @@ fn a_file_stays_what_and_where_it_is() {
     // A second stream.
     let stream = PathBuf::from(format!("{}:note", files[5].display()));
     std::fs::write(&stream, b"of the file").unwrap();
+    // Rights of its own, and a second name.
+    let rights = |more: &[&str]| {
+        let out = std::process::Command::new("icacls.exe").arg(&files[5]).args(more).creation_flags(0x0800_0000).output().unwrap();
+        assert!(out.status.success());
+        out.stdout
+    };
+    rights(&["/grant", "*S-1-1-0:(RA,RC)"]);
+    let rights_before = rights(&[]);
+    let second = dir.path().join("second name.bin");
+    std::fs::hard_link(&files[5], &second).unwrap();
     // A hole, which must not take room after this.
     let holes = dir.path().join("sparse.bin");
     File::create(&holes).unwrap();
@@ -142,6 +152,11 @@ fn a_file_stays_what_and_where_it_is() {
         assert_eq!(changed_at(path), changed, "{}", path.display());
     }
     assert_eq!(std::fs::read(stream).unwrap(), b"of the file");
+    let id = |p: &Path| sys::meta(&sys::open_meta(p).unwrap()).unwrap().id;
+    assert_eq!(id(&second), id(&files[5]));
+    assert!(std::fs::read(&second).unwrap() == std::fs::read(&files[5]).unwrap());
+    let out = std::process::Command::new("icacls.exe").arg(&files[5]).creation_flags(0x0800_0000).output().unwrap();
+    assert_eq!(out.stdout, rights_before);
     assert!(statuses(&log).values().all(|s| s == "OK"));
     let rows = read_refresh(&log).unwrap();
     let bytes = |name: &str| rows.iter().find(|r| r["path"].ends_with(name)).unwrap()["moved_bytes"].parse::<u64>().unwrap();
