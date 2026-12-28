@@ -73,9 +73,11 @@ most important of what lies in it:
 - **Compressed, not checked** and **In use, not checked** — the check did not get
   there or cannot measure it.
 
-The cells the disk works with now blink: **Being read now** and, during a refresh,
-**Being written now**. On Btrfs the place written is
-seen once a part of the volume has been moved.
+The cells the disk works with now blink. During a check it is **Being read now**.
+When files are written back to the same place it is **Reading and writing**: the two
+take turns within one cell. When a file is moved, the places differ: **Being read now**
+and **Being written now**. On Btrfs the place written is seen once a part of the
+volume has been moved.
 
 Under the map is the file being read, moved or checked now. On Btrfs there is no
 name during a move: a part of the volume holds parts of several files.

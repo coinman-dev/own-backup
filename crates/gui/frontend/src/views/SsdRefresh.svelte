@@ -131,6 +131,8 @@
 
   /** Of the whole check by time, as the service reckons it: neither the
    *  files nor the bytes pass evenly. */
+  /** Files are written where they lie, not moved to a new place. */
+  const inPlace = $derived(ssd.running?.progress?.stage === 'refresh' && ssd.running.progress.step === 'rewrite');
   const percent = $derived(ssd.running?.progress?.percent ?? null);
 
   function healthText(status: string): string {
@@ -403,7 +405,7 @@
           <span class="grow"></span>
           <span class="muted small">{m.ssd_map_cell({ size: formatBytes(squareBytes) })}</span>
         </div>
-        <SsdVolumeMap bind:squareBytes tick={ssd.mapTick} live={!!ssd.running && ssd.running.volume === mapVolume} />
+        <SsdVolumeMap bind:squareBytes tick={ssd.mapTick} live={!!ssd.running && ssd.running.volume === mapVolume} {inPlace} />
         {#if ssd.running && ssd.running.volume === mapVolume}
           {@const p = ssd.running.progress}
           <div class="now-file">
@@ -425,8 +427,8 @@
             </span>
           {/each}
           {#if ssd.running}
-            <span class="item"><i class="cur"></i>{m.ssd_legend_current()}</span>
-            {#if ssd.running.progress?.stage === 'refresh'}
+            <span class="item"><i class="cur"></i>{inPlace ? m.ssd_legend_both() : m.ssd_legend_current()}</span>
+            {#if ssd.running.progress?.stage === 'refresh' && !inPlace}
               <span class="item"><i class="cur writing"></i>{m.ssd_legend_writing()}</span>
             {/if}
           {/if}

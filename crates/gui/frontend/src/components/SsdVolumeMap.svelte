@@ -19,10 +19,13 @@
     tick: number;
     /** A run is under way: the cells being read or written blink. */
     live: boolean;
+    /** Files are read and written back to the same place: the two follow each
+     *  other within a square many times a second, so they are one mark. */
+    inPlace?: boolean;
     /** Out: bytes of the volume in one square, for the caption. */
     squareBytes?: number;
   }
-  let { tick, live, squareBytes = $bindable(0) }: Props = $props();
+  let { tick, live, inPlace = false, squareBytes = $bindable(0) }: Props = $props();
 
   /** The cell states' colours, by state number (crates/refresh/src/map.rs). */
   const TOKENS = ['--map-free', '--map-used', '--map-skipped', '--map-ok', '--map-check', '--map-slow', '--map-moved', '--map-still-slow'];
@@ -97,6 +100,10 @@
     const squaresOf = (cells: number[]) => new Set(cells.filter((c) => c < ssdMap.cells.length).map((c) => Math.floor(c / group)));
     const read = squaresOf(ssdMap.current);
     const written = squaresOf(ssdMap.writing);
+    if (inPlace) {
+      if (blinkOn) for (const i of new Set([...read, ...written])) fill(i, current);
+      return;
+    }
     // A square both read and written shows one, then the other.
     if (blinkOn) {
       for (const i of read) fill(i, current);
@@ -117,6 +124,7 @@
     void grid;
     void blinkOn;
     void live;
+    void inPlace;
     draw();
   });
 
