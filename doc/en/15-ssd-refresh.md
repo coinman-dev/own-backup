@@ -132,7 +132,8 @@ conclusion:
 
 - **the speed lasts** — the refresh helped the disk;
 - **too early to tell** — some files were refreshed less than two days ago;
-- **some files are slow again** — check once more in a week;
+- **some files are slow again** — check once more in a week; "show the list" tells
+  which files they are;
 - **many are slow again** — the disk is most likely worn out: make a backup and
   replace it, another refresh would not help for long.
 

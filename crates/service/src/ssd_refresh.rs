@@ -84,6 +84,8 @@ pub enum Request {
 pub enum FileList {
     /// [`SlowFile`]s, slowest first.
     Slow,
+    /// Those of them that an earlier refresh had made fast.
+    SlowAgain,
     /// [`KeptFile`]s.
     Kept,
 }
@@ -572,10 +574,15 @@ impl Refresher {
         Ok(last)
     }
 
+    /// What is kept of the refreshed files of `volume`.
+    fn moved_path(&self, volume: &str) -> PathBuf {
+        self.dir.join(format!("{}.moved", file_stem(volume)))
+    }
+
     /// How the files refreshed before the check `last` do now; `earlier`: the
     /// check before it, with the refresh made from that.
     fn since(&self, last: &LastScan, earlier: Option<&LastScan>) -> io::Result<Option<Since>> {
-        let file = self.dir.join(format!("{}.moved", file_stem(&last.volume)));
+        let file = self.moved_path(&last.volume);
         let mut history = History::load(&file, last.volume_id);
         if let Some(refresh) = earlier.and_then(|e| e.refresh.as_ref()) {
             let log = self.dir.join(&refresh.log);
@@ -604,7 +611,7 @@ impl Refresher {
         limit: usize,
     ) -> io::Result<FilesPage> {
         let file = match (list, &last.refresh) {
-            (FileList::Slow, _) => self.dir.join(&last.report),
+            (FileList::Slow | FileList::SlowAgain, _) => self.dir.join(&last.report),
             (FileList::Kept, Some(r)) => self.dir.join(&r.log),
             (FileList::Kept, None) => return Ok(FilesPage { total: 0, files: Vec::new() }),
         };
@@ -616,6 +623,12 @@ impl Refresher {
             None => {
                 let rows: Vec<FileRow> = match list {
                     FileList::Slow => own_backup_refresh::scan::slow_files(&file)?
+                        .into_iter()
+                        .map(FileRow::Slow)
+                        .collect(),
+                    // The history stays as this check left it until the next.
+                    FileList::SlowAgain => History::load(&self.moved_path(&last.volume), last.volume_id)
+                        .slow_again(&file)?
                         .into_iter()
                         .map(FileRow::Slow)
                         .collect(),
@@ -1442,6 +1455,11 @@ mod tests {
         assert_eq!(page(FileList::Slow, 0, 1), (2, "a".into()));
         assert_eq!(page(FileList::Slow, 1, 50), (2, "b".into()));
         assert_eq!(page(FileList::Slow, 2, 50), (2, String::new()));
+        // Those of them that were refreshed before, and fast then.
+        let moved = |slow: bool| format!(r#"{{"size":1000,"before":20,"after":300,"slow":{slow},"at":1}}"#);
+        let history = format!(r#"{{"volume_id":1,"files":{{"a":{},"b":{},"c":{}}}}}"#, moved(true), moved(false), moved(false));
+        std::fs::write(r.moved_path("C:"), history).unwrap();
+        assert_eq!(page(FileList::SlowAgain, 0, 50), (1, "b".into()));
         let log = "path,size,status,before_mbps,after_mbps,before_slow,after_slow,moved_bytes,moves,move_failures,extents_before,extents_after,writers,meta_changed,sha_before,sha_after,detail,time,meta_key,before_first_slow,after_first_slow\n";
         let kept = |path: &str, status: &str| format!("{path},9,{status},0,0,0,0,0,0,0,1,0,0,0,,,x,1,,0,0\n");
         let file = dir.path().join("C-1-refresh.csv");

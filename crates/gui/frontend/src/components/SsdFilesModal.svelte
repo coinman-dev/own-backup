@@ -11,7 +11,8 @@
 
   interface Props {
     volume: string;
-    /** `slow`, or the reason the files were left for. */
+    /** `slow`, `slow_again` (refreshed before), or the reason the files were
+     *  left for. */
     list: string;
     /** That reason in words. */
     reason: string;
@@ -19,6 +20,10 @@
   }
   let { volume, list, reason, onClose }: Props = $props();
 
+  const found = $derived(list === 'slow' || list === 'slow_again');
+  const title = $derived(
+    list === 'slow' ? m.ssd_slow_title({ volume }) : list === 'slow_again' ? m.ssd_again_title({ volume }) : m.ssd_kept_title({ volume }),
+  );
   const PAGE = 50;
   let page = $state(0);
   let total = $state<number | null>(null);
@@ -34,8 +39,8 @@
     loading = true;
     error = '';
     try {
-      if (list === 'slow') {
-        const p = await api.ssdFiles<SsdSlowFile>(volume, 'slow', null, to * PAGE, PAGE);
+      if (list === 'slow' || list === 'slow_again') {
+        const p = await api.ssdFiles<SsdSlowFile>(volume, list, null, to * PAGE, PAGE);
         [slow, total] = [p.files, p.total];
       } else {
         const p = await api.ssdFiles<SsdKeptFile>(volume, 'kept', list, to * PAGE, PAGE);
@@ -58,7 +63,7 @@
 <Modal
   open
   xwide
-  title={list === 'slow' ? m.ssd_slow_title({ volume }) : m.ssd_kept_title({ volume })}
+  {title}
   {onClose}
   cancelLabel={m.common_close()}
 >
@@ -66,7 +71,7 @@
   {#if total !== null}
     <div class="head">
       <span>{m.ssd_files_range({ from: Math.min(total, page * PAGE + 1), to: Math.min(total, (page + 1) * PAGE), total })}</span>
-      <span class="muted">{list === 'slow' ? m.ssd_slow_order() : reason}</span>
+      <span class="muted">{found ? m.ssd_slow_order() : reason}</span>
     </div>
     <div class="list" class:paged={pages > 1} bind:this={scroller}>
       <table>
@@ -74,14 +79,14 @@
           <tr>
             <th>{m.ssd_col_file()}</th>
             <th class="num">{m.ssd_col_size()}</th>
-            {#if list === 'slow'}
+            {#if found}
               <th class="num">{m.ssd_col_speed()}</th>
               <th class="num">{m.ssd_col_worst()}</th>
             {/if}
           </tr>
         </thead>
         <tbody>
-          {#if list === 'slow'}
+          {#if found}
             {#each slow as f (f.path)}
               <tr>
                 <td class="path" title={f.path}><bdi>{f.path}</bdi></td>

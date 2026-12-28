@@ -111,7 +111,7 @@ export const api = {
   ssdLast: (volume: string) => invoke<SsdLastScan | null>('ssd_refresh', { op: { op: 'last', volume } }),
   ssdScan: (volume: string, whole: boolean) => invoke<SsdLastScan>('ssd_refresh', { op: { op: 'scan', volume, whole } }),
   /** `kept`: only the files left for `reason`. */
-  ssdFiles: <T>(volume: string, list: 'slow' | 'kept', reason: string | null, offset: number, limit: number) =>
+  ssdFiles: <T>(volume: string, list: 'slow' | 'slow_again' | 'kept', reason: string | null, offset: number, limit: number) =>
     invoke<SsdFilesPage<T>>('ssd_refresh', { op: { op: 'files', volume, list, reason, offset, limit } }),
   ssdPreflight: (volume: string) => invoke<SsdPreflight>('ssd_refresh', { op: { op: 'preflight', volume } }),
   ssdRefresh: (volume: string) => invoke<SsdLastScan>('ssd_refresh', { op: { op: 'refresh', volume } }),

@@ -249,16 +249,19 @@
   const days = (then: number, now: number) => Math.floor((now - then) / DAY);
 
   /** What the refreshed files say of the disk, at a check made at `checked`. */
-  function sinceVerdict(s: SsdSince, checked: number): { text: string; bad: boolean } {
+  function sinceVerdict(s: SsdSince, checked: number): { text: string; advice?: string } {
     if (s.slow_again > 0) {
       const worn = s.slow_again_bytes * 10 >= s.bytes;
       const what = { count: s.slow_again, size: formatBytes(s.slow_again_bytes) };
-      return { text: worn ? m.ssd_since_worn(what) : m.ssd_since_some(what), bad: true };
+      return worn
+        ? { text: m.ssd_since_worn(what), advice: m.ssd_since_worn_do() }
+        : { text: m.ssd_since_some(what), advice: m.ssd_since_some_do() };
     }
-    return { text: days(s.to * 1000, checked) < 2 ? m.ssd_since_early() : m.ssd_since_good(), bad: false };
+    return { text: days(s.to * 1000, checked) < 2 ? m.ssd_since_early() : m.ssd_since_good() };
   }
 
-  /** The list of files shown in its own window: `slow`, or a reason. */
+  /** The list of files shown in its own window: `slow`, `slow_again`, or a
+   *  reason. */
   let openList = $state<string | null>(null);
 
   const LEGEND = [
@@ -532,7 +535,14 @@
                 {#if e.still_slow > 0}<div><span class="k">{m.ssd_since_still()}</span><span class="v bad">{e.still_slow}</span></div>{/if}
                 {#if e.fast_since > 0}<div><span class="k">{m.ssd_since_faster()}</span><span class="v">{e.fast_since}</span></div>{/if}
               </div>
-              <p class={verdict.bad ? 'attention' : 'good'}>{verdict.text}</p>
+              {#if verdict.advice}
+                <p class="attention">
+                  {verdict.text}, <button class="in-text" onclick={() => (openList = 'slow_again')}>{m.ssd_show_list()}</button>.<br />
+                  {verdict.advice}
+                </p>
+              {:else}
+                <p class="good">{verdict.text}</p>
+              {/if}
             </div>
           {/if}
           {#if s.fast_after_wait > 0}<p class="muted small">{m.ssd_fast_after_wait({ count: s.fast_after_wait })}</p>{/if}
@@ -713,7 +723,9 @@
   .open-list.bad { color: var(--error-text); }
   .open-list span { font-size: 12px; font-weight: 400; color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px; }
   .open-list:hover span { text-decoration-thickness: 2px; }
-  .attention { font-size: 13px; font-weight: 600; color: var(--warning-text); margin: 12px 0 0; }
+  .in-text { background: none; border: none; padding: 0; font: inherit; font-weight: 400; color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+  .in-text:hover { text-decoration-thickness: 2px; }
+  .attention { font-size: 13px; line-height: 1.5; font-weight: 600; color: var(--warning-text); margin: 12px 0 0; }
   .good { font-size: 13px; color: var(--success-text); margin: 12px 0 0; }
   .banner { padding: 10px 14px; font-size: 13px; border-radius: 8px; overflow-wrap: anywhere; margin-bottom: 10px; }
   .banner.err { color: var(--error-text); background: var(--error-soft); border: 1px solid var(--error-line); }

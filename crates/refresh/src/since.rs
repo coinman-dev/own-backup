@@ -14,6 +14,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use ssd_refresh::report::{read_refresh, read_scan};
 
+use crate::scan::SlowFile;
+
 /// A refreshed file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Moved {
@@ -115,6 +117,14 @@ impl History {
             }
         }
         Ok(())
+    }
+
+    /// The files counted in [`Since::slow_again`] by the check that wrote
+    /// `report`, slowest first. Of the history as [`Self::compare`] left it.
+    pub fn slow_again(&self, report: &Path) -> io::Result<Vec<SlowFile>> {
+        let mut files = crate::scan::slow_files(report)?;
+        files.retain(|f| f.mbps > 0.0 && self.files.get(&f.path).is_some_and(|m| !m.slow));
+        Ok(files)
     }
 
     /// Compare with the check that wrote `report`. Files that are gone or were
@@ -271,6 +281,9 @@ mod tests {
         let s = h.compare_with(&at("scan.csv"), key).unwrap().unwrap();
         assert_eq!((s.files, s.bytes, s.from, s.to), (4, 301_000_000, 1000, 5000));
         assert_eq!((s.slow_again, s.slow_again_bytes), (1, 100_000_000));
+        // And which they are: not the one written to since, nor one never refreshed.
+        let again = h.slow_again(&at("scan.csv")).unwrap();
+        assert_eq!(again.iter().map(|f| (f.path.as_str(), f.size)).collect::<Vec<_>>(), [("b", 100_000_000)]);
         assert_eq!((s.still_slow, s.fast_since), (0, 1));
         assert!((s.before_mbps - 20.0).abs() < 0.01);
         assert!((s.after_mbps - 300.0 / (100.0 / 300.0 * 2.0 + 100.0 / 60.0)).abs() < 0.01, "{s:?}");
