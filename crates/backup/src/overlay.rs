@@ -515,10 +515,15 @@ mod tests {
 
         // Editing the scratch is caught when the cluster is read back.
         {
-            use std::io::Write as _;
+            use std::io::{Read as _, Write as _};
             let mut f = probe.try_clone().unwrap();
+            // Another byte than the one there: sealed bytes are random, and
+            // any fixed value is already in place once in 256 runs.
+            let mut byte = [0u8];
             f.seek(SeekFrom::Start(200)).unwrap();
-            f.write_all(&[0xFF]).unwrap();
+            f.read_exact(&mut byte).unwrap();
+            f.seek(SeekFrom::Start(200)).unwrap();
+            f.write_all(&[!byte[0]]).unwrap();
             f.flush().unwrap();
         }
         let mut out = vec![0u8; 32];
