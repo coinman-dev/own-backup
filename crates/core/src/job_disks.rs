@@ -97,6 +97,18 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_names_no_place_is_on_no_known_disk() {
+        for folder in ["", "copies", r"\copies"] {
+            assert_eq!(disks_of_folder(folder), None, "{folder:?}");
+        }
+        #[cfg(windows)]
+        {
+            let drive = std::env::var("SystemDrive").unwrap();
+            assert_eq!(disks_of_folder(&drive), disks_of_folder(&format!(r"{drive}\not\yet")));
+        }
+    }
+
+    #[test]
     fn a_job_touches_its_sources_and_its_destination_and_doubt_is_not_an_answer() {
         let at = |s: &str| match s {
             "C:" => Some(on(1)),

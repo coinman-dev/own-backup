@@ -323,7 +323,7 @@ fn nobody_is_refused_the_file() {
     ];
     for (what, ask) in asks {
         let log = dir.path().join(format!("{what}.csv"));
-        let over = AtomicBool::new(false);
+        let (over, asks) = (AtomicBool::new(false), AtomicU32::new(0));
         let (asked, longest) = std::thread::scope(|s| {
             let who = s.spawn(|| {
                 let (mut n, mut longest) = (0, Duration::ZERO);
@@ -332,11 +332,17 @@ fn nobody_is_refused_the_file() {
                     ask(&path).unwrap_or_else(|e| panic!("{what}: {e}"));
                     longest = longest.max(start.elapsed());
                     n += 1;
+                    asks.store(n, Ordering::Relaxed);
                     std::thread::sleep(Duration::from_millis(15));
                 }
                 (n, longest)
             });
-            for _ in 0..5 {
+            // Five times at least, and until it was asked for in between: a
+            // file that is in use is given up at once.
+            let start = Instant::now();
+            let mut times = 0;
+            while times < 5 || (asks.load(Ordering::Relaxed) < 5 && !who.is_finished() && start.elapsed() < Duration::from_secs(30)) {
+                times += 1;
                 let _ = std::fs::remove_file(&log);
                 // It may be renamed at this moment.
                 while std::fs::metadata(&path).is_err() {}

@@ -278,7 +278,13 @@ pub fn locate_destination(dest_folder: &str) -> DestLocation {
         if is_network_path(dest_folder) {
             return DestLocation::Network;
         }
-        match extents_of_destination(dest_folder) {
+        // Without a drive Windows would answer for the current one, and an
+        // empty path for its root.
+        let placed = matches!(
+            std::path::Path::new(dest_folder).components().next(),
+            Some(std::path::Component::Prefix(_))
+        );
+        match extents_of_destination(dest_folder).filter(|_| placed) {
             Some(e) => DestLocation::Local(e),
             None => DestLocation::Unknown(
                 tr!("source_identity.dest_volume_unknown", folder = dest_folder).into_owned(),
