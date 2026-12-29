@@ -536,8 +536,8 @@
                 {#if e.fast_since > 0}<div><span class="k">{m.ssd_since_faster()}</span><span class="v">{e.fast_since}</span></div>{/if}
               </div>
               {#if verdict.advice}
-                <p class="attention">
-                  {verdict.text}, <button class="in-text" onclick={() => (openList = 'slow_again')}>{m.ssd_show_list()}</button>.<br />
+                <p class="attention plain">
+                  {verdict.text}, <button class="in-text" onclick={() => (openList = 'slow_again')}>{m.ssd_show_list()}</button>.
                   {verdict.advice}
                 </p>
               {:else}
@@ -723,9 +723,10 @@
   .open-list.bad { color: var(--error-text); }
   .open-list span { font-size: 12px; font-weight: 400; color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px; }
   .open-list:hover span { text-decoration-thickness: 2px; }
-  .in-text { background: none; border: none; padding: 0; font: inherit; font-weight: 400; color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+  .in-text { background: none; border: none; padding: 0; font: inherit; color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
   .in-text:hover { text-decoration-thickness: 2px; }
   .attention { font-size: 13px; line-height: 1.5; font-weight: 600; color: var(--warning-text); margin: 12px 0 0; }
+  .attention.plain { font-weight: 400; }
   .good { font-size: 13px; color: var(--success-text); margin: 12px 0 0; }
   .banner { padding: 10px 14px; font-size: 13px; border-radius: 8px; overflow-wrap: anywhere; margin-bottom: 10px; }
   .banner.err { color: var(--error-text); background: var(--error-soft); border: 1px solid var(--error-line); }
