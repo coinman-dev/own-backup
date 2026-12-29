@@ -902,6 +902,19 @@ mod tests {
         println!("USED {} MiB, files {} MiB, of {} MiB", used >> 20, bytes >> 20, u.total >> 20);
         assert!(used >= bytes - (20 << 20) && used < bytes + bytes / 4 + (80 << 20), "{used} for {bytes}");
 
+        // The disk of a stand is fast. Slow files are what a refresh gets, and
+        // of those the map remembers the half that a stop left.
+        let text = std::fs::read_to_string(&report).unwrap();
+        let mut lines = text.lines();
+        let header = lines.next().unwrap();
+        let slow = header.split(',').position(|c| c == "slow").unwrap();
+        let mut all = format!("{header}\n");
+        for line in lines {
+            let mut row: Vec<&str> = line.split(',').collect();
+            row[slow] = "1";
+            all += &(row.join(",") + "\n");
+        }
+        std::fs::write(&report, all).unwrap();
         let map = Arc::new(Mutex::new(scan::volume_map(&root).unwrap()));
         let (disk, stamps, wrote) = (whole_device(&root), times(&model), written(&root));
         // Stopped in the middle of the largest file, which comes at some time.
