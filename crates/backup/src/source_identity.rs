@@ -42,6 +42,38 @@ pub fn direct_drive_letter(path: &str) -> Option<char> {
     }
 }
 
+/// What an image of a whole Windows disk records as its source: the GUID of
+/// the disk's partition table. It goes with the disk, where the number Windows
+/// gives it (`disk4`, recorded before) moves when another disk is plugged in:
+/// both jobs of the owner started anew then, and their old copies stayed
+/// (2026-12-27). `None`: no GUID, or not a real one.
+pub fn gpt_disk_id(guid: &str) -> Option<String> {
+    let guid = uuid::Uuid::parse_str(guid.trim())
+        .ok()
+        .filter(|g| !g.is_nil())?;
+    Some(format!("{GPT_DISK}{}", guid.to_string().to_uppercase()))
+}
+
+const GPT_DISK: &str = "gpt:";
+
+/// Whether `id` is one of [`gpt_disk_id`].
+pub fn is_gpt_disk_id(id: &str) -> bool {
+    id.starts_with(GPT_DISK)
+}
+
+/// Whether `id` only says the number of a disk, as images did before
+/// [`gpt_disk_id`]: `disk4`.
+pub fn is_disk_number(id: &str) -> bool {
+    id.strip_prefix("disk")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// [`gpt_disk_id`] of the disk that is `PhysicalDrive<number>` now.
+#[cfg(target_os = "windows")]
+pub fn windows_disk_id(number: u32) -> Option<String> {
+    gpt_disk_id(&crate::gpt_reader::read_disk_layout(number).ok()?.disk_guid)
+}
+
 /// Where something lives: a disk and a byte range on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Extent {
@@ -246,7 +278,13 @@ pub fn locate_destination(dest_folder: &str) -> DestLocation {
         if is_network_path(dest_folder) {
             return DestLocation::Network;
         }
-        match extents_of_destination(dest_folder) {
+        // Without a drive Windows would answer for the current one, and an
+        // empty path for its root.
+        let placed = matches!(
+            std::path::Path::new(dest_folder).components().next(),
+            Some(std::path::Component::Prefix(_))
+        );
+        match extents_of_destination(dest_folder).filter(|_| placed) {
             Some(e) => DestLocation::Local(e),
             None => DestLocation::Unknown(
                 tr!("source_identity.dest_volume_unknown", folder = dest_folder).into_owned(),
@@ -454,6 +492,26 @@ pub fn refuse_destination_on_a_source(sources: &[String], dest_folder: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_windows_disk_is_known_by_its_guid_and_not_by_its_number() {
+        let id = gpt_disk_id("cefe2db3-0cfe-4f78-d1c8-5a9915267a71").unwrap();
+        assert_eq!(id, "gpt:CEFE2DB3-0CFE-4F78-D1C8-5A9915267A71");
+        assert!(is_gpt_disk_id(&id) && !is_disk_number(&id));
+        for not_one in ["", "disk-4", "00000000-0000-0000-0000-000000000000"] {
+            assert_eq!(gpt_disk_id(not_one), None, "{not_one}");
+        }
+        assert!(is_disk_number("disk4") && is_disk_number("disk12"));
+        for other in [
+            "disk",
+            "disk-4",
+            "diskHC3711ED2",
+            "disk:GUID:1048576",
+            "/dev/sda",
+        ] {
+            assert!(!is_disk_number(other), "{other}");
+        }
+    }
 
     #[test]
     fn a_partition_spec_is_a_range_on_a_disk() {

@@ -991,6 +991,17 @@ pub async fn cleanup(
     state.link.client().await?.cleanup(&op).await
 }
 
+/// «Обновление SSD»: the volumes, the speed check, its stop and state, passed
+/// to the service as they are. Progress and the volume map come back on the
+/// `ssd-refresh-progress` window event.
+#[tauri::command]
+pub async fn ssd_refresh(
+    state: State<'_, GuiState>,
+    op: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    state.link.client().await?.ssd_refresh(&op).await
+}
+
 /// Linux: build the boot medium from the installed package into the person's
 /// folder (and onto a stick). Minutes of work in the service; progress comes
 /// back on the `media-progress` window event.

@@ -516,7 +516,7 @@ pub(crate) fn retain_and_consolidate(
     tail: &RunTail<'_>,
 ) {
     let result = crate::off_the_workers(|| {
-        apply_retention(job, protected);
+        apply_retention(job, protected, keys);
         apply_consolidation(job, protected, keys, tail)
     });
     run.consolidated_increments = result.folded;

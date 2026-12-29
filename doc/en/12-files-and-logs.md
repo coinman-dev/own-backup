@@ -7,6 +7,7 @@
 | The program | `C:\Program Files\OwnBackup` |
 | Settings, jobs, run history, remembered volume passwords | `C:\ProgramData\OwnBackup` (`config.toml`, `jobs.json`, `activity.json`, `metadata.db`) — readable by SYSTEM and administrators only |
 | The automatic cleanup set and cleanup profiles | `C:\ProgramData\OwnBackup\cleanup-auto.json`, `cleanup-profiles.json` |
+| Reports of SSD checks and refreshes (they hold the names of every user's files) | `C:\ProgramData\OwnBackup\ssd-refresh` — SYSTEM and administrators only |
 | Service log, one file a day, thirty days kept | `C:\Program Files\OwnBackup\Logs\own-backup-service-<date>.log` |
 | Window and tray logs | `C:\ProgramData\OwnBackup\Logs\` |
 | Copies of boot entries made before every change | `C:\ProgramData\OwnBackup\boot` |
@@ -20,6 +21,7 @@
 | The service | `/usr/libexec/own-backup/own-backup-service`, unit `own-backup.service` |
 | Settings, jobs, history, keys | `/var/lib/own-backup` |
 | The automatic cleanup set and cleanup profiles | `/var/lib/own-backup/cleanup-auto.json`, `cleanup-profiles.json` |
+| Reports of SSD checks and refreshes | `/var/lib/own-backup/ssd-refresh` — root only |
 | Service log | journald (`journalctl -u own-backup`) and `/var/log/own-backup` |
 | Copies of boot entries | `/var/lib/own-backup/boot` |
 

@@ -24,6 +24,9 @@ pub struct MountEntry {
     /// anonymous `0:N` for btrfs, tmpfs and other virtual filesystems.
     pub major: u32,
     pub minor: u32,
+    /// The folder of the filesystem that is mounted here: `/` for a whole one,
+    /// something else for a bind mount or a btrfs subvolume.
+    pub fs_root: String,
     pub mount_point: String,
     pub read_only: bool,
     pub fstype: String,
@@ -50,6 +53,7 @@ fn parse_mountinfo_line(line: &str) -> Option<MountEntry> {
     Some(MountEntry {
         major: major.parse().ok()?,
         minor: minor.parse().ok()?,
+        fs_root: unescape(fields[3]),
         mount_point: unescape(fields[4]),
         read_only,
         fstype: fields[dash + 1].to_string(),
@@ -195,6 +199,23 @@ pub fn stack_below(sys: &Path, name: &str) -> Vec<String> {
         todo.extend(links(sys, &n, "slaves"));
     }
     seen.into_iter().collect()
+}
+
+/// The whole disks `name` lies on: those of its partitions, of the partitions
+/// under an opened LUKS container or an LVM volume, of the members of a RAID.
+/// A loop device is a disk here (what its file lies on is another question).
+pub fn base_disks(sys: &Path, name: &str) -> Vec<String> {
+    let disks: BTreeSet<String> = stack_below(sys, name)
+        .into_iter()
+        .filter(|n| links(sys, n, "slaves").is_empty())
+        .map(|n| parent_disk(sys, &n).unwrap_or(n))
+        // A partition of an md array: the array is made of disks in turn.
+        .flat_map(|n| match links(sys, &n, "slaves").is_empty() {
+            true => vec![n],
+            false => base_disks(sys, &n),
+        })
+        .collect();
+    disks.into_iter().collect()
 }
 
 /// What is using a device and the devices stacked on it.
@@ -346,6 +367,7 @@ mod tests {
         assert_eq!(m[0].fstype, "btrfs");
         assert_eq!(m[0].source, "/dev/mapper/luks-16e1");
         assert!(!m[0].read_only);
+        assert_eq!((m[0].fs_root.as_str(), m[1].fs_root.as_str()), ("/@", "/"));
         assert_eq!(m[4].mount_point, "/run/media/user/Work Disk");
         assert!(m[5].read_only);
         // Optional fields may be absent.
@@ -497,6 +519,22 @@ mod tests {
         assert_eq!(stack_above(&sys, "nvme0n1p1"), vec!["nvme0n1p1"]);
         assert_eq!(stack_below(&sys, "dm-1"), vec!["dm-0", "dm-1", "nvme0n1p3"]);
         assert_eq!(dev_numbers(&sys, "dm-1"), Some((252, 1)));
+        for (name, disk) in [("dm-1", "nvme0n1"), ("nvme0n1p1", "nvme0n1"), ("nvme0n1", "nvme0n1")] {
+            assert_eq!(base_disks(&sys, name), vec![disk], "{name}");
+        }
+        // A partition of an array: down to the disks of the array.
+        let array = devices.join("md0");
+        std::fs::create_dir_all(array.join("md0p1")).unwrap();
+        std::fs::write(array.join("md0p1/partition"), "1\n").unwrap();
+        std::fs::create_dir_all(array.join("slaves")).unwrap();
+        symlink(&array, sys.join("md0")).unwrap();
+        symlink(array.join("md0p1"), sys.join("md0p1")).unwrap();
+        for member in ["sda", "sdb"] {
+            std::fs::create_dir_all(devices.join(member)).unwrap();
+            symlink(devices.join(member), sys.join(member)).unwrap();
+            symlink(devices.join(member), array.join("slaves").join(member)).unwrap();
+        }
+        assert_eq!(base_disks(&sys, "md0p1"), vec!["sda", "sdb"]);
         std::fs::write(
             disk.join("nvme0n1p1").join("uevent"),
             "MAJOR=259\nMINOR=2\nDEVTYPE=partition\nPARTN=1\nPARTUUID=245EF510-a193-458d-b01f-d13738760455\n",

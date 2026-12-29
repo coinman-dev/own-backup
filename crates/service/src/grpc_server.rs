@@ -123,6 +123,7 @@ impl BackupServiceImpl {
     /// For an operation that may run beside others, holding only
     /// `resources` (`own_backup_core::busy`): a chain's folder, the medium
     /// builder, a stick.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     async fn reserve_on<I, S>(
         &self,
         what: &str,
@@ -134,6 +135,37 @@ impl BackupServiceImpl {
         S: Into<String>,
     {
         self.take(own_backup_core::busy::Doing::new(what, which).shared(resources))
+            .await
+    }
+
+    /// [`Self::reserve_on`] for an operation on copies: the chains in
+    /// `folders`, and `more`. It says which disks the folders are on, so it
+    /// runs beside a check or a refresh of an SSD that is not one of them
+    /// (owner, 27.12: a copy on F: could not be mounted while H: was
+    /// refreshed). `elsewhere`: folders it touches without holding a chain.
+    async fn reserve_copies(
+        &self,
+        what: &str,
+        which: &str,
+        folders: Vec<std::path::PathBuf>,
+        elsewhere: Vec<std::path::PathBuf>,
+        more: &[&str],
+    ) -> Result<own_backup_core::busy::Reservation, Status> {
+        use own_backup_core::busy::{chain_resource, Doing};
+        let mut resources: Vec<String> = folders.iter().map(|f| chain_resource(f)).collect();
+        resources.extend(more.iter().map(|r| r.to_string()));
+        let disks = tokio::task::spawn_blocking(move || {
+            let mut all = Vec::new();
+            for folder in folders.iter().chain(&elsewhere) {
+                all.extend(own_backup_core::job_disks::disks_of_folder(
+                    &folder.to_string_lossy(),
+                )?);
+            }
+            Some(all)
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?;
+        self.take(Doing::new(what, which).shared(resources).on_disks(disks))
             .await
     }
 
@@ -1462,12 +1494,13 @@ impl BackupService for BackupServiceImpl {
                     // folders a backup writes and a restore reads, so it takes
                     // the machine's slot like the rest (audit AUD-02).
                     let _slot = self
-                        .reserve_on(
+                        .reserve_copies(
                             &tr!("grpc_server.busy_delete_copies"),
                             &job.name,
-                            [own_backup_core::busy::chain_resource(std::path::Path::new(
-                                &job.dest_folder,
-                            ))],
+                            vec![job.dest_folder.clone().into()],
+                            // Copies stayed where the job wrote before.
+                            own_backup_core::job_folders(&self.state.store, &job),
+                            &[],
                         )
                         .await?;
                     own_backup_core::delete_job_files(&self.state.store, &job)
@@ -1747,7 +1780,7 @@ impl BackupService for BackupServiceImpl {
             ));
         }
         info!(job = %p.job_id, on = p.on, "gRPC: SetShutdownAfterRun");
-        let snapshot = self.state.queue.snapshot();
+        let snapshot = self.state.queue.snapshot_beside(&self.state.busy);
         // Every window shows the same tick.
         let _ = self.state.events.send(Event {
             kind: "queue".into(),
@@ -1758,7 +1791,7 @@ impl BackupService for BackupServiceImpl {
 
     async fn get_queue(&self, req: Request<Empty>) -> Result<Response<JsonReply>, Status> {
         check_auth(&req, &self.service_token)?;
-        json_reply(&self.state.queue.snapshot())
+        json_reply(&self.state.queue.snapshot_beside(&self.state.busy))
     }
 
     async fn list_activity(&self, req: Request<Empty>) -> Result<Response<JsonReply>, Status> {
@@ -1794,8 +1827,14 @@ impl BackupService for BackupServiceImpl {
     ) -> Result<Response<Self::StreamEventsStream>, Status> {
         check_auth(&req, &self.service_token)?;
         // Drop "lagged" notices silently; a slow client just misses old events.
-        let mut events =
-            BroadcastStream::new(self.state.events.subscribe()).filter_map(|r| r.ok().map(Ok));
+        let admin = cleanup_asker(&req).admin;
+        let mut events = BroadcastStream::new(self.state.events.subscribe()).filter_map(move |r| {
+            let mut event = r.ok()?;
+            if !admin && event.kind == "ssd_refresh" {
+                event.json = crate::ssd_refresh::without_file_names(&event.json);
+            }
+            Some(Ok(event))
+        });
         // Subscribed first, so nothing falls between the two; a message both
         // here and in the stream only repeats what the window already shows.
         let current = self.state.queue.snapshot().current;
@@ -2191,12 +2230,12 @@ impl BackupService for BackupServiceImpl {
             let path = std::path::PathBuf::from(&p.image_path);
             let keys = manual_keys_off_thread(path.clone(), p.secret).await?;
             let slot = self
-                .reserve_on(
+                .reserve_copies(
                     &tr!("grpc_server.busy_validation"),
                     &p.image_path,
-                    [own_backup_core::busy::image_chain_resource(
-                        std::path::Path::new(&p.image_path),
-                    )],
+                    vec![folder_of(&p.image_path)],
+                    vec![],
+                    &[],
                 )
                 .await?;
             info!(image = %p.image_path, "VerifyImage RPC started");
@@ -2304,12 +2343,13 @@ impl BackupService for BackupServiceImpl {
         // increment onto the very image this is about to delete the moment the
         // slot is let go.
         let slot = self
-            .reserve_on(
+            .reserve_copies(
                 &tr!("grpc_server.busy_delete_copies"),
                 &job.name,
-                [own_backup_core::busy::chain_resource(std::path::Path::new(
-                    &job.dest_folder,
-                ))],
+                vec![job.dest_folder.clone().into()],
+                // Copies stayed where the job wrote before.
+                own_backup_core::job_folders(&self.state.store, &job),
+                &[],
             )
             .await?;
         if self.state.queue.snapshot().current.as_deref() == Some(p.job_id.as_str()) {
@@ -2377,12 +2417,12 @@ impl BackupService for BackupServiceImpl {
             // the first — and before the slot is taken, like any manual verify.
             let keys = manual_keys_off_thread(first.0.clone(), p.secret).await?;
             let slot = self
-                .reserve_on(
+                .reserve_copies(
                     &tr!("grpc_server.busy_validation"),
                     &job.name,
-                    [own_backup_core::busy::chain_resource(std::path::Path::new(
-                        &job.dest_folder,
-                    ))],
+                    vec![job.dest_folder.clone().into()],
+                    targets.iter().map(|t| folder_of(&t.0)).collect(),
+                    &[],
                 )
                 .await?;
             info!(job = %p.job_id, images = targets.len(), all_versions = p.all_versions, "VerifyJob RPC started");
@@ -2513,12 +2553,12 @@ impl BackupService for BackupServiceImpl {
 
         let keys = manual_keys_off_thread(image.clone(), p.secret).await?;
         let slot = self
-            .reserve_on(
+            .reserve_copies(
                 &tr!("grpc_server.busy_export"),
                 &p.image_path,
-                [own_backup_core::busy::image_chain_resource(
-                    std::path::Path::new(&p.image_path),
-                )],
+                vec![folder_of(&p.image_path)],
+                vec![folder_of(&p.target_path)],
+                &[],
             )
             .await?;
         info!(image = %p.image_path, target = %p.target_path, "ExportImage RPC started");
@@ -2605,12 +2645,12 @@ impl BackupService for BackupServiceImpl {
             // makes: it refuses an image that has a mount beside it.
             let keys = manual_keys_off_thread(path.clone(), p.secret).await?;
             let slot = self
-                .reserve_on(
+                .reserve_copies(
                     &tr!("grpc_server.busy_mount"),
                     &p.image_path,
-                    [own_backup_core::busy::image_chain_resource(
-                        std::path::Path::new(&p.image_path),
-                    )],
+                    vec![folder_of(&p.image_path)],
+                    vec![],
+                    &[],
                 )
                 .await?;
             let mount_point = tokio::task::spawn_blocking(move || {
@@ -2669,12 +2709,12 @@ impl BackupService for BackupServiceImpl {
             // As on Windows: the slot is held for the attach only, so the
             // chain does not change under it (audit AUD-02).
             let slot = self
-                .reserve_on(
+                .reserve_copies(
                     &tr!("grpc_server.busy_mount"),
                     &p.image_path,
-                    [own_backup_core::busy::image_chain_resource(
-                        std::path::Path::new(&p.image_path),
-                    )],
+                    vec![folder_of(&p.image_path)],
+                    vec![],
+                    &[],
                 )
                 .await?;
             let mount_point = tokio::task::spawn_blocking(move || {
@@ -3691,15 +3731,12 @@ impl BackupService for BackupServiceImpl {
             .pending_job(&p.token)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let slot = self
-            .reserve_on(
+            .reserve_copies(
                 &tr!("grpc_server.busy_archive_setup"),
                 &prepared.name,
-                [
-                    own_backup_core::busy::chain_resource(std::path::Path::new(
-                        &prepared.dest_folder,
-                    )),
-                    "archive-keys".to_string(),
-                ],
+                vec![prepared.dest_folder.clone().into()],
+                vec![],
+                &["archive-keys"],
             )
             .await?;
         let queue = self.state.queue.snapshot();
@@ -3749,13 +3786,12 @@ impl BackupService for BackupServiceImpl {
             .get(&p.job_id)
             .ok_or_else(|| Status::not_found(tr!("grpc_server.job_not_found").into_owned()))?;
         let slot = self
-            .reserve_on(
+            .reserve_copies(
                 &tr!("grpc_server.busy_archive_reauthorize"),
                 &job.name,
-                [
-                    own_backup_core::busy::chain_resource(std::path::Path::new(&job.dest_folder)),
-                    "archive-keys".to_string(),
-                ],
+                vec![job.dest_folder.clone().into()],
+                vec![],
+                &["archive-keys"],
             )
             .await?;
         let queue = self.state.queue.snapshot();
@@ -4884,6 +4920,290 @@ impl BackupService for BackupServiceImpl {
         }
         json_reply(&report)
     }
+
+    async fn ssd_refresh(&self, req: Request<JsonRequest>) -> Result<Response<JsonReply>, Status> {
+        use crate::ssd_refresh::{
+            activity_record, table, volume_name, EventDto, Request as Op,
+        };
+        check_auth(&req, &self.service_token)?;
+        // Not on the boot medium, where nothing runs from the disks.
+        if !cfg!(any(windows, target_os = "linux"))
+            || own_backup_common::media_mode::is_media_mode()
+        {
+            return Err(Status::unimplemented(
+                tr!("grpc_server.ssd_refresh_not_here").into_owned(),
+            ));
+        }
+        let admin = cleanup_asker(&req).admin;
+        let op: Op = serde_json::from_str(&req.into_inner().json)
+            .map_err(|e| Status::invalid_argument(format!("ssd_refresh: {e}")))?;
+        // The check reads everyone's files and its report lists their paths.
+        // Another window — the same person's, opened again without elevation
+        // — sees the check that runs (it names no file, and its events go to
+        // every window anyway) and may stop it: that harms nothing, and the
+        // general stop button reaches it too.
+        if !admin && !matches!(op, Op::State | Op::Cancel) {
+            return Err(Status::permission_denied(
+                tr!("grpc_server.ssd_refresh_admin_only").into_owned(),
+            ));
+        }
+        let ssd = self.state.ssd.clone();
+        let named = |v: &str| {
+            volume_name(v).ok_or_else(|| {
+                Status::invalid_argument(
+                    tr!("grpc_server.ssd_refresh_no_volume", volume = v).into_owned(),
+                )
+            })
+        };
+        let blocking = |e: tokio::task::JoinError| Status::internal(e.to_string());
+        let volume = match op {
+            Op::State => return json_reply(&ssd.state(admin)),
+            Op::Cancel => {
+                ssd.cancel();
+                return json_reply(&serde_json::json!({}));
+            }
+            Op::Last { volume } => {
+                let volume = named(&volume)?;
+                let last = tokio::task::spawn_blocking(move || {
+                    ssd.last(&volume, crate::ssd_refresh::volume_id(&volume))
+                })
+                .await
+                .map_err(blocking)?;
+                return json_reply(&last);
+            }
+            Op::Volumes => {
+                let disks = machine_disks().await?;
+                let rows = tokio::task::spawn_blocking(move || {
+                    ssd.volumes(table(&disks))
+                })
+                .await
+                .map_err(blocking)?;
+                return json_reply(&rows);
+            }
+            Op::Files { volume, list, reason, offset, limit } => {
+                let volume = named(&volume)?;
+                let Some(last) = self.ssd_last(volume.clone()).await? else {
+                    return Err(Status::failed_precondition(
+                        tr!("grpc_server.ssd_refresh_nothing", volume = volume).into_owned(),
+                    ));
+                };
+                let page = tokio::task::spawn_blocking(move || {
+                    ssd.files(&last, list, reason.as_deref(), offset, limit)
+                })
+                .await
+                .map_err(blocking)?
+                .map_err(|e| Status::internal(e.to_string()))?;
+                return json_reply(&page);
+            }
+            Op::Preflight { volume } => {
+                let volume = named(&volume)?;
+                return json_reply(&self.ssd_preflight(volume).await?);
+            }
+            Op::Scan { volume, whole } => (named(&volume)?, false, whole),
+            Op::Refresh { volume } => (named(&volume)?, true, false),
+        };
+        let (volume, refresh, whole) = volume;
+        let disks = machine_disks().await?;
+        let row = tokio::task::spawn_blocking(move || table(&disks))
+            .await
+            .map_err(blocking)?
+            .into_iter()
+            .find(|r| r.volume == volume)
+            .ok_or_else(|| {
+                Status::not_found(
+                    tr!("grpc_server.ssd_refresh_no_volume", volume = volume).into_owned(),
+                )
+            })?;
+        if let Some(why) = row.unsuitable {
+            info!(%volume, ?why, "SSD check refused: the volume is not offered");
+            return Err(Status::failed_precondition(
+                tr!(
+                    "grpc_server.ssd_refresh_unsuitable",
+                    volume = volume,
+                    fs = if cfg!(windows) { "NTFS" } else { "ext4, Btrfs, NTFS, exFAT, FAT32" }
+                )
+                .into_owned(),
+            ));
+        }
+        // A disk that says it fails is copied and replaced, not written to.
+        let to_move = match refresh {
+            false => None,
+            true => {
+                let facts = self.ssd_preflight(volume.clone()).await?;
+                if facts.health.status == "failing" {
+                    return Err(Status::failed_precondition(
+                        tr!("grpc_server.ssd_refresh_failing_disk", detail = facts.health.detail)
+                            .into_owned(),
+                    ));
+                }
+                if facts.work.files == 0 {
+                    return Err(Status::failed_precondition(
+                        tr!("grpc_server.ssd_refresh_nothing", volume = volume).into_owned(),
+                    ));
+                }
+                self.ssd_last(volume.clone()).await?
+            }
+        };
+        let what = match refresh {
+            true => tr!("grpc_server.busy_ssd_refresh").into_owned(),
+            false => tr!("grpc_server.busy_ssd_check").into_owned(),
+        };
+        // Copies that have nothing to do with this disk go on beside it.
+        let of = volume.clone();
+        let disks = tokio::task::spawn_blocking(move || {
+            own_backup_core::job_disks::disks_of_volume(&of)
+        })
+        .await
+        .map_err(blocking)?;
+        if disks.is_none() {
+            tracing::warn!(%volume, "the volume's disk could not be told: every copy waits");
+        }
+        let doing = own_backup_core::busy::Doing::new(&what, &volume).on_disks(disks);
+        let slot = self.take(doing).await?;
+        // A copy beside it must not switch the computer off at its end.
+        let at_work = self.state.queue.register_background_operation();
+        info!(%volume, refresh, "gRPC: SsdRefresh");
+        // A task of its own, not this call's: the check takes hours, and a
+        // window closed meanwhile drops the call — the check must still end
+        // in the activity and in the event a reopened window waits for.
+        let state = self.state.clone();
+        let task = tokio::spawn(async move {
+            let token = slot.cancel();
+            let events = state.events.clone();
+            let started = chrono::Utc::now();
+            let outcome = {
+                let (volume, token) = (volume.clone(), token.clone());
+                tokio::task::spawn_blocking(move || {
+                    let (_slot, _at_work) = (slot, at_work);
+                    let _awake = keep_awake(&what);
+                    let cancelled = || token.is_cancelled();
+                    let emit = |e: &EventDto| emit_engine(&events, "ssd_refresh", e);
+                    match to_move {
+                        Some(last) => ssd.refresh(last, &cancelled, &emit),
+                        None => ssd.scan(&volume, whole, &cancelled, &emit),
+                    }
+                })
+                .await
+                .map_err(|e| e.to_string())
+            };
+            let result = match outcome {
+                Ok(Err(_busy)) => return Err(()),
+                Ok(Ok(r)) => r.map_err(|e| match e.kind() {
+                    // btrfs does one such thing at a time.
+                    std::io::ErrorKind::ResourceBusy if refresh => {
+                        tr!("grpc_server.ssd_refresh_btrfs_busy").into_owned()
+                    }
+                    // Files that may not be read are left out one by one.
+                    std::io::ErrorKind::PermissionDenied if refresh && cfg!(target_os = "linux") => {
+                        tr!("grpc_server.ssd_refresh_no_write", error = e).into_owned()
+                    }
+                    _ => e.to_string(),
+                }),
+                Err(e) => Err(e),
+            };
+            match &result {
+                Ok(last) => info!(
+                    %volume,
+                    status = %last.summary.status,
+                    files = last.summary.total_files,
+                    slow = last.summary.slow_files,
+                    moved = last.refresh.as_ref().map(|r| r.summary.moved_files),
+                    refresh,
+                    "SSD check finished"
+                ),
+                Err(e) => tracing::error!(%volume, error = %e, "SSD check failed"),
+            }
+            let mut run = activity_record(&volume, started, &result, token.is_cancelled(), refresh);
+            if let Err(e) = state.store.record_run(run.clone()) {
+                tracing::error!(error = %e, "the SSD check could not be recorded in the activity");
+            }
+            run.in_language(own_backup_common::lang::code());
+            let _ = state.events.send(Event {
+                kind: "finished".into(),
+                json: serde_json::to_string(&run).unwrap_or_default(),
+            });
+            emit_engine(
+                &state.events,
+                "ssd_refresh",
+                &EventDto::Finished {
+                    volume: volume.clone(),
+                    last: result.as_ref().ok().map(|l| l.brief()),
+                    error: result.as_ref().err().cloned().unwrap_or_default(),
+                },
+            );
+            Ok(result)
+        });
+        let result = match task.await.map_err(blocking)? {
+            Err(()) => {
+                return Err(Status::failed_precondition(
+                    tr!("grpc_server.ssd_refresh_busy").into_owned(),
+                ))
+            }
+            Ok(r) => r,
+        };
+        match result {
+            Ok(last) => json_reply(&last),
+            Err(e) => Err(Status::internal(
+                tr!("grpc_server.ssd_refresh_failed", error = e).into_owned(),
+            )),
+        }
+    }
+}
+
+impl BackupServiceImpl {
+    /// The last check of `volume`, if it is still that volume.
+    async fn ssd_last(
+        &self,
+        volume: String,
+    ) -> Result<Option<crate::ssd_refresh::LastScan>, Status> {
+        let ssd = self.state.ssd.clone();
+        tokio::task::spawn_blocking(move || {
+            ssd.last(&volume, crate::ssd_refresh::volume_id(&volume))
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))
+    }
+
+    /// What a refresh of `volume` would do, and what the person should know
+    /// before it (PLAN §6в, the warnings).
+    async fn ssd_preflight(&self, volume: String) -> Result<crate::ssd_refresh::Preflight, Status> {
+        use crate::ssd_refresh::{jobs_of_volume, on_battery, on_same_place, root, Preflight};
+        let Some(last) = self.ssd_last(volume.clone()).await? else {
+            return Err(Status::failed_precondition(
+                tr!("grpc_server.ssd_refresh_nothing", volume = volume).into_owned(),
+            ));
+        };
+        let (ssd, store) = (self.state.ssd.clone(), self.state.store.clone());
+        tokio::task::spawn_blocking(move || {
+            let work = ssd.work(&last)?;
+            let facts = own_backup_refresh::scan::volume_facts(&root(&volume))?;
+            let same = on_same_place(&volume);
+            let last_copy = |id: &str| store.last_success(id).map(|r| r.finished_at);
+            let mut jobs = jobs_of_volume(&volume, &store.list(), &last_copy, &same);
+            // What is written anew in its place is nothing new to a copy.
+            jobs.iter_mut().for_each(|j| j.grows &= !work.in_place || work.moved_bytes > 0);
+            Ok(Preflight {
+                work,
+                resumes: last.refresh.as_ref().is_some_and(|r| r.unfinished()),
+                is_system: facts.is_system,
+                free_bytes: facts.free_bytes,
+                health: facts.health,
+                jobs,
+                shadow_copies: crate::ssd_refresh::shadow_copies(&volume),
+                on_battery: on_battery(),
+                volume,
+            })
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?
+        .map_err(|e: std::io::Error| Status::internal(e.to_string()))
+    }
+}
+
+/// The folder a file is in: for a copy, its chain's.
+fn folder_of(file: impl AsRef<std::path::Path>) -> std::path::PathBuf {
+    let folder = file.as_ref().parent();
+    folder.unwrap_or(std::path::Path::new("")).to_path_buf()
 }
 
 /// Who asks for a cleanup: their SID and whether they may clean other users'
@@ -5850,6 +6170,30 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), tonic::Code::NotFound);
         assert!(!dir.path().join("jobs.json").exists());
+    }
+
+    /// While an SSD is refreshed: copies on another disk may be opened,
+    /// checked and deleted; those on it, and in a folder that cannot be
+    /// placed, may not.
+    #[tokio::test]
+    async fn copies_on_another_disk_are_at_hand_while_an_ssd_is_refreshed() {
+        use own_backup_core::busy::Doing;
+        let dir = tempfile::tempdir().unwrap();
+        let svc = make_service(dir.path());
+        let folder = dir.path().to_path_buf();
+        let here = own_backup_core::job_disks::disks_of_folder(&folder.to_string_lossy());
+        let mount = || svc.reserve_copies("mount", "a.obk", vec![folder.clone()], vec![], &[]);
+        let ssd = |disks| svc.state.busy.reserve(Doing::new("ssd", "H:").on_disks(Some(disks))).unwrap();
+
+        let refresh = ssd(vec![u32::MAX]);
+        assert_eq!(mount().await.is_ok(), here.is_some());
+        let nowhere = std::path::PathBuf::new();
+        let unknown = svc.reserve_copies("export", "a.obk", vec![folder.clone()], vec![nowhere], &[]);
+        assert_eq!(unknown.await.unwrap_err().code(), tonic::Code::FailedPrecondition);
+        drop(refresh);
+
+        let _refresh = ssd(here.unwrap_or_default());
+        assert_eq!(mount().await.unwrap_err().code(), tonic::Code::FailedPrecondition);
     }
 
     /// Проверка «занято?» и захват — одно действие. Раньше план восстановления

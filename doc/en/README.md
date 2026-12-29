@@ -26,7 +26,8 @@ Version 0.1.6-beta. [Русская версия](../ru/README.md)
 14. [Disk cleanup](14-cleanup.md) — temporary files, reports, dumps, caches, the
     Recycle Bin and traces on Windows and Linux; automatic cleanup, profiles and the
     cleanup before a copy.
-    caches and the Recycle Bin.
+15. [SSD refresh](15-ssd-refresh.md) — a check of the read speed, and a refresh of
+    old data that has become slow to read.
 
 License: PolyForm Noncommercial 1.0.0 — free for noncommercial use; see
 [License](01-overview.md#license).

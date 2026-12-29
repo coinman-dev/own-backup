@@ -1034,7 +1034,7 @@ fn backup_disk_inner<P: DiskPlatform>(
             .collect()
     });
     let outcome = copy_used_blocks(
-        &identity.source_id,
+        &identity.name,
         &mut composite,
         &disk_used,
         parent_hashes.as_ref(),

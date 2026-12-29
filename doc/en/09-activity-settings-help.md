@@ -15,7 +15,10 @@ The history of backups, restores and scheduled checks, newest first.
 - *Disk cleanup*, *Disk cleanup cancelled*, *Scheduled automatic cleanup*,
   *Cleanup before the copy "…"* — with how much was freed, how many files and
   registry entries were removed, what stayed in use and which items were cleaned
-  ([Disk cleanup](14-cleanup.md)).
+  ([Disk cleanup](14-cleanup.md));
+- *SSD speed check*, *SSD data refresh*, and the same with *stopped* or *failed* —
+  how many files were checked, how many are slow, how many were refreshed and the
+  speed before and after ([SSD refresh](15-ssd-refresh.md)).
 
 Under it: notes and errors in red, and the details — **Type** (full,
 incremental, differential), **Format**, **Size**, **Speed**, **Duration**,

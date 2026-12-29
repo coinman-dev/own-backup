@@ -472,6 +472,7 @@ impl DiskPlatform for LinuxPlatform {
             .unwrap_or_else(|| format!("disk{}", disk.number));
         DiskIdentity {
             device_id: name.clone(),
+            name: name.clone(),
             source_id: name,
         }
     }
@@ -753,6 +754,7 @@ mod tests {
             p.disk_identity(&disk),
             DiskIdentity {
                 device_id: device.clone(),
+                name: device.clone(),
                 source_id: device.clone()
             }
         );

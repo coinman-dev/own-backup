@@ -1,0 +1,34 @@
+[package]
+name = "own-backup-refresh"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+# SSD refresh, the window's «Обновление SSD» (PLAN §6в): which volumes are
+# offered, the speed check and the volume map, over the ssd-refresh library
+# copied into vendor/. No service here, so that it is tested on its own.
+[dependencies]
+own-backup-common = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+ssd-refresh = { path = "../../vendor/ssd-refresh" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+# What is in use on an NTFS, an exFAT or a FAT32, for the map.
+own-backup-backup = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -328,7 +328,9 @@ impl DiskPlatform for WinPlatform {
     fn disk_identity(&self, disk: &DiskRef) -> DiskIdentity {
         DiskIdentity {
             device_id: format!(r"\\.\PhysicalDrive{}", disk.number),
-            source_id: format!("disk{}", disk.number),
+            name: format!("disk{}", disk.number),
+            source_id: crate::source_identity::windows_disk_id(disk.number)
+                .unwrap_or_else(|| format!("disk{}", disk.number)),
         }
     }
 

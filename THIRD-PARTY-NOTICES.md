@@ -43,6 +43,21 @@ made `pub`. Its own warnings are silenced as in the GTK copies. The registry
 checksum and the changed-file hashes are in `vendor/binrw/OWN-BACKUP-PATCH.json`,
 checked by `scripts/check-vendor.py`.
 
+### ssd-refresh library
+
+`vendor/ssd-refresh` is the library part of ssd-refresh 1.2.1
+(https://github.com/zenshay/ssd-refresh, tag `v1.2.1`), under its original
+MIT OR Apache-2.0 license (`vendor/ssd-refresh/LICENSE-MIT`,
+`vendor/ssd-refresh/LICENSE-APACHE`). Its command line is not included. The
+local changes fix the NVMe health query, drop the parsing of `vssadmin`
+output, add an optional observer of the places on the volume for the disk
+map, use sha2 0.10, and make one Linux test retry a busy lock. They are
+listed in `vendor/ssd-refresh/README-OWN-BACKUP.md`; the upstream commit,
+the original file hashes and the patch itself
+(`vendor/ssd-refresh/OWN-BACKUP.patch`) are recorded in
+`vendor/ssd-refresh/OWN-BACKUP-PATCH.json` and checked by
+`scripts/check-vendor.py`.
+
 ## Linux: system libraries and the boot medium
 
 The `.deb` links against libraries of the system it is installed on — GTK 3,

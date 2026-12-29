@@ -125,6 +125,29 @@ pub fn media_type_of(bus: u32, seek_penalty: Option<bool>, removable: bool) -> S
     }
 }
 
+/// What a disk is, from the same facts as [`media_type_of`], for decisions.
+///
+/// An NVMe drive that does not answer the seek-penalty query is still solid
+/// state. A RAID bus is not treated as virtual: Intel VMD/RST shows a single
+/// laptop NVMe drive on it, and its seek penalty passes through.
+pub fn disk_kind_of(
+    bus: u32,
+    seek_penalty: Option<bool>,
+    removable: bool,
+) -> own_backup_common::disk::DiskKind {
+    own_backup_common::disk::DiskKind {
+        solid_state: match seek_penalty {
+            Some(spins) => Some(!spins),
+            None if bus == 17 => Some(true),
+            None => None,
+        },
+        // 1394, USB, SD, MMC.
+        external: removable || matches!(bus, 4 | 7 | 12 | 13),
+        // iSCSI, Virtual, file-backed virtual, Storage Spaces.
+        virtual_disk: matches!(bus, 9 | 14 | 15 | 16),
+    }
+}
+
 /// The filesystem name `GetVolumeInformation` reports.
 pub fn parse_filesystem(fs: &str) -> FileSystem {
     match fs.trim().to_uppercase().as_str() {
@@ -217,6 +240,30 @@ mod tests {
         assert_eq!(media_type_of(11, Some(true), false), "SATA HDD");
         assert_eq!(media_type_of(7, Some(false), true), "USB SSD (съёмный)");
         assert_eq!(media_type_of(0, None, false), "Unknown");
+    }
+
+    #[test]
+    fn disk_kind_is_decided_from_the_bus_and_the_seek_penalty() {
+        use own_backup_common::disk::DiskKind;
+        let kind = |solid_state, external, virtual_disk| DiskKind {
+            solid_state,
+            external,
+            virtual_disk,
+        };
+        assert_eq!(disk_kind_of(17, None, false), kind(Some(true), false, false));
+        assert_eq!(disk_kind_of(11, Some(false), false), kind(Some(true), false, false));
+        assert_eq!(disk_kind_of(11, Some(true), false), kind(Some(false), false, false));
+        assert_eq!(disk_kind_of(11, None, false), kind(None, false, false));
+        assert_eq!(disk_kind_of(7, Some(false), false), kind(Some(true), true, false));
+        assert_eq!(disk_kind_of(11, Some(false), true), kind(Some(true), true, false));
+        assert_eq!(disk_kind_of(12, None, false), kind(None, true, false));
+        assert_eq!(disk_kind_of(4, Some(true), false), kind(Some(false), true, false));
+        // A backup image mounted over iSCSI, a VHDX, Storage Spaces.
+        assert_eq!(disk_kind_of(9, Some(false), false), kind(Some(true), false, true));
+        assert_eq!(disk_kind_of(15, None, false), kind(None, false, true));
+        assert_eq!(disk_kind_of(16, Some(false), false), kind(Some(true), false, true));
+        // Intel VMD/RST: a single NVMe drive on a RAID bus.
+        assert_eq!(disk_kind_of(8, Some(false), false), kind(Some(true), false, false));
     }
 
     #[test]

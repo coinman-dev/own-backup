@@ -116,6 +116,7 @@ pub fn assign_letter(volume_root: &str, letter: char) -> Result<()> {
 const GPT_BASIC_DATA: u128 = 0xebd0a0a2_b9e5_4433_87c0_68b6b72699c7;
 const GPT_ATTRIBUTE_HIDDEN: u64 = 0x4000_0000_0000_0000;
 const GPT_ATTRIBUTE_NO_DRIVE_LETTER: u64 = 0x8000_0000_0000_0000;
+const GPT_ATTRIBUTE_REQUIRED: u64 = 1;
 /// MBR types Windows mounts and letters: FAT12, FAT16, FAT16B, NTFS/exFAT,
 /// FAT32, FAT32 LBA, FAT16 LBA. Recovery (0x27) and the hidden variants are
 /// left out, as Windows leaves them out.
@@ -128,15 +129,22 @@ enum PartitionOfVolume {
     Mbr { kind: u8 },
 }
 
-/// Would Windows give this partition a letter the first time it saw it? Data
-/// partitions yes; EFI, MSR, recovery and anything marked hidden or "no drive
-/// letter", no.
-fn letters_like_windows(p: PartitionOfVolume) -> bool {
+/// Does this partition of a mounted image hold what a person opens the image
+/// for? Data partitions yes; EFI, MSR, recovery and hidden ones, no.
+///
+/// "No drive letter" alone does not hide one, though Windows would then give
+/// it no letter by itself: a data volume can carry that mark and have its
+/// letter from a person (the owner's D:, whose copy came up with no letter,
+/// 2026-12-27). With "required by the platform" it is a vendor's partition.
+fn wants_letter(p: PartitionOfVolume) -> bool {
     match p {
         PartitionOfVolume::Gpt {
             basic_data,
             attributes,
-        } => basic_data && attributes & (GPT_ATTRIBUTE_HIDDEN | GPT_ATTRIBUTE_NO_DRIVE_LETTER) == 0,
+        } => {
+            let vendor = GPT_ATTRIBUTE_NO_DRIVE_LETTER | GPT_ATTRIBUTE_REQUIRED;
+            basic_data && attributes & GPT_ATTRIBUTE_HIDDEN == 0 && attributes & vendor != vendor
+        }
         PartitionOfVolume::Mbr { kind } => MBR_DATA_TYPES.contains(&kind),
     }
 }
@@ -234,8 +242,8 @@ pub fn letter_data_volumes_on_disk(disk_number: u32) -> Vec<String> {
             debug!(%volume, "no partition information — left without a letter");
             continue;
         };
-        if !letters_like_windows(partition) {
-            debug!(%volume, ?partition, "not a data partition — left without a letter, as Windows would");
+        if !wants_letter(partition) {
+            debug!(%volume, ?partition, "not a data partition — left without a letter");
             continue;
         }
         let Some(letter) = next_free_letter('D') else {
@@ -371,26 +379,37 @@ pub fn extend_volume(volume_root: &str, new_sector_count: u64) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// What a Windows disk image has, and what Windows letters of it.
+    /// What a Windows disk image has, and what of it gets a letter.
     #[test]
     fn only_data_partitions_get_a_letter() {
         let gpt = |basic_data, attributes| PartitionOfVolume::Gpt {
             basic_data,
             attributes,
         };
-        assert!(letters_like_windows(gpt(true, 0)), "C: of the image");
+        assert!(wants_letter(gpt(true, 0)), "C: of the image");
         assert!(
-            !letters_like_windows(gpt(false, 0)),
+            !wants_letter(gpt(false, 0)),
             "EFI, MSR, recovery by type"
         );
-        assert!(!letters_like_windows(gpt(true, GPT_ATTRIBUTE_HIDDEN)));
-        assert!(!letters_like_windows(gpt(
+        assert!(!wants_letter(gpt(true, GPT_ATTRIBUTE_HIDDEN)));
+        assert!(!wants_letter(gpt(
             true,
-            GPT_ATTRIBUTE_NO_DRIVE_LETTER
+            GPT_ATTRIBUTE_HIDDEN | GPT_ATTRIBUTE_NO_DRIVE_LETTER
         )));
-        assert!(letters_like_windows(PartitionOfVolume::Mbr { kind: 0x07 }));
         assert!(
-            !letters_like_windows(PartitionOfVolume::Mbr { kind: 0x27 }),
+            wants_letter(gpt(true, GPT_ATTRIBUTE_NO_DRIVE_LETTER)),
+            "the owner's D:"
+        );
+        assert!(
+            !wants_letter(gpt(
+                true,
+                GPT_ATTRIBUTE_NO_DRIVE_LETTER | GPT_ATTRIBUTE_REQUIRED
+            )),
+            "a vendor's partition"
+        );
+        assert!(wants_letter(PartitionOfVolume::Mbr { kind: 0x07 }));
+        assert!(
+            !wants_letter(PartitionOfVolume::Mbr { kind: 0x27 }),
             "WinRE on MBR"
         );
     }

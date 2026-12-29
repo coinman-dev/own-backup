@@ -2,6 +2,40 @@
 
 # Changelog
 
+## 0.2.6-beta — 2026-12-29
+
+### Added
+
+- **SSD refresh** (Windows and Linux), a new section of the window. Data written to an SSD long
+  ago can become slow to read. The check reads the files of a volume on an internal SSD, changes
+  nothing and lists the slow ones; a quick scan reads large files in part, a full scan reads
+  all files whole. The refresh writes them to the same disk anew — on NTFS,
+  exFAT and FAT32 the same data to the same place, on ext4 by moving them to a new place, on
+  Btrfs by moving parts of the volume — and compares each file. On Windows compressed files and
+  those in use are moved. A map of the volume shows the work, the file in hand
+  and where the disk reads and writes now; it goes on with the window
+  closed, and can be stopped and continued later. Each later check tells whether the refreshed
+  files are still fast or the disk is worn out. See the guide, "SSD refresh".
+
+### Changed
+
+- **A job waits for a restore or for work on an SSD in the queue, and says what for,** instead of
+  standing at 0 %. During a check or a refresh of an SSD only the jobs that involve that disk
+  wait; backups on other disks can be mounted, validated, exported and deleted meanwhile.
+
+### Fixed
+
+- **Whole-disk jobs on Windows no longer lose their disk when its number changes.** When another
+  disk was plugged in and Windows numbered the disks anew, the next run started a new chain and
+  the old backups were never removed. Backups now record the disk's own identifier; earlier ones
+  are recognised by the description of the disk inside them, and the next successful run removes
+  those the job's settings do not keep.
+- **A mounted backup gets a drive letter even if its volume is marked "no drive letter".** The
+  mark came from the original volume, which had a letter of its own.
+- **Linux: after an upgrade of the package the tray icon switches to the new program by itself.**
+- The `tao` and `zbus` libraries are updated to versions without the vulnerabilities RUSTSEC-2026-0717
+  and RUSTSEC-2026-0724.
+
 ## 0.2.5-beta — 2026-12-22
 
 ### Changed

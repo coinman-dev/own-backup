@@ -43,6 +43,8 @@ pub(crate) fn is_due(
 
 /// A check that made way for a person's operation runs again this much later.
 const RETRY_AFTER_MAKING_WAY: Duration = Duration::from_secs(10 * 60);
+/// How often a check of copies on the SSD under work asks again.
+const RETRY_BEHIND_SSD: Duration = Duration::from_secs(30);
 
 pub fn spawn(
     store: Arc<JobStore>,
@@ -94,18 +96,35 @@ pub fn spawn(
             // medium, may be worked on beside it. And it yields: an operation
             // a person starts over the same folder cancels it, and it runs
             // again ten minutes later.
-            let Some(folder) = store.get(&id).map(|j| {
-                own_backup_core::busy::chain_resource(std::path::Path::new(&j.dest_folder))
-            }) else {
+            let Some(folder) = store.get(&id).map(|j| j.dest_folder) else {
                 pending.lock().unwrap().remove(&id);
                 continue;
             };
+            let chain = own_backup_core::busy::chain_resource(std::path::Path::new(&folder));
+            let disks = tokio::task::spawn_blocking(move || {
+                own_backup_core::job_disks::disks_of_folder(&folder)
+            })
+            .await
+            .unwrap_or_default();
+            let doing = Doing::new(tr!("grpc_server.busy_validation"), id.clone())
+                .shared([chain])
+                .on_disks(disks)
+                .yielding();
+            // Copies on the SSD under work: later, and not in the way of the
+            // checks of copies elsewhere.
+            if busy
+                .machine_in_way(&doing)
+                .is_some_and(|m| m.leaves_disks())
+            {
+                let again = retry_tx.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(RETRY_BEHIND_SSD).await;
+                    let _ = again.send((id, _background));
+                });
+                continue;
+            }
             let slot = tokio::select! {
-                slot = busy.acquire(
-                    Doing::new(tr!("grpc_server.busy_validation"), id.clone())
-                        .shared([folder])
-                        .yielding(),
-                ) => slot,
+                slot = busy.acquire(doing) => slot,
                 _ = stop.changed() => break,
             };
             if *stop.borrow() {

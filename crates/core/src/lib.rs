@@ -32,6 +32,7 @@ pub fn run_outline_for_probe(job: &Job) -> String {
     format!("{:?}", run_progress::Outline::of(job, None))
 }
 mod disk_numbers;
+pub mod job_disks;
 pub mod source_refresh;
 pub mod verification;
 
@@ -552,15 +553,51 @@ pub struct CleanupSummary {
     pub items: Vec<own_backup_common::lang::Localized>,
 }
 
+/// What an SSD refresh did (`operation: "ssd_refresh"`, no job), as
+/// «Активность» shows it (PLAN §6в).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct SsdRefreshSummary {
+    /// `scan` — the speed check, which changes nothing; `refresh` — the slow
+    /// files moved to new places.
+    pub mode: String,
+    /// The volume: `C:`.
+    pub volume: String,
+    /// Files found, and of them measured and unreadable.
+    pub files: u64,
+    pub measured: u64,
+    pub errors: u64,
+    /// Slow in every read, their size, and the bytes that read slowly.
+    pub slow_files: u64,
+    pub slow_file_bytes: u64,
+    pub slow_bytes: u64,
+    /// Bytes read.
+    pub read_bytes: u64,
+    /// A check that read large files to their end, not in pieces.
+    pub whole: bool,
+    /// A refresh: files moved, their size, their speed before and after
+    /// (MB/s), files left where they were, and files whose data could not be
+    /// confirmed after the move.
+    pub moved_files: u64,
+    pub moved_bytes: u64,
+    pub before_mbps: f64,
+    pub after_mbps: f64,
+    pub kept_files: u64,
+    pub damaged_files: u64,
+}
+
 /// A single completed (or failed) run — feeds the dashboard and Activity.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct JobRun {
-    /// backup (also the default for old history) | verify | cleanup.
+    /// backup (also the default for old history) | verify | cleanup |
+    /// ssd_refresh.
     pub operation: String,
     pub verification: Option<own_backup_common::engine_dto::JobVerifySummary>,
     /// What a disk cleanup removed (`operation: "cleanup"`, no job).
     pub cleanup: Option<CleanupSummary>,
+    /// What an SSD refresh found or did (`operation: "ssd_refresh"`, no job).
+    pub ssd_refresh: Option<SsdRefreshSummary>,
     pub id: String,
     pub job_id: String,
     pub job_name: String,
@@ -1722,6 +1759,8 @@ pub struct RunQueue {
 struct QueueState {
     pending: VecDeque<String>,
     current: Option<String>,
+    /// Those of `pending` that what has the machine is in the way of.
+    behind_machine: Vec<String>,
     background_operations: usize,
     /// The job whose run, when it ends, switches the computer off — asked for
     /// on the job's page for this run only, the job's own setting untouched.
@@ -1761,7 +1800,26 @@ impl RunQueue {
             current: q.current.clone(),
             pending: q.pending.iter().cloned().collect(),
             shutdown_after: q.shutdown_after.clone(),
+            machine: None,
+            behind_machine: Vec::new(),
         }
+    }
+
+    /// [`Self::snapshot`], and what has the whole machine now, if anything:
+    /// the jobs that wait then wait for its end.
+    pub fn snapshot_beside(&self, busy: &crate::busy::Busy) -> QueueSnapshot {
+        let machine = busy.machine_holder().map(|d| d.named());
+        let mut now = self.snapshot();
+        if machine.is_some() {
+            let q = self.state.lock().unwrap();
+            now.behind_machine = q.behind_machine.clone();
+            now.behind_machine.retain(|id| now.pending.contains(id));
+        }
+        QueueSnapshot { machine, ..now }
+    }
+
+    fn set_behind_machine(&self, jobs: Vec<String>) {
+        self.state.lock().unwrap().behind_machine = jobs;
     }
 
     /// Switch the computer off when `id`'s run ends — or not any more. Only
@@ -1820,6 +1878,14 @@ impl RunQueue {
         true
     }
 
+    /// The job that was to run waits after all, first in the queue as it was.
+    fn put_back(&self) {
+        let mut q = self.state.lock().unwrap();
+        if let Some(id) = q.current.take() {
+            q.pending.push_front(id);
+        }
+    }
+
     /// Nothing is running any more.
     pub fn finish(&self) {
         self.state.lock().unwrap().current = None;
@@ -1850,6 +1916,14 @@ pub struct QueueSnapshot {
     /// its page for this run only ([`RunQueue::set_shutdown_after`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shutdown_after: Option<String>,
+    /// What has the whole machine now — a restore, a check of an SSD — in the
+    /// service's language. The copies it is in the way of are in
+    /// `behind_machine`; others may run beside the work on an SSD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// Those of `pending` that wait for the end of `machine`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub behind_machine: Vec<String>,
 }
 
 /// Progress payload for a running backup.
@@ -2466,6 +2540,147 @@ async fn refresh_job_sources(_store: &JobStore, job: Job) -> (Job, Localized, Op
     (job, Localized::default(), None)
 }
 
+/// Tells which physical disks a job touches ([`job_disks::disks_of`]).
+type DisksOf = Arc<dyn Fn(&Job) -> Option<Vec<u32>> + Send + Sync>;
+
+async fn disks_of(job: &Job, disks: &DisksOf) -> Option<Vec<u32>> {
+    let (job, disks) = (job.clone(), disks.clone());
+    tokio::task::spawn_blocking(move || disks(&job))
+        .await
+        .unwrap_or_default()
+}
+
+/// What a copy of `job` holds while it runs.
+fn copying(job: &Job, disks: Option<Vec<u32>>) -> crate::busy::Doing {
+    crate::busy::Doing::new(tr!("lib.doing_backup"), job.name.clone())
+        // Its destination folder, and the archive keys a copy may write;
+        // everything else may go on beside it — a verification of another
+        // job, a boot medium.
+        .shared(
+            [
+                crate::busy::chain_resource(std::path::Path::new(&job.dest_folder)),
+                "archive-keys".to_string(),
+            ]
+            .into_iter()
+            // The disks it reads: a drive letter may change on any other
+            // disk meanwhile.
+            .chain(crate::busy::backup_disk_resources(job)),
+        )
+        .on_disks(disks)
+        .backup()
+}
+
+/// The jobs whose turn is to come, in the order they were asked for.
+#[derive(Default)]
+struct Line {
+    jobs: VecDeque<String>,
+    /// Nobody is left to send another.
+    closed: bool,
+}
+
+impl Line {
+    /// The next job that may start; `None` when the worker is to end.
+    ///
+    /// A job stays in the queue while an operation that has the machine (a
+    /// restore, a check of an SSD) is in its way: the window shows it as
+    /// waiting and for what, and it can still be taken out. Started first and
+    /// waiting after, a copy looked like one that stands at 0 % for as long
+    /// as that took. The jobs behind it that have nothing to do with the SSD
+    /// under work go ahead of it.
+    #[allow(clippy::too_many_arguments)]
+    async fn next(
+        &mut self,
+        rx: &mut UnboundedReceiver<String>,
+        sink: &dyn EventSink,
+        store: &JobStore,
+        queue: &RunQueue,
+        busy: &crate::busy::Busy,
+        disks: &DisksOf,
+        stop: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Option<String> {
+        // Asked once for each job as it is, and again each minute while the
+        // answer is "not known": a destination may be plugged in meanwhile.
+        type Known = (String, tokio::time::Instant, Option<Vec<u32>>);
+        let mut known: std::collections::HashMap<String, Known> = Default::default();
+        let mut told: Option<QueueSnapshot> = None;
+        loop {
+            if *stop.borrow() {
+                return None;
+            }
+            while let Ok(id) = rx.try_recv() {
+                self.jobs.push_back(id);
+            }
+            let pending = queue.snapshot().pending;
+            // Taken out of the queue while it waited.
+            self.jobs.retain(|id| pending.contains(id));
+
+            let mut behind = Vec::new();
+            let mut next = None;
+            for (at, id) in self.jobs.iter().enumerate() {
+                let waits = match (busy.machine_holder(), store.get(id)) {
+                    (None, _) | (_, None) => false,
+                    (Some(m), Some(_)) if !m.leaves_disks() => true,
+                    (Some(_), Some(job)) => {
+                        let fresh = known.get(id).is_some_and(|(of, at, disks)| {
+                            *of == job.updated_at
+                                && (disks.is_some()
+                                    || at.elapsed() < std::time::Duration::from_secs(60))
+                        });
+                        if !fresh {
+                            let found = disks_of(&job, disks).await;
+                            known.insert(
+                                id.clone(),
+                                (job.updated_at.clone(), tokio::time::Instant::now(), found),
+                            );
+                        }
+                        let of = known.get(id).and_then(|k| k.2.clone());
+                        busy.machine_in_way(&copying(&job, of)).is_some()
+                    }
+                };
+                if waits {
+                    behind.push(id.clone());
+                } else if next.is_none() {
+                    next = Some(at);
+                }
+            }
+            queue.set_behind_machine(behind);
+            if let Some(at) = next {
+                return self.jobs.remove(at);
+            }
+            if self.jobs.is_empty() && self.closed {
+                return None;
+            }
+            if !self.jobs.is_empty() {
+                let now = queue.snapshot_beside(busy);
+                let same = |t: &QueueSnapshot| {
+                    t.pending == now.pending && t.behind_machine == now.behind_machine
+                };
+                if !told.as_ref().is_some_and(same) {
+                    info!(jobs = ?now.behind_machine, behind = ?now.machine, "copies are due and wait");
+                    told = Some(now.clone());
+                    sink.queue_changed(now);
+                }
+            }
+            tokio::select! {
+                more = rx.recv(), if !self.closed => match more {
+                    Some(id) => self.jobs.push_back(id),
+                    None => self.closed = true,
+                },
+                _ = tokio::time::sleep(std::time::Duration::from_millis(500)), if !self.jobs.is_empty() => {}
+                gone = stop.changed() => if gone.is_err() { return None },
+            }
+        }
+    }
+}
+
+/// Resolves once something that has the machine is in `doing`'s way, unless
+/// the run is being stopped.
+async fn machine_taken(busy: &crate::busy::Busy, doing: &crate::busy::Doing, cancel: &AtomicBool) {
+    while busy.machine_in_way(doing).is_none() || cancel.load(Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
 /// Background worker: pulls job ids off the channel and runs them one at a
 /// time. Spawned once at startup.
 ///
@@ -2479,24 +2694,46 @@ pub async fn run_queue_worker(
     busy: Arc<crate::busy::Busy>,
     cancel: Arc<AtomicBool>,
     passwords: Arc<dyn PasswordResolver>,
+    rx: UnboundedReceiver<String>,
+    retry_tx: tokio::sync::mpsc::WeakUnboundedSender<String>,
+    stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let disks: DisksOf = Arc::new(job_disks::disks_of);
+    queue_worker(
+        sink, store, queue, busy, cancel, passwords, rx, retry_tx, stop, disks,
+    )
+    .await
+}
+
+/// [`run_queue_worker`] with the question of a job's disks handed in.
+#[allow(clippy::too_many_arguments)]
+async fn queue_worker(
+    sink: Arc<dyn EventSink>,
+    store: Arc<JobStore>,
+    queue: RunQueue,
+    busy: Arc<crate::busy::Busy>,
+    cancel: Arc<AtomicBool>,
+    passwords: Arc<dyn PasswordResolver>,
     mut rx: UnboundedReceiver<String>,
     retry_tx: tokio::sync::mpsc::WeakUnboundedSender<String>,
     mut stop: tokio::sync::watch::Receiver<bool>,
+    disks: DisksOf,
 ) {
+    let mut line = Line::default();
     // Retries used by each job's current run of failures. In memory: a
     // service restart forgets them, and the schedule carries on as usual.
     let mut retries_used: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     loop {
-        let job_id = tokio::select! {
-            next = rx.recv() => match next { Some(id) => id, None => break },
-            changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow() { break; }
-                continue;
-            }
-        };
-        if *stop.borrow() {
-            break;
-        }
+        let next = line.next(
+            &mut rx,
+            sink.as_ref(),
+            &store,
+            &queue,
+            &busy,
+            &disks,
+            &mut stop,
+        );
+        let Some(job_id) = next.await else { break };
         // Retire a stop request aimed at the previous run before a NEW run
         // becomes visible as current. Once it is visible, never reset its flag.
         cancel.store(false, Ordering::SeqCst);
@@ -2513,7 +2750,7 @@ pub async fn run_queue_worker(
             }
         };
 
-        sink.queue_changed(queue.snapshot());
+        sink.queue_changed(queue.snapshot_beside(&busy));
         info!(job = %job.name, "Starting queued backup");
 
         // A copy is a destructive operation on the destination folder: it
@@ -2523,33 +2760,30 @@ pub async fn run_queue_worker(
         // with a restore should run afterwards, not be dropped (audit
         // AUD-02). Released by Drop at the end of the iteration, including
         // if the engine panics.
-        let _slot = tokio::select! {
-            slot = busy.acquire(
-                crate::busy::Doing::new(tr!("lib.doing_backup"), job.name.clone())
-                    // Its destination folder, and the archive keys a copy
-                    // may write; everything else may go on beside it — a
-                    // verification of another job, a boot medium.
-                    .shared(
-                        [
-                            crate::busy::chain_resource(std::path::Path::new(&job.dest_folder)),
-                            "archive-keys".to_string(),
-                        ]
-                        .into_iter()
-                        // The disks it reads: a drive letter may change on
-                        // any other disk meanwhile.
-                        .chain(crate::busy::backup_disk_resources(&job)),
-                    )
-                    .backup(),
-            ) => slot,
+        let doing = copying(&job, disks_of(&job, &disks).await);
+        let slot = tokio::select! {
+            slot = busy.acquire(doing.clone()) => Some(slot),
+            // Taken since this job was chosen: back to the queue, or the
+            // jobs that may run beside it would wait behind this one.
+            _ = machine_taken(&busy, &doing, &cancel) => None,
             _ = stop.changed() => {
                 queue.finish();
-                sink.queue_changed(queue.snapshot());
+                sink.queue_changed(queue.snapshot_beside(&busy));
                 break;
             }
         };
+        let Some(_slot) = slot else {
+            queue.put_back();
+            if cancel.load(Ordering::SeqCst) {
+                queue.cancel_pending(&job_id);
+            } else {
+                line.jobs.push_front(job_id);
+            }
+            continue;
+        };
         if *stop.borrow() {
             queue.finish();
-            sink.queue_changed(queue.snapshot());
+            sink.queue_changed(queue.snapshot_beside(&busy));
             break;
         }
 
@@ -2564,7 +2798,7 @@ pub async fn run_queue_worker(
         }
         let Some(job) = store.get(&job_id) else {
             queue.finish();
-            sink.queue_changed(queue.snapshot());
+            sink.queue_changed(queue.snapshot_beside(&busy));
             continue;
         };
         // The partitions as they are NOW, not as they were when the job was
@@ -2656,7 +2890,7 @@ pub async fn run_queue_worker(
         // run's end, so it never carries over to a later one.
         let shutdown_once = queue.take_shutdown_after(&job.id);
         queue.finish();
-        sink.queue_changed(queue.snapshot());
+        sink.queue_changed(queue.snapshot_beside(&busy));
 
         // A failure is tried again, a set number of times; anything else ends
         // the streak.
@@ -2904,9 +3138,66 @@ fn chain_belongs_to(
     token: &str,
     identity: &Option<String>,
 ) -> bool {
+    use own_backup_backup::source_identity::{is_disk_number, is_gpt_disk_id};
     match (identity, &base.source_id) {
-        (Some(mine), Some(theirs)) => mine.eq_ignore_ascii_case(theirs),
+        // A Windows copy that says only the number of its disk, and could
+        // not be asked for more ([`identify_disks`]): the name, as before.
+        (Some(mine), Some(theirs)) if !(is_gpt_disk_id(mine) && is_disk_number(theirs)) => {
+            mine.eq_ignore_ascii_case(theirs)
+        }
         _ => image_token(&base.image_path).is_some_and(|t| t.eq_ignore_ascii_case(token)),
+    }
+}
+
+/// Puts the disk's own identity in the place of its number in the chains of a
+/// whole-disk job on Windows ([`own_backup_backup::source_identity::gpt_disk_id`]):
+/// each copy keeps the description of its disk, sealed when it is encrypted.
+/// A copy that cannot be opened, or has no GUID in it, stays as it is: then
+/// nothing says it is of this disk, and nothing deletes it.
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+fn identify_disks(
+    job: &Job,
+    chains: &mut [own_backup_backup::chains::Chain],
+    keys: Option<&own_backup_backup::seal::context::ArchiveKeys>,
+) {
+    use own_backup_backup::source_identity::{gpt_disk_id, is_disk_number};
+    // On Linux a disk is known by its device already.
+    if job.disk_source.as_ref().is_none_or(|d| d.device.is_some()) {
+        return;
+    }
+    for base in chains.iter_mut().filter_map(|c| c.images.first_mut()) {
+        let numbered = base.source_id.as_deref().is_some_and(is_disk_number);
+        // A copy without encryption records no source; its name has the number.
+        let named = || {
+            base.source_id.is_none()
+                && image_token(&base.image_path)
+                    .is_some_and(|t| is_disk_number(&t.to_ascii_lowercase()))
+        };
+        if !numbered && !named() {
+            continue;
+        }
+        let sidecar = match own_backup_backup::sidecar::read_sidecar_with_keys(
+            &base.image_path,
+            keys,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::debug!(image = %base.image_path.display(), error = %e, "the disk of this copy is known by its number only");
+                continue;
+            }
+        };
+        // Named like a disk, but a copy of one volume.
+        if !numbered && sidecar.disk_manifest.is_none() {
+            continue;
+        }
+        // A Linux disk is known by its device, not by this.
+        let disk = sidecar
+            .info
+            .source_disk_layout
+            .filter(|d| d.stable_device.is_empty());
+        if let Some(id) = disk.and_then(|d| gpt_disk_id(&d.disk_guid)) {
+            base.source_id = Some(id);
+        }
     }
 }
 
@@ -3001,9 +3292,12 @@ fn chain_number_in_name(path: &Path) -> Option<u32> {
 fn next_chain_number(
     job: &Job,
     folder: &Path,
+    keys: Option<&own_backup_backup::seal::context::ArchiveKeys>,
     of_source: impl Fn(&own_backup_backup::chains::ChainImage) -> bool,
 ) -> u32 {
-    let chains = own_backup_backup::chains::list_job_chains(folder, &job.id).unwrap_or_default();
+    let mut chains =
+        own_backup_backup::chains::list_job_chains(folder, &job.id).unwrap_or_default();
+    identify_disks(job, &mut chains, keys);
     let mine: Vec<_> = chains
         .iter()
         .filter(|c| c.images.first().is_some_and(&of_source))
@@ -3021,7 +3315,7 @@ fn next_chain_number(
 fn next_chain_number_for_volume(job: &Job, folder: &Path, device: &str) -> u32 {
     let token = file_token(job, device);
     let identity = own_backup_backup::source_identity::stable_source_id(device);
-    next_chain_number(job, folder, |base| {
+    next_chain_number(job, folder, None, |base| {
         chain_belongs_to(base, &token, &identity)
     })
 }
@@ -3033,8 +3327,11 @@ fn next_chain_number_for_disk(
     folder: &Path,
     tag: &str,
     identity: &Option<String>,
+    keys: Option<&own_backup_backup::seal::context::ArchiveKeys>,
 ) -> u32 {
-    next_chain_number(job, folder, |base| chain_belongs_to(base, tag, identity))
+    next_chain_number(job, folder, keys, |base| {
+        chain_belongs_to(base, tag, identity)
+    })
 }
 
 fn image_name(job: &Job, token: &str, kind: &str, chain: Option<u32>, stamp: &str) -> PathBuf {
@@ -3248,7 +3545,7 @@ pub fn plan_run_for_disk_at(
     disk_number: u32,
     now: chrono::DateTime<chrono::Utc>,
 ) -> RunPlan {
-    plan_run_for_disk_tag_at(job, folder, &format!("disk{disk_number}"), &None, now)
+    plan_run_for_disk_tag_at(job, folder, &format!("disk{disk_number}"), &None, None, now)
 }
 
 /// [`plan_run_for_disk`] for the disk whose images carry `tag`
@@ -3261,8 +3558,9 @@ pub fn plan_run_for_disk_tag(
     folder: &Path,
     tag: &str,
     identity: &Option<String>,
+    keys: Option<&own_backup_backup::seal::context::ArchiveKeys>,
 ) -> RunPlan {
-    plan_run_for_disk_tag_at(job, folder, tag, identity, chrono::Utc::now())
+    plan_run_for_disk_tag_at(job, folder, tag, identity, keys, chrono::Utc::now())
 }
 
 /// [`plan_run_for_disk_tag`] with the clock passed in.
@@ -3271,6 +3569,7 @@ pub fn plan_run_for_disk_tag_at(
     folder: &Path,
     tag: &str,
     identity: &Option<String>,
+    keys: Option<&own_backup_backup::seal::context::ArchiveKeys>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> RunPlan {
     use own_backup_backup::chains::list_job_chains;
@@ -3285,6 +3584,8 @@ pub fn plan_run_for_disk_tag_at(
         Ok(c) => c,
         Err(_) => return RunPlan::full(),
     };
+    let mut chains = chains;
+    identify_disks(job, &mut chains, keys);
     // Keep only this disk's chains (by identity, else base tagged `disk<N>`),
     // newest last.
     let Some(chain) = chains
@@ -3339,7 +3640,11 @@ pub fn plan_run_for_disk_tag_at(
 /// evict the other's. Failures are logged, never propagated. `protected` lists
 /// the images just created (one per volume); their chains are always exempt.
 #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
-fn apply_retention(job: &Job, protected: &[(String, PathBuf)]) {
+fn apply_retention(
+    job: &Job,
+    protected: &[(String, PathBuf)],
+    keys: Option<&own_backup_backup::seal::context::ArchiveKeys>,
+) {
     use own_backup_backup::chains::{
         delete_chain, list_job_chains_strict, plan_retention_protected, RetentionRules,
     };
@@ -3370,13 +3675,14 @@ fn apply_retention(job: &Job, protected: &[(String, PathBuf)]) {
         return;
     }
     let folder = PathBuf::from(&job.dest_folder);
-    let all_chains = match list_job_chains_strict(&folder, &job.id) {
+    let mut all_chains = match list_job_chains_strict(&folder, &job.id) {
         Ok(c) => c,
         Err(e) => {
             warn!(job = %job.name, error = %e, "Retention scan failed");
             return;
         }
     };
+    identify_disks(job, &mut all_chains, keys);
 
     // One pass per source identity, not per display label. Old images without
     // an identity are left alone when the current source has one.
@@ -3581,7 +3887,7 @@ pub fn delete_job_files(store: &JobStore, job: &Job) -> JobFilesDeleted {
 
 /// Every folder there is reason to think a job wrote into: the one it is
 /// configured for now, plus the parents of everything its history names.
-fn job_folders(store: &JobStore, job: &Job) -> Vec<PathBuf> {
+pub fn job_folders(store: &JobStore, job: &Job) -> Vec<PathBuf> {
     let mut folders: Vec<PathBuf> = Vec::new();
     let mut push = |p: PathBuf| {
         if !p.as_os_str().is_empty() && !folders.contains(&p) {
@@ -4187,13 +4493,14 @@ fn apply_consolidation(
     // never ends would be a far worse bug than a chain left one version long.
     const MAX_STEPS: usize = 64;
     for _ in 0..MAX_STEPS {
-        let chains = match list_job_chains_strict(&folder, &job.id) {
+        let mut chains = match list_job_chains_strict(&folder, &job.id) {
             Ok(c) => c,
             Err(e) => {
                 warn!(job = %job.name, error = %e, "Consolidation scan failed");
                 return result;
             }
         };
+        identify_disks(job, &mut chains, keys);
         let groups: std::collections::HashSet<(String, Option<String>)> = protected
             .iter()
             .filter_map(|(token, path)| {
@@ -4540,17 +4847,18 @@ async fn perform_disk_backup(
     // doubt resolves to a full. VHDX children are `.avhdx` (Windows convention);
     // qcow2 children stay `.qcow2` (the role lives in the sidecar).
     let folder = PathBuf::from(&job.dest_folder);
-    let plan = plan_run_for_disk(job, &folder, ds.disk_number);
+    let disk_tag = format!("disk{}", ds.disk_number);
+    let identity = own_backup_backup::source_identity::windows_disk_id(ds.disk_number);
+    let plan = plan_run_for_disk_tag(job, &folder, &disk_tag, &identity, keys.as_ref());
     // Name carries the kind tag (full/inc/diff) so a glance at the folder tells
     // full from child — the extension alone can't (a qcow2 child is still
     // `.qcow2`). Token position matches the per-volume scheme so `image_token`
     // reads `disk<N>` from `<name>_disk<N>_<tag>_<stamp>`.
-    let disk_tag = format!("disk{}", ds.disk_number);
     let (image_path, full_image_path) = output_paths_for(
         job,
         &disk_tag,
         &plan,
-        next_chain_number_for_disk(job, &folder, &disk_tag, &None),
+        next_chain_number_for_disk(job, &folder, &disk_tag, &identity, keys.as_ref()),
     );
 
     let partitions: Vec<DiskPartitionBackup> = ds
@@ -5055,12 +5363,12 @@ async fn perform_disk_backup(
     let folder = PathBuf::from(&job.dest_folder);
     let tag = ds.file_tag();
     let identity = ds.chain_identity();
-    let plan = plan_run_for_disk_tag(job, &folder, &tag, &identity);
+    let plan = plan_run_for_disk_tag(job, &folder, &tag, &identity, keys.as_ref());
     let (image_path, full_image_path) = output_paths_for(
         job,
         &tag,
         &plan,
-        next_chain_number_for_disk(job, &folder, &tag, &identity),
+        next_chain_number_for_disk(job, &folder, &tag, &identity, keys.as_ref()),
     );
 
     // Every partition held before a block is copied; one that cannot be is
@@ -5854,7 +6162,7 @@ mod tests {
         let queue = RunQueue::new();
         let busy = crate::busy::Busy::new();
         let held = busy
-            .reserve(crate::busy::Doing::new("other", "probe"))
+            .reserve(crate::busy::Doing::new("other", "probe").shared(["archive-keys"]))
             .unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -5889,6 +6197,159 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(store.activity()[0].status, "cancelled");
+        worker.abort();
+    }
+
+    /// Everything that happens to a copy that comes due while an SSD is
+    /// checked: it stays in the queue with the reason, may be taken out, and
+    /// runs once the check ends.
+    #[tokio::test]
+    async fn a_copy_due_while_the_machine_is_taken_waits_in_the_queue() {
+        #[derive(Default)]
+        struct Told(Mutex<Vec<QueueSnapshot>>);
+        impl EventSink for Told {
+            fn job_progress(&self, _: JobProgress) {}
+            fn queue_changed(&self, s: QueueSnapshot) {
+                self.0.lock().unwrap().push(s);
+            }
+            fn job_finished(&self, _: JobRun) {}
+        }
+        async fn until(what: impl Fn() -> bool) {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !what() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = JobStore::load(dir.path());
+        for id in ["first", "second"] {
+            let mut job = Job {
+                id: id.into(),
+                name: id.into(),
+                ..Default::default()
+            };
+            job.advanced.retry_attempts = 0;
+            store.upsert(job).unwrap();
+        }
+        let queue = RunQueue::new();
+        let busy = crate::busy::Busy::new();
+        let held = busy
+            .reserve(crate::busy::Doing::new("SSD check", "E:"))
+            .unwrap();
+        let sink = Arc::new(Told::default());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(run_queue_worker(
+            sink.clone(),
+            store.clone(),
+            queue.clone(),
+            busy.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(NoPasswords),
+            rx,
+            tx.downgrade(),
+            stop_rx,
+        ));
+        let told = || sink.0.lock().unwrap().last().cloned();
+        for id in ["first", "second"] {
+            queue.enqueue(id);
+            tx.send(id.into()).unwrap();
+            until(|| told().is_some_and(|s| s.pending.iter().any(|j| j == id))).await;
+        }
+        let waiting = told().unwrap();
+        assert_eq!(waiting.current, None, "nothing looks like it is running");
+        assert_eq!(waiting.pending, ["first", "second"]);
+        assert_eq!(waiting.machine.as_deref(), Some("SSD check (E:)"));
+        assert!(store.activity().is_empty());
+
+        assert!(queue.cancel_pending("first"), "it may still be taken out");
+        drop(held);
+        until(|| !store.activity().is_empty() && queue.is_idle()).await;
+        let ran: Vec<String> = store.activity().iter().map(|r| r.job_id.clone()).collect();
+        assert_eq!(ran, ["second"]);
+        assert_eq!(told().unwrap().machine, None);
+        worker.abort();
+    }
+
+    /// While an SSD is refreshed, a copy that has nothing to do with it runs,
+    /// even when one that has was due first; that one waits and says so.
+    #[tokio::test]
+    async fn a_copy_of_other_disks_runs_beside_the_work_on_an_ssd() {
+        struct Told(Mutex<Vec<QueueSnapshot>>);
+        impl EventSink for Told {
+            fn job_progress(&self, _: JobProgress) {}
+            fn queue_changed(&self, s: QueueSnapshot) {
+                self.0.lock().unwrap().push(s);
+            }
+            fn job_finished(&self, _: JobRun) {}
+        }
+        async fn until(what: impl Fn() -> bool) {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !what() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = JobStore::load(dir.path());
+        for id in ["of-ssd", "unknown", "other"] {
+            let mut job = Job {
+                id: id.into(),
+                name: id.into(),
+                ..Default::default()
+            };
+            job.advanced.retry_attempts = 0;
+            store.upsert(job).unwrap();
+        }
+        let queue = RunQueue::new();
+        let busy = crate::busy::Busy::new();
+        let refresh = busy
+            .reserve(crate::busy::Doing::new("SSD refresh", "H:").on_disks(Some(vec![4])))
+            .unwrap();
+        let sink = Arc::new(Told(Mutex::default()));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        for id in ["of-ssd", "unknown", "other"] {
+            queue.enqueue(id);
+            tx.send(id.into()).unwrap();
+        }
+        let worker = tokio::spawn(queue_worker(
+            sink.clone(),
+            store.clone(),
+            queue.clone(),
+            busy.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(NoPasswords),
+            rx,
+            tx.downgrade(),
+            stop_rx,
+            Arc::new(|job: &Job| match job.id.as_str() {
+                "of-ssd" => Some(vec![1, 4]),
+                "other" => Some(vec![1, 2]),
+                _ => None,
+            }),
+        ));
+        let ran = || -> Vec<String> { store.activity().iter().map(|r| r.job_id.clone()).collect() };
+        until(|| !ran().is_empty() && queue.snapshot().current.is_none()).await;
+        assert_eq!(ran(), ["other"]);
+        until(|| {
+            sink.0.lock().unwrap().last().is_some_and(|s| {
+                s.current.is_none()
+                    && s.machine.as_deref() == Some("SSD refresh (H:)")
+                    && s.pending == ["of-ssd", "unknown"]
+                    && s.behind_machine == s.pending
+            })
+        })
+        .await;
+        drop(refresh);
+        until(|| ran().len() == 3 && queue.is_idle()).await;
+        assert!(queue.snapshot_beside(&busy).behind_machine.is_empty());
         worker.abort();
     }
 
@@ -5927,7 +6388,7 @@ mod tests {
         let queue = RunQueue::new();
         let busy = crate::busy::Busy::new();
         let held = busy
-            .reserve(crate::busy::Doing::new("other", "probe"))
+            .reserve(crate::busy::Doing::new("other", "probe").shared(["archive-keys"]))
             .unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -6066,7 +6527,7 @@ mod tests {
         let queue = RunQueue::new();
         let busy = crate::busy::Busy::new();
         let held = busy
-            .reserve(crate::busy::Doing::new("other", "probe"))
+            .reserve(crate::busy::Doing::new("other", "probe").shared(["archive-keys"]))
             .unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -7264,7 +7725,7 @@ mod tests {
         };
         assert_eq!(ds.file_tag(), "disk");
 
-        let plan = plan_run_for_disk_tag(&job, d, &ds.file_tag(), &ds.chain_identity());
+        let plan = plan_run_for_disk_tag(&job, d, &ds.file_tag(), &ds.chain_identity(), None);
         assert_eq!(plan.kind, "incremental");
         assert_eq!(plan.base_image.as_deref(), Some(d.join(old_full).as_path()));
         assert_eq!(
@@ -7272,7 +7733,7 @@ mod tests {
             Some(d.join(old_inc).as_path())
         );
         assert_eq!(
-            next_chain_number_for_disk(&job, d, &ds.file_tag(), &ds.chain_identity()),
+            next_chain_number_for_disk(&job, d, &ds.file_tag(), &ds.chain_identity(), None),
             5,
             "the next full of this disk follows its own chain 4, not the other disk's 9"
         );
@@ -7284,13 +7745,13 @@ mod tests {
         assert_eq!(numbered.file_tag(), "disk1");
         let tag = numbered.file_tag();
         let id = numbered.chain_identity();
-        let plan = plan_run_for_disk_tag(&job, d, &tag, &id);
+        let plan = plan_run_for_disk_tag(&job, d, &tag, &id, None);
         assert_eq!(plan.kind, "incremental");
         assert_eq!(
             plan.parent_image.as_deref(),
             Some(d.join(old_inc).as_path())
         );
-        assert_eq!(next_chain_number_for_disk(&job, d, &tag, &id), 5);
+        assert_eq!(next_chain_number_for_disk(&job, d, &tag, &id, None), 5);
 
         // The versions list keeps the old chain and the new full of one disk
         // in one group, whatever their names.
@@ -7389,7 +7850,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut job = Job::default();
         job.id = "job1".into();
-        let next = || next_chain_number_for_disk(&job, dir.path(), "disk4", &None);
+        let next = || next_chain_number_for_disk(&job, dir.path(), "disk4", &None, None);
         assert_eq!(next(), 1, "an empty folder starts at 1");
 
         // Two chains from before the numbers: the next one is the third.
@@ -7594,6 +8055,116 @@ mod tests {
         assert!(!report.complete());
     }
 
+    /// The owner's disk became `disk5` when another one was plugged in
+    /// (2026-12-27): its copies made as `disk4` are of the same disk. Those of
+    /// the disk that is `disk4` now, or that do not say, are not.
+    #[test]
+    fn a_windows_disk_keeps_its_chain_and_its_retention_under_a_new_number() {
+        use own_backup_backup::sidecar::{read_sidecar, write_sidecar, ChainRole};
+        use own_backup_backup::sidecar_path_for;
+        const MINE: &str = "CEFE2DB3-0CFE-4F78-D1C8-5A9915267A71";
+        const OTHER: &str = "E36315E5-0757-4EEA-2AAB-A57B9B9AB109";
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let put =
+            |name: &str, parent: Option<&str>, id: Option<&str>, guid: Option<&str>, at: &str| {
+                let role = parent.map_or(ChainRole::Full, |_| ChainRole::Incremental);
+                put_real_image(d, name, role, parent, "job1", at);
+                let path = sidecar_path_for(&d.join(name));
+                let mut s = read_sidecar(&path).unwrap();
+                s.info.source_id = id.map(Into::into);
+                s.info.source_disk_layout = guid.map(|g| {
+                    let mut disk = s.manifest.source_disk.clone();
+                    disk.disk_guid = g.into();
+                    disk
+                });
+                write_sidecar(&path, &s.info, &s.manifest, &s.checksums).unwrap();
+                d.join(name)
+            };
+        let old = put(
+            "j_disk4_5-full_1.qcow2",
+            None,
+            Some("disk4"),
+            Some(MINE),
+            "2026-12-01T00:00:00Z",
+        );
+        let old_inc = put(
+            "j_disk4_5-inc_2.qcow2",
+            Some("j_disk4_5-full_1.qcow2"),
+            Some("disk4"),
+            Some(MINE),
+            "2026-12-08T00:00:00Z",
+        );
+        let foreign = put(
+            "j_disk4_1-full_3.qcow2",
+            None,
+            Some("disk4"),
+            Some(OTHER),
+            "2026-12-09T00:00:00Z",
+        );
+        let silent = put(
+            "j_disk5_1-full_4.qcow2",
+            None,
+            Some("disk5"),
+            None,
+            "2026-11-02T00:00:00Z",
+        );
+        // Named like a disk; nothing in it says it is of a whole one.
+        let unsaid = put(
+            "j_disk5_2-full_5.qcow2",
+            None,
+            None,
+            Some(MINE),
+            "2026-11-03T00:00:00Z",
+        );
+
+        let mut job = Job {
+            id: "job1".into(),
+            dest_folder: d.display().to_string(),
+            disk_source: Some(DiskSourceSpec {
+                disk_number: 5,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        job.scheme.method = "incremental".into();
+        job.scheme.full_every_n = 5;
+        let me = own_backup_backup::source_identity::gpt_disk_id(MINE);
+        let plan = plan_run_for_disk_tag(&job, d, "disk5", &me, None);
+        assert_eq!(
+            (plan.kind, plan.parent_image.as_deref()),
+            ("incremental", Some(old_inc.as_path()))
+        );
+        assert_eq!(next_chain_number_for_disk(&job, d, "disk5", &me, None), 6);
+
+        let new = put(
+            "j_disk5_6-full_6.qcow2",
+            None,
+            me.as_deref(),
+            Some(MINE),
+            "2026-12-27T00:00:00Z",
+        );
+        job.scheme.method = "full".into();
+        job.scheme.keep_chains = Some(1);
+        apply_retention(&job, &[("disk5".into(), new.clone())], None);
+        assert!(
+            !old.exists() && !old_inc.exists(),
+            "the same disk under its old number"
+        );
+        assert!(new.exists() && foreign.exists() && silent.exists() && unsaid.exists());
+
+        // A full copy an earlier version made as `disk5` counts as well.
+        let legacy = put(
+            "j_disk5_7-full_7.qcow2",
+            None,
+            Some("disk5"),
+            Some(MINE),
+            "2026-12-28T00:00:00Z",
+        );
+        apply_retention(&job, &[("disk5".into(), legacy.clone())], None);
+        assert!(!new.exists() && legacy.exists() && foreign.exists());
+    }
+
     #[test]
     fn retention_does_not_delete_bases_when_an_image_is_unreadable() {
         let dir = tempfile::tempdir().unwrap();
@@ -7605,7 +8176,7 @@ mod tests {
         job.id = "job1".into();
         job.dest_folder = dir.path().display().to_string();
         job.scheme.keep_chains = Some(1);
-        apply_retention(&job, &[("C".into(), new_base.clone())]);
+        apply_retention(&job, &[("C".into(), new_base.clone())], None);
         assert!(old_base.exists() && new_base.exists());
     }
 
@@ -7692,6 +8263,7 @@ mod tests {
                 ("DATA".into(), new_a.clone()),
                 ("DATA".into(), new_b.clone()),
             ],
+            None,
         );
         assert!(!old_a.exists() && !old_b.exists());
         assert!(new_a.exists() && new_b.exists());

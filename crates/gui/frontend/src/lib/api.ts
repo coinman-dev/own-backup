@@ -48,6 +48,9 @@ import type {
   CleanupProfile,
   CleanupNamedProfile,
   CleanupReport,
+  SsdVolumeRow,
+  SsdFilesPage, SsdLastScan, SsdPreflight,
+  SsdState,
   LinuxMediaDownload,
   ServiceStatus,
   MountBackendStatus,
@@ -101,6 +104,19 @@ export const api = {
   cleanupRun: (items: string[], users: string[], options: CleanupOptions, exclude: string[] = []) =>
     invoke<CleanupReport>('cleanup', { op: { op: 'run', items, users, options, exclude } }),
   cleanupCancel: () => invoke<unknown>('cleanup', { op: { op: 'cancel' } }),
+  /** «Обновление SSD» (Windows, an administrator's window): the volumes, a
+   *  volume's last check, the speed check (returns when it ends), its stop,
+   *  the check under way. Progress and the map come on `ssd-refresh-progress`. */
+  ssdVolumes: () => invoke<SsdVolumeRow[]>('ssd_refresh', { op: { op: 'volumes' } }),
+  ssdLast: (volume: string) => invoke<SsdLastScan | null>('ssd_refresh', { op: { op: 'last', volume } }),
+  ssdScan: (volume: string, whole: boolean) => invoke<SsdLastScan>('ssd_refresh', { op: { op: 'scan', volume, whole } }),
+  /** `kept`: only the files left for `reason`. */
+  ssdFiles: <T>(volume: string, list: 'slow' | 'slow_again' | 'kept', reason: string | null, offset: number, limit: number) =>
+    invoke<SsdFilesPage<T>>('ssd_refresh', { op: { op: 'files', volume, list, reason, offset, limit } }),
+  ssdPreflight: (volume: string) => invoke<SsdPreflight>('ssd_refresh', { op: { op: 'preflight', volume } }),
+  ssdRefresh: (volume: string) => invoke<SsdLastScan>('ssd_refresh', { op: { op: 'refresh', volume } }),
+  ssdCancel: () => invoke<unknown>('ssd_refresh', { op: { op: 'cancel' } }),
+  ssdState: () => invoke<SsdState>('ssd_refresh', { op: { op: 'state' } }),
   /** The automatic cleanup's set, and saving it. */
   cleanupProfile: () => invoke<CleanupProfile>('cleanup', { op: { op: 'profile' } }),
   cleanupSaveProfile: (profile: CleanupProfile) =>

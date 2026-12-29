@@ -774,6 +774,7 @@ fn main() {
             commands::engine::write_media_stick,
             commands::engine::linux_media_status,
             commands::engine::cleanup,
+            commands::engine::ssd_refresh,
             commands::engine::build_linux_media,
             commands::engine::clear_linux_media_cache,
             commands::engine::default_media_folder,
@@ -915,6 +916,9 @@ async fn bridge_service_events(app: tauri::AppHandle, link: Arc<ServiceLink>) {
                     tracing::info!("event bridge: subscribed again");
                 }
                 refused_wait = REFUSED_FIRST;
+                // What was said before this moment was not heard: the window
+                // asks again for what it shows as running.
+                let _ = app.emit("service-events", ());
                 let mut stream = Box::pin(stream);
                 while let Some(ev) = stream.next().await {
                     match ev {
@@ -939,6 +943,7 @@ async fn bridge_service_events(app: tauri::AppHandle, link: Arc<ServiceLink>) {
                                 "restore-plan" => "restore-plan-progress",
                                 "media" => "media-progress",
                                 "cleanup" => "cleanup-progress",
+                                "ssd_refresh" => "ssd-refresh-progress",
                                 "waiting" => "busy-waiting",
                                 _ => continue,
                             };

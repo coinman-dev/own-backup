@@ -770,6 +770,21 @@ impl BackupClient {
         parse(&reply.json)
     }
 
+    /// The window's «Обновление SSD»: `{op: volumes | last | scan | cancel |
+    /// state, …}` (service/src/ssd_refresh.rs). A check returns when it ends;
+    /// its progress and the volume map come as `ssd_refresh` events.
+    pub async fn ssd_refresh(&mut self, op: &serde_json::Value) -> Result<serde_json::Value> {
+        let reply = self
+            .inner
+            .ssd_refresh(self.request(proto::JsonRequest {
+                json: op.to_string(),
+            }))
+            .await
+            .map_err(status)?
+            .into_inner();
+        parse(&reply.json)
+    }
+
     pub async fn linux_media_status(
         &mut self,
     ) -> Result<own_backup_common::engine_dto::LinuxMediaStatusDto> {

@@ -97,6 +97,9 @@ pub struct AutoCleanup {
     profiles_file: PathBuf,
     /// One writer of the files at a time.
     lock: Mutex<()>,
+    /// The schedule came due while one operation had the whole machine, and
+    /// waits for its end: by then the slot itself may be too old to be due.
+    postponed: AtomicBool,
 }
 
 impl AutoCleanup {
@@ -112,6 +115,7 @@ impl AutoCleanup {
             file: data_dir.join(FILE),
             profiles_file: data_dir.join(PROFILES),
             lock: Mutex::new(()),
+            postponed: AtomicBool::new(false),
         }
     }
 
@@ -342,10 +346,13 @@ impl AutoCleanup {
 
     /// Run the set if its schedule has come due (`uptime`: since the service
     /// started, for the catch-up delay). A cleanup already going on (the
-    /// window's) leaves the slot for the next minute.
-    fn tick(&self, uptime: std::time::Duration) {
+    /// window's) leaves the slot for the next minute; while one operation has
+    /// the whole machine (`machine_taken`: a restore, a check of an SSD, whose
+    /// timing the cleanup's deletions would spoil), it waits for the end.
+    fn tick(&self, uptime: std::time::Duration, machine_taken: bool) {
         let p = self.profile();
         if p.schedule.kind == "none" || p.items.is_empty() {
+            self.postponed.store(false, Ordering::Relaxed);
             return;
         }
         let Some(cron) = own_backup_scheduler::schedule_to_cron(&p.schedule) else {
@@ -362,7 +369,21 @@ impl AutoCleanup {
         let grace =
             uptime >= std::time::Duration::from_secs(u64::from(p.schedule.missed_delay_min) * 60);
         let fresh = chrono::Duration::seconds(2 * TICK.as_secs() as i64);
-        if !own_backup_scheduler::is_due(&sched, now, last, p.schedule.run_missed && grace, fresh) {
+        if !self.postponed.load(Ordering::Relaxed)
+            && !own_backup_scheduler::is_due(
+                &sched,
+                now,
+                last,
+                p.schedule.run_missed && grace,
+                fresh,
+            )
+        {
+            return;
+        }
+        if machine_taken {
+            if !self.postponed.swap(true, Ordering::Relaxed) {
+                info!("automatic cleanup: due, waits for the operation that has the machine");
+            }
             return;
         }
         match self.run(Trigger::Schedule, None, None) {
@@ -373,6 +394,7 @@ impl AutoCleanup {
             Err(e) => warn!(?e, "automatic cleanup refused"),
             Ok(()) => {}
         }
+        self.postponed.store(false, Ordering::Relaxed);
         let _one = self.lock.lock().unwrap();
         let mut p = self.profile();
         p.last_run = Some(now.to_rfc3339());
@@ -416,7 +438,11 @@ fn per_user(id: &str) -> bool {
 }
 
 /// The schedule's minute tick; stops on shutdown.
-pub fn spawn(auto: Arc<AutoCleanup>, mut shutdown: crate::shutdown::ShutdownSignal) {
+pub fn spawn(
+    auto: Arc<AutoCleanup>,
+    busy: Arc<own_backup_core::busy::Busy>,
+    mut shutdown: crate::shutdown::ShutdownSignal,
+) {
     let started = std::time::Instant::now();
     tokio::spawn(async move {
         let mut ticks = tokio::time::interval(TICK);
@@ -427,7 +453,8 @@ pub fn spawn(auto: Arc<AutoCleanup>, mut shutdown: crate::shutdown::ShutdownSign
             }
             let auto = auto.clone();
             let uptime = started.elapsed();
-            let _ = tokio::task::spawn_blocking(move || auto.tick(uptime)).await;
+            let taken = busy.machine_holder().is_some();
+            let _ = tokio::task::spawn_blocking(move || auto.tick(uptime, taken)).await;
         }
     });
 }
@@ -474,6 +501,42 @@ mod tests {
         wanted.schedule.time = "25:99".into();
         assert!(matches!(a.save(&me, wanted), Err(Refusal::Unknown(_))));
         assert_eq!(a.profile().schedule.time, "03:30", "the old set stays");
+    }
+
+    /// Due while an SSD is checked: nothing is cleaned then, and the slot is
+    /// not lost however long the check took.
+    #[test]
+    fn a_cleanup_due_while_the_machine_is_taken_runs_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = auto(dir.path());
+        let long_ago = "2026-01-01T00:00:00+00:00";
+        let mut p = Profile {
+            // Unknown items: the run is refused before it touches anything,
+            // and the schedule still counts it as served.
+            items: vec!["no-such-item".into()],
+            last_run: Some(long_ago.into()),
+            ..Profile::default()
+        };
+        p.schedule.kind = "daily".into();
+        p.schedule.run_missed = false;
+        p.schedule.time = chrono::Local::now().format("%H:%M").to_string();
+        a.write(&p).unwrap();
+        let up = std::time::Duration::from_secs(3600);
+        a.tick(up, true);
+        assert_eq!(a.profile().last_run.as_deref(), Some(long_ago));
+        assert!(a.postponed.load(Ordering::Relaxed));
+        // The slot is long past when the machine is free again.
+        p.schedule.time = (chrono::Local::now() - chrono::Duration::hours(2))
+            .format("%H:%M")
+            .to_string();
+        a.write(&p).unwrap();
+        a.tick(up, false);
+        assert_ne!(a.profile().last_run.as_deref(), Some(long_ago));
+        assert!(!a.postponed.load(Ordering::Relaxed));
+        // Served once.
+        a.write(&p).unwrap();
+        a.tick(up, false);
+        assert_eq!(a.profile().last_run.as_deref(), Some(long_ago));
     }
 
     /// A profile saved again under its name (in another case) keeps its id;

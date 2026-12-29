@@ -103,6 +103,10 @@ export async function initJobs(): Promise<void> {
     void reloadJobs();
     void reloadActivity();
   });
+  // Connected to the service (again): what it said meanwhile was not heard.
+  await listen('service-events', () => {
+    void api.getRunQueue().then((q) => (jobs.queue = q), () => {});
+  });
 
   await reloadJobs();
   await reloadActivity();
@@ -219,7 +223,8 @@ export function sourceSummary(job: Job): string {
  *  from two days earlier sat untouched on the disk. How the last attempt ENDED
  *  is still `last_run` — this is what there is to restore. */
 export function lastSuccessfulRun(job: Job): JobRun | null {
-  if (job.last_run?.status === 'success' && job.last_run.operation !== 'cleanup') return job.last_run;
+  if (job.last_run?.status === 'success' && job.last_run.operation !== 'cleanup' && job.last_run.operation !== 'ssd_refresh')
+    return job.last_run;
   return jobs.activity
     .filter((r) => r.job_id === job.id && r.operation !== 'verify' && r.status === 'success' && !!r.image_path)
     .reduce<JobRun | null>((best, r) => (!best || r.finished_at > best.finished_at ? r : best), null);

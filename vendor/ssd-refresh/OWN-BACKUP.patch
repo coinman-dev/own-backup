@@ -1,0 +1,3299 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 7158bfa2da74aeae15dce54cdbca17e3b91fdcca..935e5ccc635e01dc64234d683d93cb55b68d9df9 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -8,38 +8,19 @@ readme = "README.md"
+ license = "MIT OR Apache-2.0"
+ keywords = ["ssd", "defrag", "ntfs", "ext4", "storage"]
+ categories = ["command-line-utilities", "filesystem"]
++# Own Backup: the library of ssd-refresh v1.2.1 (https://github.com/zenshay/ssd-refresh),
++# without its command line (src/main.rs, src/cli.rs, src/help.rs, src/bin/) and therefore
++# without `ctrlc`. sha2 0.10 instead of 0.11: the same Digest API, and no second sha2 family
++# in Cargo.lock. See README-OWN-BACKUP.md.
++repository = "https://github.com/zenshay/ssd-refresh"
++publish = false
+ 
+ [lib]
+ name = "ssd_refresh"
+ path = "src/lib.rs"
+ 
+-[[bin]]
+-name = "ssd-refresh"
+-path = "src/main.rs"
+-
+-[[bin]]
+-name = "refresh-test"
+-path = "src/bin/refresh-test.rs"
+-
+ [dependencies]
+-sha2 = "0.11"
+-ctrlc = "3"
++sha2 = "0.10"
+ 
+ [target.'cfg(unix)'.dependencies]
+ libc = "0.2"
+-
+-[profile.release]
+-lto = "thin"
+-codegen-units = 16
+-strip = true
+-
+-[profile.dev]
+-opt-level = 0
+-debug = 1
+-codegen-units = 16
+-
+-[workspace]
+-members = [
+-    ".",
+-    "gui/src-tauri"
+-]
+diff --git a/src/common.rs b/src/common.rs
+index 75dc9c9cfdd4183224bfbf4e51a5d39ab6392ef6..abee01ed21635b4bcdf5b7cfd4e7ec1dcf508f8d 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -19,9 +19,59 @@ pub struct Layout {
+     pub compressed: bool,
+     pub shared: bool,
+     pub encrypted: bool,
++    /// Own Backup: `logical` counts only what lies on the disk, and the data is read from the
++    /// volume at `physical`, not from the file. See `of_volume`.
++    pub on_volume: bool,
+ }
+ 
+ impl Layout {
++    /// Own Backup: the same places, to be read from the volume, and the bytes of the row that
++    /// they make. NTFS packs a compressed file in units of 64 KiB: it gives each unit 64 KiB on
++    /// the disk and takes back what the packed data does not fill. So the units follow each other
++    /// with small gaps. The gaps count in `logical`, which lets `runs` read across them.
++    pub fn of_volume(&self) -> (Layout, u64) {
++        const GAP: u64 = 64 << 10;
++        let mut extents: Vec<Extent> = Vec::new();
++        // Where the row ends, and the place after the last extent.
++        let (mut size, mut after) = (0, None);
++        for x in self.on_disk() {
++            let Some(physical) = x.physical else { continue };
++            let gap = after.and_then(|a| physical.checked_sub(a));
++            let gap = gap.filter(|g| *g <= GAP).unwrap_or(0);
++            extents.push(Extent {
++                logical: size + gap,
++                ..*x
++            });
++            size += gap + x.len;
++            after = Some(physical + x.len);
++        }
++        let layout = Layout {
++            extents,
++            known: true,
++            on_volume: true,
++            ..Default::default()
++        };
++        (layout, size)
++    }
++
++    /// Own Backup: of a layout of `of_volume`, what is read as one piece: the extents and the
++    /// gaps between them. Timed one by one, each unit would get its own extra time, and a slow
++    /// file would pass.
++    pub fn runs(&self) -> Layout {
++        let mut extents: Vec<Extent> = Vec::new();
++        for x in self.on_disk() {
++            let base = |e: &Extent| e.physical.unwrap_or(0).wrapping_sub(e.logical);
++            match extents.last_mut() {
++                Some(last) if base(last) == base(x) => last.len = x.logical + x.len - last.logical,
++                _ => extents.push(*x),
++            }
++        }
++        Layout {
++            extents,
++            ..self.clone()
++        }
++    }
++
+     pub fn on_disk(&self) -> impl Iterator<Item = &Extent> {
+         self.extents.iter().filter(|e| e.physical.is_some())
+     }
+@@ -156,6 +206,13 @@ impl Kind {
+     }
+ }
+ 
++/// Own Backup: why the scan will not measure a file, as far as its directory entry tells.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Unmeasured {
++    Compressed,
++    Reparse,
++}
++
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub enum SmartStatus {
+     Healthy,
+diff --git a/src/control.rs b/src/control.rs
+index e001e99c4e5923e079d0b267e2e35c4bdc592571..5fb29134843382f262dadb16e8db7ae5e461ede7 100644
+--- a/src/control.rs
++++ b/src/control.rs
+@@ -5,9 +5,11 @@
+ //!   Press Ctrl+C again to quit at once (safe: every move is atomic in the file system).
+ //! - Create the file `<output>.pause`: pause until it is deleted (handy for scripts).
+ 
++use crate::common::Layout;
++use crate::reader::ExtentTiming;
+ use std::io;
+-use std::path::PathBuf;
+-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+ use std::sync::{Arc, Mutex};
+ use std::time::{Duration, Instant};
+ 
+@@ -74,6 +76,107 @@ pub struct ProgressUpdate {
+ 
+ pub type ProgressReporter = Arc<dyn Fn(ProgressUpdate) + Send + Sync>;
+ 
++/// Own Backup: where on the volume the tool reads and moves data, for a disk map. Places are
++/// `Extent::physical` / `ExtentTiming::physical`: bytes from the start of the volume. `stage` is
++/// the stage of the progress display that runs at that moment.
++#[derive(Clone, Copy, Debug)]
++pub enum DiskEvent<'a> {
++    /// A measured read of one file starts. `layout` holds the places it reads.
++    ReadStarted { stage: Stage, layout: &'a Layout },
++    /// A measured read of one file finished: each timed piece with its place and verdict.
++    Read {
++        stage: Stage,
++        extents: &'a [ExtentTiming],
++        layout: &'a Layout,
++        /// Enough of it was slow, it is decided (`Sample::enough`); what `extents` lacks was not
++        /// read.
++        cut: bool,
++    },
++    /// Refresh moved data of one file, fully or in part: its places before and after the move.
++    Moved {
++        before: &'a Layout,
++        after: &'a Layout,
++    },
++    /// Refresh is about to move data of the file of this thread: from where, and the places it is
++    /// written to, each a start on the volume and a length in bytes.
++    Moving {
++        from: (u64, u64),
++        to: &'a [(u64, u64)],
++    },
++    /// Refresh moved this much more of the file of this thread.
++    MovedPart { bytes: u64 },
++    /// What scan step 2, or one round of step 3, is going to do. Sent before its first file.
++    Planned { stage: Stage, plan: ReadPlan },
++    /// The file this thread takes up next, for the window to name it. Sent before `FileStarted`.
++    File { path: &'a Path, bytes: u64 },
++    /// This thread takes up a file. `bytes` is what the plan counted for it; `None`: the plan
++    /// counted it as a file that is not measured.
++    FileStarted { bytes: Option<u64>, large: bool },
++    /// More data of the file of this thread arrived from the disk.
++    Arrived { bytes: u64 },
++    /// The file cannot be measured (compressed and so on): the places it takes.
++    Skipped { layout: &'a Layout },
++    /// This thread is done with its file, whether it was read or not. `again`: it is another
++    /// name (a hard link) of a file that was read already.
++    FileDone { again: bool },
++}
++
++/// Own Backup: the work of a stage that reads files, for an estimate of the time left. Large
++/// files are read one at a time, the others at the same time.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct ReadPlan {
++    /// The files that are read at the same time.
++    pub lanes: usize,
++    pub small_files: u64,
++    pub small_bytes: u64,
++    pub large_files: u64,
++    pub large_bytes: u64,
++    /// Files known not to be measured. They are only opened.
++    pub unmeasured_files: u64,
++    /// Of these, the compressed ones, and their size.
++    pub compressed_files: u64,
++    pub compressed_bytes: u64,
++}
++
++impl ReadPlan {
++    /// Counts one file of `bytes` that is going to be read.
++    pub fn read(&mut self, bytes: u64, large: bool) {
++        if large {
++            self.large_files += 1;
++            self.large_bytes += bytes;
++        } else {
++            self.small_files += 1;
++            self.small_bytes += bytes;
++        }
++    }
++}
++
++/// Own Backup: receives [`DiskEvent`]s. Called on the thread that reads or moves (scan reads
++/// with several threads at once); it must return promptly and must not panic.
++pub type DiskObserver = Arc<dyn Fn(&DiskEvent<'_>) + Send + Sync>;
++
++fn stage_code(stage: Stage) -> u8 {
++    match stage {
++        Stage::Find => 0,
++        Stage::Read => 1,
++        Stage::Settle => 2,
++        Stage::Recheck => 3,
++        Stage::Refresh => 4,
++        Stage::Verify => 5,
++    }
++}
++
++fn stage_of_code(code: u8) -> Stage {
++    match code {
++        1 => Stage::Read,
++        2 => Stage::Settle,
++        3 => Stage::Recheck,
++        4 => Stage::Refresh,
++        5 => Stage::Verify,
++        _ => Stage::Find,
++    }
++}
++
+ pub struct Control {
+     key_paused: AtomicBool,
+     stop: AtomicBool,
+@@ -85,6 +188,9 @@ pub struct Control {
+     reporter: Mutex<Option<ProgressReporter>>,
+     confirmer: Mutex<Option<Confirmer>>,
+     cli: AtomicBool,
++    disk: Mutex<Option<DiskObserver>>,
++    stage: AtomicU8,
++    round: AtomicU8,
+ }
+ 
+ impl Control {
+@@ -100,9 +206,50 @@ impl Control {
+             reporter: Mutex::new(None),
+             confirmer: Mutex::new(None),
+             cli: AtomicBool::new(false),
++            disk: Mutex::new(None),
++            stage: AtomicU8::new(stage_code(Stage::Find)),
++            round: AtomicU8::new(0),
+         })
+     }
+ 
++    /// Own Backup: where [`DiskEvent`]s go. Without an observer the tool does not make them.
++    pub fn set_disk_observer(&self, observer: DiskObserver) {
++        *self.disk.lock().unwrap() = Some(observer);
++    }
++
++    /// Own Backup: true when an observer wants [`DiskEvent`]s.
++    pub fn wants_disk_events(&self) -> bool {
++        self.disk.lock().unwrap().is_some()
++    }
++
++    /// Own Backup: gives the event to the observer, without holding the registration lock.
++    pub fn disk_event(&self, event: &DiskEvent<'_>) {
++        let receiver = self.disk.lock().unwrap().clone();
++        if let Some(receiver) = receiver {
++            receiver(event);
++        }
++    }
++
++    /// Own Backup: the stage that runs now. Each progress display sets it when it starts.
++    pub fn stage(&self) -> Stage {
++        stage_of_code(self.stage.load(Ordering::Relaxed))
++    }
++
++    pub(crate) fn set_stage(&self, stage: Stage) {
++        self.stage.store(stage_code(stage), Ordering::Relaxed);
++    }
++
++    /// Own Backup: the round of scan step 3 that runs now (1, 2, or 3 after the wait), as
++    /// `ProgressUpdate::round` gives it; 0 in the other stages. Set with the stage, before the
++    /// reads of that round start.
++    pub fn round(&self) -> u8 {
++        self.round.load(Ordering::Relaxed)
++    }
++
++    pub(crate) fn set_round(&self, round: u8) {
++        self.round.store(round, Ordering::Relaxed);
++    }
++
+     /// The command line calls this. Then `cli_note` shows its text.
+     pub fn set_cli(&self) {
+         self.cli.store(true, Ordering::Relaxed);
+@@ -204,6 +351,56 @@ mod tests {
+         lines
+     }
+ 
++    #[test]
++    fn disk_events_reach_only_a_registered_observer_and_carry_the_stage() {
++        let ctl = Control::new(None);
++        assert!(!ctl.wants_disk_events());
++        assert_eq!(ctl.stage(), Stage::Find);
++        let layout = Layout::default();
++        // Without an observer the event goes nowhere and nothing fails.
++        ctl.disk_event(&DiskEvent::ReadStarted {
++            stage: ctl.stage(),
++            layout: &layout,
++        });
++        let seen = Arc::new(Mutex::new(Vec::new()));
++        let sink = seen.clone();
++        ctl.set_disk_observer(Arc::new(move |e| {
++            let what = match e {
++                DiskEvent::ReadStarted { stage, .. } => format!("start {}", stage.as_str()),
++                DiskEvent::Read { stage, extents, .. } => {
++                    format!("read {} {}", stage.as_str(), extents.len())
++                }
++                DiskEvent::Moved { .. } => "moved".to_string(),
++                _ => "work".to_string(),
++            };
++            sink.lock().unwrap().push(what);
++        }));
++        assert!(ctl.wants_disk_events());
++        for stage in [
++            Stage::Find,
++            Stage::Read,
++            Stage::Settle,
++            Stage::Recheck,
++            Stage::Refresh,
++            Stage::Verify,
++        ] {
++            ctl.set_stage(stage);
++            assert_eq!(ctl.stage(), stage);
++        }
++        ctl.set_stage(Stage::Recheck);
++        ctl.disk_event(&DiskEvent::Read {
++            stage: ctl.stage(),
++            extents: &[ExtentTiming::default()],
++            layout: &layout,
++            cut: false,
++        });
++        ctl.disk_event(&DiskEvent::Moved {
++            before: &layout,
++            after: &layout,
++        });
++        assert_eq!(*seen.lock().unwrap(), vec!["read recheck 1", "moved"]);
++    }
++
+     #[test]
+     fn cli_notes_show_only_on_the_command_line() {
+         let gui = Control::new(None);
+diff --git a/src/csv.rs b/src/csv.rs
+index 92110838087c3f1d0aa596e6c6b1cbf3a34e4f56..38d3b818c59e8c90b8b3656343bb424c6f97195e 100644
+--- a/src/csv.rs
++++ b/src/csv.rs
+@@ -243,7 +243,21 @@ mod lock_tests {
+             let count =
+                 usize::from(cut >= header.len() + first.len()) + usize::from(cut == all.len());
+             assert_eq!(read_all(&path).unwrap().len(), count, "read cut {cut}");
+-            let mut writer = CsvWriter::create(&path, &["path", "detail"], true).unwrap();
++            // Own Backup: on Linux the flock of the previous writer outlives its close for a
++            // moment when a parallel test spawns a process (the child holds the open file
++            // description until exec). Retry briefly instead of failing at random.
++            let mut writer = {
++                let mut tries = 0;
++                loop {
++                    match CsvWriter::create(&path, &["path", "detail"], true) {
++                        Err(e) if e.kind() == io::ErrorKind::WouldBlock && tries < 50 => {
++                            tries += 1;
++                            std::thread::sleep(std::time::Duration::from_millis(20));
++                        }
++                        other => break other.unwrap(),
++                    }
++                }
++            };
+             writer.row(["appended".into(), "complete".into()]).unwrap();
+             drop(writer);
+             let text = std::fs::read_to_string(&path).unwrap();
+diff --git a/src/gui_messages_tests.rs b/src/gui_messages_tests.rs
+index 8c56c8d59dda8807d2e03318a1db659b4a956943..2fb7746283bcfbfb82743025532a941d364778b9 100644
+--- a/src/gui_messages_tests.rs
++++ b/src/gui_messages_tests.rs
+@@ -74,6 +74,10 @@ fn scan_options(root: &Path, out: PathBuf) -> scan::ScanOptions {
+             ..ReadOptions::default()
+         },
+         after_wait: Duration::ZERO,
++        large_lead: Duration::ZERO,
++        mixed_order: true,
++        compressed: false,
++        once: false,
+     }
+ }
+ 
+@@ -139,6 +143,8 @@ fn run_all(cli: bool) -> Runs {
+         max_chunk_mb: 16,
+         control_fraction: 0.0,
+         read: ReadOptions::default(),
++        once: false,
++        compressed: false,
+     };
+     let result = refresh::run(&opts, control(cli, &lines)).unwrap();
+     assert_eq!(result.status, RunStatus::Stopped);
+diff --git a/src/progress.rs b/src/progress.rs
+index 1d171683e64ee8df3d9f49f4afd533ec226ff272..53ac16035a4d00cc8a27bf2e20b780a95927a9a2 100644
+--- a/src/progress.rs
++++ b/src/progress.rs
+@@ -20,6 +20,16 @@ pub enum Phase {
+     Verify,
+ }
+ 
++fn stage_of(phase: Phase) -> Stage {
++    match phase {
++        Phase::Find => Stage::Find,
++        Phase::Scan => Stage::Read,
++        Phase::Recheck(_) => Stage::Recheck,
++        Phase::Refresh { .. } => Stage::Refresh,
++        Phase::Verify => Stage::Verify,
++    }
++}
++
+ #[derive(Default)]
+ struct Counters {
+     files: AtomicU64,
+@@ -57,6 +67,12 @@ impl Progress {
+         &self.inner.c.bytes
+     }
+     pub fn new(phase: Phase, total_files: u64, total_bytes: u64, ctl: Arc<Control>) -> Progress {
++        // Own Backup: disk map events carry the stage that runs now, and the round of step 3.
++        ctl.set_stage(stage_of(phase));
++        ctl.set_round(match phase {
++            Phase::Recheck(round) => round,
++            _ => 0,
++        });
+         let inner = Arc::new(Inner {
+             phase,
+             total_files,
+@@ -156,13 +172,7 @@ impl Inner {
+ 
+     fn report(&self, finished: bool) {
+         let s = self.snapshot();
+-        let stage = match self.phase {
+-            Phase::Find => Stage::Find,
+-            Phase::Scan => Stage::Read,
+-            Phase::Recheck(_) => Stage::Recheck,
+-            Phase::Refresh { .. } => Stage::Refresh,
+-            Phase::Verify => Stage::Verify,
+-        };
++        let stage = stage_of(self.phase);
+         self.ctl.report_progress(ProgressUpdate {
+             stage,
+             files_done: s.files,
+@@ -212,6 +222,19 @@ pub fn eta_secs(sec: f64, b: u64, total_b: u64, f: u64, total_f: u64) -> Option<
+ mod tests {
+     use super::eta_secs;
+ 
++    #[test]
++    fn each_display_sets_the_stage_and_round_that_disk_events_read() {
++        use super::{Phase, Progress};
++        use crate::control::{Control, Stage};
++        let ctl = Control::new(None);
++        let p = Progress::new(Phase::Recheck(3), 1, 1, ctl.clone());
++        assert_eq!((ctl.stage(), ctl.round()), (Stage::Recheck, 3));
++        p.finish();
++        let p = Progress::new(Phase::Scan, 1, 1, ctl.clone());
++        assert_eq!((ctl.stage(), ctl.round()), (Stage::Read, 0));
++        p.finish();
++    }
++
+     #[test]
+     fn eta_uses_bytes_when_total_is_known() {
+         // 25% of the bytes in 10 s: 30 s are left.
+diff --git a/src/reader.rs b/src/reader.rs
+index 4609b4d01d742bfa4f688beacd09b7decd488e83..d7e083b72d2c47465df15234818f11d9a1fa6a0e 100644
+--- a/src/reader.rs
++++ b/src/reader.rs
+@@ -2,7 +2,7 @@
+ //! Only uncached reads measure the read time of each extent.
+ 
+ use crate::common::{Layout, Priority};
+-use crate::control::Control;
++use crate::control::{Control, DiskEvent};
+ use crate::sys::IoQueue;
+ use crate::sys::ReadHandle;
+ use sha2::{Digest, Sha256};
+@@ -25,6 +25,61 @@ pub struct ReadOptions {
+     /// Priority of re-checks and of the before/after reads of refresh. VeryLow is throttled by the
+     /// system and gives misleading timings.
+     pub measure_priority: Priority,
++    /// Own Backup: judge a file by pieces spread over its whole length. `None` = read all of it
++    /// and time each extent as one piece, as upstream. A read with a hash reads all of the file
++    /// also then, but it times pieces of `Sample::piece` bytes, so that both judge alike.
++    pub sample: Option<Sample>,
++    /// Own Backup: read only the pieces at these offsets in the file, of those that would be
++    /// read; in rising order. For a second read of the slow ones
++    /// (`ReadResult::keep_faster_pieces`).
++    pub only: Option<Vec<u64>>,
++    /// Own Backup: a stop request ends the read with `ErrorKind::Interrupted`. A large slow file
++    /// takes an hour.
++    pub interrupt: bool,
++}
++
++/// Own Backup: which pieces of a file are read. Each continuous part of the file on the disk
++/// gets a piece at its start, one at each `every` bytes and one at its end.
++///
++/// Why: data that was written together is slow together, over far more than `every` bytes, so
++/// the pieces find it in a fraction of the time. They also find more: an extent timed as one
++/// piece hides 200 slow MB among 10 fast GB.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Sample {
++    /// Bytes of one piece, a multiple of 4096 and GROUP_BYTES or more, so that each piece is
++    /// judged alone.
++    pub piece: u64,
++    /// The distance between the starts of two pieces, a multiple of 4096.
++    pub every: u64,
++    /// Read no more of a file once this many of its pieces are slow, and they took this long
++    /// together: it is slow, and a refresh rewrites all of it. The time keeps a short moment
++    /// when other programs use the disk from deciding. With `every` = `piece` the file is read to
++    /// its end all the same; it is only decided (`ReadResult::cut`).
++    pub enough: Option<(u32, Duration)>,
++}
++
++impl Sample {
++    /// The bytes read of a file of `size` bytes in one part. A file in more parts needs more.
++    pub fn bytes(&self, size: u64) -> u64 {
++        self.pieces(size).map(|(start, end)| end - start).sum()
++    }
++
++    /// The pieces of a part of `len` bytes: start and end of each, from the start of the part.
++    /// Each has `piece` bytes or more, but less than two times that; a smaller part is one piece.
++    fn pieces(&self, len: u64) -> impl Iterator<Item = (u64, u64)> {
++        let (piece, every) = (self.piece, self.every.max(self.piece));
++        // The piece at the end of the part starts on a sector. If it meets the one before it,
++        // both are one piece.
++        let last = len.saturating_sub(piece) / ALIGN * ALIGN;
++        let before = last / every;
++        let apart = last >= before * every + piece;
++        let count = if len == 0 { 0 } else { before + 1 + u64::from(apart) };
++        (0..count).map(move |i| match i + 1 == count {
++            true if apart => (last, len),
++            true => (i * every, len),
++            false => (i * every, i * every + piece),
++        })
++    }
+ }
+ 
+ impl Default for ReadOptions {
+@@ -36,6 +91,9 @@ impl Default for ReadOptions {
+             allowance_ms: 2.0,
+             io_priority: Priority::VeryLow,
+             measure_priority: Priority::Normal,
++            sample: None,
++            only: None,
++            interrupt: false,
+         }
+     }
+ }
+@@ -71,11 +129,15 @@ pub struct ReadResult {
+     pub source: Option<ReadSource>,
+     pub disk_bytes: u64,
+     /// File bytes read, including holes but excluding alignment padding.
++    /// Own Backup: with `ReadOptions::sample`, also those that it left out.
+     pub file_bytes: u64,
+     pub disk_secs: f64,
+     pub short_read: bool,
+     pub sha256: Option<[u8; 32]>,
+     pub extents: Vec<ExtentTiming>,
++    /// Own Backup: enough of it was slow (`Sample::enough`). The rest was not read, unless the
++    /// sample leaves nothing out.
++    pub cut: bool,
+ }
+ 
+ #[derive(Clone, Debug, PartialEq, Eq)]
+@@ -97,6 +159,11 @@ impl ReadResult {
+         self.extents.iter().any(|e| e.slow)
+     }
+     pub fn slow_bytes(&self) -> u64 {
++        // Own Backup: of a sampled file, all that its slow pieces stand for.
++        if let Some(source) = self.source.as_ref().filter(|s| s.layout.known) {
++            let spans = places(&source.layout, &self.extents, self.cut);
++            return spans.iter().filter(|p| p.slow).map(|p| p.bytes).sum();
++        }
+         self.extents
+             .iter()
+             .filter(|e| e.slow)
+@@ -147,7 +214,28 @@ impl ReadResult {
+         mark_slow(&mut self.extents, opt);
+     }
+ 
++    /// Own Backup: takes over what a second read of some pieces of the same file found: of each
++    /// piece the faster time, and the verdict anew.
++    pub fn keep_faster_pieces(&mut self, other: &ReadResult, opt: &ReadOptions) {
++        let mut again = other.extents.iter().peekable();
++        for e in &mut self.extents {
++            while again.next_if(|a| a.offset < e.offset).is_some() {}
++            if let Some(a) = again.next_if(|a| a.offset == e.offset && a.bytes == e.bytes) {
++                if a.secs < e.secs {
++                    self.disk_secs += a.secs - e.secs;
++                    *e = a.clone();
++                }
++            }
++        }
++        mark_slow(&mut self.extents, opt);
++    }
++
+     pub fn complete_read(&self, size: u64) -> io::Result<()> {
++        // Own Backup: data read from the volume has its own size, not that of the file.
++        let size = match &self.source {
++            Some(s) if s.layout.on_volume => s.size,
++            _ => size,
++        };
+         if self.short_read || self.file_bytes != size {
+             return Err(io::Error::new(
+                 io::ErrorKind::UnexpectedEof,
+@@ -297,19 +385,57 @@ pub fn read_file(
+ ) -> io::Result<ReadResult> {
+     // Cached reads can check data, but cannot measure disk speed.
+     let measure = measure && !f.cached;
+-    let meta = crate::sys::meta(f)?;
++    // Own Backup: `f` is then the volume, which has no size and no ID of a file. A hash is one
++    // of the data on the disk, without the gaps between its places.
++    let (id, now) = if layout.on_volume {
++        if !measure {
++            return Err(io::Error::from(io::ErrorKind::Unsupported));
++        }
++        ((0, 0), size)
++    } else {
++        let meta = crate::sys::meta(f)?;
++        (meta.id, meta.size)
++    };
+     let mut res = ReadResult {
+         cached: f.cached,
+         source: Some(ReadSource {
+-            id: meta.id,
+-            size: meta.size,
++            id,
++            size: now,
+             layout: layout.clone(),
+         }),
+-        short_read: meta.size != size,
++        short_read: now != size,
+         ..Default::default()
+     };
+     let end = align_up(size);
+-    let segs = build_segments(layout, end, measure, &mut res);
++    // Own Backup: a hash needs all of the file, and an unmeasured read is for its data.
++    let sample = opt.sample.filter(|_| measure && !hash && layout.known);
++    let runs = layout.on_volume.then(|| layout.runs());
++    let parts = runs.as_ref().unwrap_or(layout);
++    let mut segs = match sample {
++        Some(sample) => sample_segments(parts, end, sample, &mut res),
++        None => build_segments(parts, end, measure, &mut res),
++    };
++    if let (true, true, Some(sample)) = (hash, measure, opt.sample) {
++        segs = split_segments(&segs, sample.piece, &mut res);
++    }
++    if let Some(only) = &opt.only {
++        let wanted = |offset: u64| only.binary_search(&offset).is_ok();
++        segs.retain(|s| s.extent.is_some() && wanted(s.offset));
++        res.extents.retain(|e| wanted(e.offset));
++        segs.iter_mut().enumerate().for_each(|(i, s)| s.extent = Some(i));
++    }
++    if sample.is_some() || opt.only.is_some() {
++        let inside = |s: &Seg| (s.offset + s.len).min(size) - s.offset.min(size);
++        res.file_bytes = size - segs.iter().map(inside).sum::<u64>();
++    }
++    // Own Backup: the disk map shows where a measured read goes.
++    let observed = measure && ctl.wants_disk_events();
++    if observed {
++        ctl.disk_event(&DiskEvent::ReadStarted {
++            stage: ctl.stage(),
++            layout,
++        });
++    }
+ 
+     let chunk = opt.chunk as u64;
+     let mut chunks = Vec::new();
+@@ -344,6 +470,10 @@ pub fn read_file(
+     let mut done = 0usize;
+     let mut inflight = 0usize;
+     let mut err: Option<io::Error> = None;
++    // Own Backup: see `Sample::enough`.
++    let enough = sample.and_then(|s| s.enough);
++    let to_the_end = sample.is_some_and(|s| s.every <= s.piece);
++    let (mut slow_pieces, mut slow_time) = (0, Duration::ZERO);
+ 
+     while done < chunks.len() {
+         // keep the queue full
+@@ -351,6 +481,10 @@ pub fn read_file(
+             if !can_issue(&chunks, next, done) {
+                 break;
+             }
++            if opt.interrupt && ctl.stopped() {
++                err = Some(io::Error::from(io::ErrorKind::Interrupted));
++                break;
++            }
+             if ctl.is_paused() {
+                 if inflight > 0 {
+                     break; // let requests already sent finish before pausing
+@@ -368,7 +502,12 @@ pub fn read_file(
+             if let Some(e) = c.extent {
+                 first_issue[e].get_or_insert(now);
+             }
+-            match q.submit(f, slot, c.offset, align_up(c.len) as usize) {
++            // Own Backup: on the volume, the place of the data itself.
++            let from = match c.extent.map(|e| &res.extents[e]) {
++                Some(x) if layout.on_volume => x.physical.unwrap_or(0) + (c.offset - x.offset),
++                _ => c.offset,
++            };
++            match q.submit(f, slot, from, align_up(c.len) as usize) {
+                 Ok(()) => {
+                     inflight += 1;
+                     next += 1;
+@@ -402,6 +541,11 @@ pub fn read_file(
+             if let Some(e) = c.extent {
+                 last_done[e] = Some(last_done[e].map_or(ts, |t| t.max(ts)));
+                 res.disk_bytes += (n as u64).min(c.len);
++                if observed {
++                    ctl.disk_event(&DiskEvent::Arrived {
++                        bytes: (n as u64).min(c.len),
++                    });
++                }
+             }
+             if c.offset < size {
+                 let want = c.len.min(size - c.offset);
+@@ -410,7 +554,12 @@ pub fn read_file(
+                     res.short_read = true;
+                 }
+                 if let Some(h) = hasher.as_mut() {
+-                    h.update(&q.buf(slot)[..(n as u64).min(want) as usize]);
++                    let data = &q.buf(slot)[..(n as u64).min(want) as usize];
++                    if layout.on_volume {
++                        hash_places(h, data, c.offset, layout);
++                    } else {
++                        h.update(data);
++                    }
+                 }
+             }
+             done += 1;
+@@ -418,6 +567,32 @@ pub fn read_file(
+         if err.is_some() && inflight == 0 {
+             break;
+         }
++        // An extent ends before the next one starts, so here one is complete.
++        if let (Some((pieces, time)), true) = (enough, !res.cut && done == next && next < chunks.len()) {
++            let e = chunks[done - 1].extent;
++            if let Some(e) = e.filter(|_| e != chunks[next].extent) {
++                let (Some(begin), Some(end)) = (first_issue[e], last_done[e]) else {
++                    continue;
++                };
++                let took = extent_duration(begin, end, paused[e]);
++                let bytes = res.extents[e].bytes;
++                if bytes >= GROUP_BYTES && took.as_secs_f64() > limit_secs(bytes, opt) {
++                    slow_pieces += 1;
++                    slow_time += took;
++                }
++                if slow_pieces >= pieces && slow_time >= time {
++                    res.cut = true;
++                    if to_the_end {
++                        continue;
++                    }
++                    res.extents.truncate(e + 1);
++                    if !res.short_read {
++                        res.file_bytes = size;
++                    }
++                    break;
++                }
++            }
++        }
+     }
+     if let Some(e) = err {
+         return Err(e);
+@@ -435,6 +610,16 @@ pub fn read_file(
+     }
+     if measure {
+         mark_slow(&mut res.extents, opt);
++        // Own Backup: each timed piece with its place on the volume and its verdict.
++        // A second read of some pieces is told by who puts it together with the first.
++        if ctl.wants_disk_events() && opt.only.is_none() {
++            ctl.disk_event(&DiskEvent::Read {
++                stage: ctl.stage(),
++                extents: &res.extents,
++                layout,
++                cut: res.cut,
++            });
++        }
+     }
+     res.sha256 = hasher.map(|h| h.finalize().into());
+     Ok(res)
+@@ -512,10 +697,473 @@ fn build_segments(layout: &Layout, end: u64, measure: bool, res: &mut ReadResult
+     segs
+ }
+ 
++/// Own Backup: a place on the disk and the verdict on it.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Place {
++    pub physical: u64,
++    pub bytes: u64,
++    pub slow: bool,
++}
++
++/// Own Backup: what the timed `pieces` of a file stand for on the disk: themselves, and of the
++/// data between two pieces that was not read, the nearer half each. `cut`: the last piece also
++/// for all behind it.
++pub fn places(layout: &Layout, pieces: &[ExtentTiming], cut: bool) -> Vec<Place> {
++    let end = |p: &ExtentTiming| p.offset + p.bytes;
++    let mut places = Vec::new();
++    let mut from = pieces.first().map_or(0, |p| p.offset);
++    let mut at = 0;
++    for (i, piece) in pieces.iter().enumerate() {
++        let last = if cut { u64::MAX } else { end(piece) };
++        let to = pieces.get(i + 1).map_or(last, |next| {
++            let gap = next.offset.saturating_sub(end(piece));
++            end(piece) + gap / 2 / ALIGN * ALIGN
++        });
++        while let Some(x) = layout.extents.get(at) {
++            let (a, b) = (from.max(x.logical), to.min(x.logical + x.len));
++            if let (Some(physical), true) = (x.physical, a < b) {
++                places.push(Place {
++                    physical: physical + (a - x.logical),
++                    bytes: b - a,
++                    slow: piece.slow,
++                });
++            }
++            if x.logical + x.len > to {
++                break; // the next piece stands for the rest of this extent
++            }
++            at += 1;
++        }
++        from = to;
++    }
++    places
++}
++
++/// Own Backup: the pieces that `sample` reads. Extents smaller than a piece that follow each
++/// other in the file count as one part. Holes are not read.
++fn sample_segments(layout: &Layout, end: u64, sample: Sample, res: &mut ReadResult) -> Vec<Seg> {
++    // Each part: its extents as (offset in the file, length, place on the disk).
++    let mut parts: Vec<Vec<(u64, u64, u64)>> = Vec::new();
++    let mut open = false;
++    let mut pos = 0;
++    for x in &layout.extents {
++        let (a, b) = (x.logical, (x.logical + x.len).min(end));
++        if b <= a || a < pos {
++            continue;
++        }
++        pos = b;
++        let Some(physical) = x.physical else { continue };
++        let small = b - a < sample.piece;
++        if small && open {
++            parts.last_mut().unwrap().push((a, b - a, physical));
++        } else {
++            parts.push(vec![(a, b - a, physical)]);
++        }
++        open = small;
++    }
++    let mut segs = Vec::new();
++    for part in parts {
++        let len = part.iter().map(|x| x.1).sum();
++        // Both lists rise: each piece goes on where the one before it ended.
++        let (mut at, mut from) = (0, 0u64);
++        for (start, stop) in sample.pieces(len) {
++            while at < part.len() && from < stop {
++                let (offset, len, physical) = part[at];
++                let (a, b) = (start.max(from), stop.min(from + len));
++                if a < b {
++                    segs.push(Seg {
++                        offset: offset + (a - from),
++                        len: b - a,
++                        extent: Some(res.extents.len()),
++                    });
++                    res.extents.push(ExtentTiming {
++                        offset: offset + (a - from),
++                        bytes: b - a,
++                        physical: Some(physical + (a - from)),
++                        ..Default::default()
++                    });
++                }
++                if from + len > stop {
++                    break; // the next piece may begin in this extent
++                }
++                from += len;
++                at += 1;
++            }
++        }
++    }
++    segs
++}
++
++/// Own Backup: all of `segs`, each timed one in pieces of `piece` bytes, timed alone.
++fn split_segments(segs: &[Seg], piece: u64, res: &mut ReadResult) -> Vec<Seg> {
++    let pieces = Sample {
++        piece,
++        every: piece,
++        enough: None,
++    };
++    let whole = std::mem::take(&mut res.extents);
++    let mut out = Vec::new();
++    for s in segs {
++        let Some(e) = s.extent else {
++            out.push(*s);
++            continue;
++        };
++        for (start, end) in pieces.pieces(s.len) {
++            out.push(Seg {
++                offset: s.offset + start,
++                len: end - start,
++                extent: Some(res.extents.len()),
++            });
++            res.extents.push(ExtentTiming {
++                offset: s.offset + start,
++                bytes: end - start,
++                physical: whole[e].physical.map(|p| p + start),
++                ..Default::default()
++            });
++        }
++    }
++    out
++}
++
++/// Own Backup: hashes of `data`, which starts at `from` in the row of `Layout::of_volume`, what
++/// belongs to the file, and not the gaps.
++fn hash_places(h: &mut Sha256, data: &[u8], from: u64, layout: &Layout) {
++    let to = from + data.len() as u64;
++    let first = layout.extents.partition_point(|x| x.logical + x.len <= from);
++    for x in layout.extents[first..].iter().take_while(|x| x.logical < to) {
++        let (a, b) = (x.logical.max(from), (x.logical + x.len).min(to));
++        h.update(&data[(a - from) as usize..(b - from) as usize]);
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    const MIB: u64 = 1 << 20;
++    const SAMPLE: Sample = Sample {
++        piece: 4 * MIB,
++        every: 32 * MIB,
++        enough: None,
++    };
++
++    /// A layout of extents of these lengths, each 1 GiB further on the disk; `false` = a hole.
++    fn extents(lengths: &[(u64, bool)]) -> Layout {
++        let mut logical = 0;
++        Layout {
++            known: true,
++            extents: lengths
++                .iter()
++                .enumerate()
++                .map(|(i, &(len, data))| {
++                    let x = crate::common::Extent {
++                        logical,
++                        len,
++                        physical: data.then_some((i as u64 + 1) << 30),
++                    };
++                    logical += len;
++                    x
++                })
++                .collect(),
++            ..Default::default()
++        }
++    }
++
++    #[test]
++    fn a_sample_has_the_start_the_end_and_a_piece_at_each_distance() {
++        let mib = |len: u64| -> Vec<(u64, u64)> {
++            let pieces = SAMPLE.pieces(len * MIB);
++            pieces.map(|(a, b)| (a / MIB, b / MIB)).collect()
++        };
++        assert_eq!(mib(4), [(0, 4)]);
++        assert_eq!(mib(6), [(0, 6)]);
++        assert_eq!(mib(8), [(0, 4), (4, 8)]);
++        assert_eq!(mib(20), [(0, 4), (16, 20)]);
++        assert_eq!(mib(35), [(0, 4), (31, 35)]);
++        assert_eq!(mib(36), [(0, 4), (32, 36)]);
++        assert_eq!(mib(39), [(0, 4), (32, 39)]);
++        assert_eq!(mib(100), [(0, 4), (32, 36), (64, 68), (96, 100)]);
++        assert_eq!(mib(110), [(0, 4), (32, 36), (64, 68), (96, 100), (106, 110)]);
++        assert_eq!(SAMPLE.pieces(100).collect::<Vec<_>>(), [(0, 100)]);
++        assert_eq!(SAMPLE.pieces(0).count(), 0);
++        assert_eq!(SAMPLE.bytes(1 << 30), 33 * 4 * MIB);
++        assert_eq!(SAMPLE.bytes(5000), 5000);
++        // An end that is not on a sector boundary: the last piece starts on one.
++        let last = SAMPLE.pieces(20 * MIB + 100).last().unwrap();
++        assert_eq!(last, (16 * MIB, 20 * MIB + 100));
++    }
++
++    #[test]
++    fn sampled_pieces_are_whole_places_on_the_disk() {
++        let mut res = ReadResult::default();
++        // A large extent, a hole, three small ones in a row, a large one.
++        let layout = extents(&[
++            (40 * MIB, true),
++            (10 * MIB, false),
++            (3 * MIB, true),
++            (2 * MIB, true),
++            (3 * MIB, true),
++            (5 * MIB, true),
++        ]);
++        let segs = sample_segments(&layout, 63 * MIB, SAMPLE, &mut res);
++        let got: Vec<(u64, u64, u64)> = res
++            .extents
++            .iter()
++            .map(|e| {
++                let place = e.physical.unwrap();
++                (e.offset / MIB, e.bytes / MIB, (place >> 30) * 1000 + (place % (1 << 30)) / MIB)
++            })
++            .collect();
++        assert_eq!(
++            got,
++            [
++                (0, 4, 1000),
++                (32, 4, 1032),
++                (36, 4, 1036),
++                // The row of small ones: its first and its last 4 MiB.
++                (50, 3, 3000),
++                (53, 1, 4000),
++                (54, 1, 4001),
++                (55, 3, 5000),
++                (58, 5, 6000),
++            ]
++        );
++        assert_eq!(segs.len(), res.extents.len());
++        assert!(segs.windows(2).all(|w| w[0].offset + w[0].len <= w[1].offset));
++
++        // The pieces stand for all of the file on the disk, each for what is near it.
++        res.extents[1].slow = true;
++        let got: Vec<(u64, u64, bool)> = places(&layout, &res.extents, false)
++            .iter()
++            .map(|p| {
++                let at = (p.physical >> 30) * 1000 + (p.physical % (1 << 30)) / MIB;
++                (at, p.bytes / MIB, p.slow)
++            })
++            .collect();
++        assert_eq!(
++            got,
++            [
++                (1000, 18, false),
++                (1018, 18, true),
++                (1036, 4, false),
++                (3000, 3, false),
++                (4000, 1, false),
++                (4001, 1, false),
++                (5000, 3, false),
++                (6000, 5, false),
++            ]
++        );
++        res.source = Some(ReadSource {
++            id: (0, 0),
++            size: 63 * MIB,
++            layout,
++        });
++        assert_eq!(res.slow_bytes(), 18 * MIB);
++    }
++
++    #[test]
++    fn a_file_slow_enough_is_read_no_further() {
++        let path = std::env::temp_dir().join(format!("ssd-reader-cut-{}.dat", std::process::id()));
++        let size = 100 * MIB;
++        std::fs::File::create(&path).unwrap().set_len(size).unwrap();
++        let mut file = crate::sys::open_direct(&path).unwrap();
++        file.cached = false;
++        // No disk is this fast: every piece is slow.
++        let opt = |enough| ReadOptions {
++            threshold_mbps: 1e9,
++            allowance_ms: 0.0,
++            sample: Some(Sample { enough, ..SAMPLE }),
++            ..Default::default()
++        };
++        let mut queue = IoQueue::new(4, 1 << 20);
++        let layout = extents(&[(size, true)]);
++        let ctl = Control::new(None);
++        let read = |queue: &mut IoQueue, opt: &ReadOptions| {
++            read_file(queue, &file, size, &layout, true, false, opt, &ctl).unwrap()
++        };
++        let res = read(&mut queue, &opt(Some((2, Duration::ZERO))));
++        assert_eq!((res.cut, res.extents.len(), res.disk_bytes), (true, 2, 8 * MIB));
++        res.complete_read(size).unwrap();
++        assert!(res.is_slow());
++        assert_eq!(res.slow_bytes(), size, "the rest of the file counts too");
++        // Slow, but not for long: all pieces are read.
++        let res = read(&mut queue, &opt(Some((2, Duration::from_secs(3600)))));
++        assert_eq!((res.cut, res.extents.len()), (false, 4));
++        // Nothing is left out: decided as early, but read to the end.
++        let mut whole = opt(Some((2, Duration::ZERO)));
++        whole.sample = whole.sample.map(|s| Sample { every: s.piece, ..s });
++        let all = read(&mut queue, &whole);
++        assert_eq!((all.cut, all.extents.len(), all.disk_bytes), (true, 25, size));
++        all.complete_read(size).unwrap();
++        assert_eq!(all.slow_bytes(), size);
++        // Only some of its pieces, in rising order.
++        whole.only = Some(vec![8 * MIB, 40 * MIB]);
++        let two = read(&mut queue, &whole);
++        assert_eq!((two.extents.len(), two.disk_bytes), (2, 8 * MIB));
++
++        // With a hash all is read, and the pieces are timed alone.
++        let hashed = {
++            let opt = opt(Some((2, Duration::ZERO)));
++            read_file(&mut queue, &file, size, &layout, true, true, &opt, &ctl).unwrap()
++        };
++        assert_eq!((hashed.cut, hashed.extents.len()), (false, 25));
++        assert_eq!((hashed.disk_bytes, hashed.file_bytes), (size, size));
++        let zeroes: [u8; 32] = Sha256::digest(vec![0u8; size as usize]).into();
++        assert_eq!(hashed.sha256, Some(zeroes));
++        let stop = Control::new(None);
++        stop.request_stop();
++        let stopping = ReadOptions {
++            interrupt: true,
++            ..opt(None)
++        };
++        let e = read_file(&mut queue, &file, size, &layout, true, true, &stopping, &stop);
++        assert_eq!(e.unwrap_err().kind(), io::ErrorKind::Interrupted);
++
++        // The second read of two of them, and what is kept of both.
++        let mut first = res;
++        let two = ReadOptions {
++            only: Some(vec![32 * MIB, 96 * MIB]),
++            ..opt(None)
++        };
++        let again = read(&mut queue, &two);
++        again.complete_read(size).unwrap();
++        let offsets: Vec<u64> = again.extents.iter().map(|e| e.offset / MIB).collect();
++        assert_eq!((offsets, again.disk_bytes), (vec![32, 96], 8 * MIB));
++        for (e, secs) in first.extents.iter_mut().zip([0.01, 9.0, 0.01, 9.0]) {
++            e.secs = secs;
++        }
++        let mut again = again;
++        again.extents[0].secs = 0.01;
++        again.extents[1].secs = 10.0;
++        first.keep_faster_pieces(&again, &ReadOptions::default());
++        let slow: Vec<bool> = first.extents.iter().map(|e| e.slow).collect();
++        assert_eq!(slow, [false, false, false, true]);
++        assert_eq!(first.extents[3].secs, 9.0);
++        std::fs::remove_file(path).unwrap();
++    }
++
++    #[test]
++    fn a_compressed_file_is_read_at_its_places_on_the_volume() {
++        // Units of 64 KiB: the second right after the first, the third after a gap, the fourth
++        // elsewhere.
++        const KIB: u64 = 1024;
++        let unit = |i: u64, data: u64, physical: u64| {
++            [
++                crate::common::Extent {
++                    logical: i * 64 * KIB,
++                    len: data,
++                    physical: Some(physical),
++                },
++                crate::common::Extent {
++                    logical: i * 64 * KIB + data,
++                    len: 64 * KIB - data,
++                    physical: None,
++                },
++            ]
++        };
++        let file = Layout {
++            known: true,
++            compressed: true,
++            extents: [
++                unit(0, 32 * KIB, 100 * KIB),
++                unit(1, 12 * KIB, 132 * KIB),
++                unit(2, 4 * KIB, 160 * KIB),
++                unit(3, 8 * KIB, 40 * KIB),
++            ]
++            .concat(),
++            ..Default::default()
++        };
++        let (layout, size) = file.of_volume();
++        assert_eq!(size, 72 * KIB);
++        let row = |l: &Layout| -> Vec<(u64, u64, u64)> {
++            let kib = |x: &crate::common::Extent| {
++                (x.logical / KIB, x.len / KIB, x.physical.unwrap() / KIB)
++            };
++            l.extents.iter().map(kib).collect()
++        };
++        assert_eq!(
++            row(&layout),
++            [(0, 32, 100), (32, 12, 132), (60, 4, 160), (64, 8, 40)]
++        );
++        assert_eq!(row(&layout.runs()), [(0, 64, 100), (64, 8, 40)]);
++        assert_eq!(Layout::default().of_volume().1, 0);
++
++        // A file stands for the volume: shorter than the places, so a read elsewhere is seen.
++        let path = std::env::temp_dir().join(format!("ssd-reader-vol-{}.dat", std::process::id()));
++        let disk: Vec<u8> = (0..164 * KIB).map(|i| (i / 4096) as u8).collect();
++        std::fs::write(&path, &disk).unwrap();
++        let mut volume = crate::sys::open_direct(&path).unwrap();
++        volume.cached = false;
++        let opt = ReadOptions {
++            chunk: 4096,
++            qd: 2,
++            ..Default::default()
++        };
++        let mut queue = IoQueue::new(opt.qd, opt.chunk);
++        let ctl = Control::new(None);
++        let mut read = |layout: &Layout, measure: bool, hash: bool| {
++            read_file(&mut queue, &volume, size, layout, measure, hash, &opt, &ctl)
++        };
++        let res = read(&layout, true, false).unwrap();
++        assert_eq!((res.disk_bytes, res.extents.len()), (size, 2));
++        // The caller knows the size of the file, not of its data.
++        res.complete_read(256 * KIB).unwrap();
++        // The gap is read, but it is no place of the file.
++        let on_map: u64 = places(&layout, &res.extents, false).iter().map(|p| p.bytes).sum();
++        assert_eq!(on_map, 56 * KIB);
++        let mut past = layout.clone();
++        past.extents[3].physical = Some(160 * KIB);
++        assert!(read(&past, true, false).unwrap().complete_read(256 * KIB).is_err());
++        // The hash is of the data in the order of the file, wherever it lies.
++        let hashed = read(&layout, true, true).unwrap();
++        let mut h = Sha256::new();
++        for (from, len) in [(100, 32), (132, 12), (160, 4), (40, 8)] {
++            h.update(&disk[(from * KIB) as usize..((from + len) * KIB) as usize]);
++        }
++        assert_eq!(hashed.sha256, Some(h.finalize().into()));
++        assert!(read(&layout, false, false).is_err(), "only a measured read");
++        std::fs::remove_file(path).unwrap();
++    }
++
++    #[test]
++    fn a_sampled_read_is_complete_and_a_hash_reads_all() {
++        use std::io::Write;
++        let path =
++            std::env::temp_dir().join(format!("ssd-reader-sample-{}.dat", std::process::id()));
++        let size = 300_000u64;
++        std::fs::File::create(&path)
++            .unwrap()
++            .write_all(&vec![7; size as usize])
++            .unwrap();
++        let opt = ReadOptions {
++            chunk: 4096,
++            qd: 2,
++            sample: Some(Sample {
++                piece: 8192,
++                every: 65536,
++                enough: None,
++            }),
++            ..Default::default()
++        };
++        let mut file = crate::sys::open_direct(&path).unwrap();
++        file.cached = false;
++        let mut queue = IoQueue::new(opt.qd, opt.chunk);
++        let layout = extents(&[(align_up(size), true)]);
++        let ctl = Control::new(None);
++        let mut read = |hash: bool, size: u64| {
++            read_file(&mut queue, &file, size, &layout, true, hash, &opt, &ctl).unwrap()
++        };
++        let res = read(false, size);
++        // 0, 64, 128, 192, 256 KiB and the end, which the file fills in part.
++        assert_eq!(res.extents.len(), 6);
++        assert_eq!(res.disk_bytes, 5 * 8192 + size - 294_912);
++        res.complete_read(size).unwrap();
++        // The file changed its size under the scan: not complete.
++        assert!(read(false, size + 5000).complete_read(size + 5000).is_err());
++        let whole = read(true, size);
++        assert_eq!((whole.extents.len(), whole.disk_bytes), (37, size));
++        std::fs::remove_file(path).unwrap();
++    }
++
+     #[test]
+     fn cached_reads_hash_data_without_disk_measurements() {
+         use std::io::Write;
+@@ -563,6 +1211,100 @@ mod tests {
+         std::fs::remove_file(path).unwrap();
+     }
+ 
++    #[test]
++    fn measured_reads_tell_the_disk_observer_where_they_read() {
++        use crate::common::Extent;
++        use crate::control::DiskEvent;
++        use std::io::Write;
++        use std::sync::{Arc, Mutex};
++        let path = std::env::temp_dir().join(format!(
++            "ssd-reader-observer-{}.dat",
++            std::process::id()
++        ));
++        let bytes = vec![3u8; 12288];
++        let mut writer = std::fs::File::create(&path).unwrap();
++        writer.write_all(&bytes).unwrap();
++        writer.sync_all().unwrap();
++        drop(writer);
++        let layout = Layout {
++            known: true,
++            extents: vec![
++                Extent {
++                    logical: 0,
++                    len: 8192,
++                    physical: Some(1 << 20),
++                },
++                Extent {
++                    logical: 8192,
++                    len: 4096,
++                    physical: Some(5 << 20),
++                },
++            ],
++            ..Default::default()
++        };
++        let opt = ReadOptions {
++            chunk: 4096,
++            qd: 2,
++            ..Default::default()
++        };
++        type Places = Vec<(Option<u64>, u64)>;
++        for cached in [false, true] {
++            let ctl = Control::new(None);
++            let seen: Arc<Mutex<Vec<(String, Places)>>> = Arc::default();
++            let sink = seen.clone();
++            ctl.set_disk_observer(Arc::new(move |e| {
++                let entry = match e {
++                    DiskEvent::ReadStarted { stage, layout } => (
++                        format!("start {}", stage.as_str()),
++                        layout.extents.iter().map(|x| (x.physical, x.len)).collect(),
++                    ),
++                    DiskEvent::Read { stage, extents, .. } => (
++                        format!("read {}", stage.as_str()),
++                        extents.iter().map(|x| (x.physical, x.bytes)).collect(),
++                    ),
++                    DiskEvent::Arrived { bytes } => ("arrived".into(), vec![(None, *bytes)]),
++                    _ => ("other".into(), vec![]),
++                };
++                sink.lock().unwrap().push(entry);
++            }));
++            ctl.set_stage(crate::control::Stage::Read);
++            let mut file = crate::sys::open_direct(&path).unwrap();
++            file.cached |= cached;
++            let mut queue = IoQueue::new(opt.qd, opt.chunk);
++            let res = read_file(
++                &mut queue,
++                &file,
++                bytes.len() as u64,
++                &layout,
++                true,
++                false,
++                &opt,
++                &ctl,
++            )
++            .unwrap();
++            let seen = seen.lock().unwrap().clone();
++            if file.cached {
++                // An unmeasured read says nothing about places on the disk.
++                assert!(seen.is_empty(), "{seen:?}");
++                continue;
++            }
++            let places = vec![(Some(1 << 20), 8192), (Some(5 << 20), 4096)];
++            // Every byte is reported once as it arrives, in pieces of any size.
++            let arrived = seen.iter().filter(|e| e.0 == "arrived");
++            assert_eq!(arrived.map(|e| e.1[0].1).sum::<u64>(), 12288);
++            let seen: Vec<_> = seen.into_iter().filter(|e| e.0 != "arrived").collect();
++            assert_eq!(
++                seen,
++                vec![
++                    ("start read".to_string(), places.clone()),
++                    ("read read".to_string(), places)
++                ]
++            );
++            assert_eq!(res.extents.len(), 2);
++        }
++        std::fs::remove_file(path).unwrap();
++    }
++
+     #[test]
+     fn file_byte_count_includes_holes_without_alignment_padding() {
+         use crate::common::Extent;
+diff --git a/src/refresh/file.rs b/src/refresh/file.rs
+index 39401f7d562eaf4d8223763c6d75a3b73bdab6c0..0e9b88f4b2e1790f616a57d4d72668f3d0da7ea2 100644
+--- a/src/refresh/file.rs
++++ b/src/refresh/file.rs
+@@ -1,8 +1,8 @@
+ //! Per-file checks and moves. Mocks use the same operation order as the system adapter.
+ use super::{in_control_group, RefreshOptions, Row, Run};
+ use crate::common::{hex, Kind, Layout, Meta};
+-use crate::control::Control;
+-use crate::reader::{read_file_confirmed, ReadOptions, ReadResult};
++use crate::control::{Control, DiskEvent};
++use crate::reader::{read_file, read_file_confirmed, ReadOptions, ReadResult};
+ use crate::sys::ReadHandle;
+ use crate::sys::{self, MoveStats, Relocator};
+ use std::io;
+@@ -23,7 +23,15 @@ trait FileOps {
+         meta: &Meta,
+         layout: &Layout,
+     ) -> io::Result<(ReadResult, bool)>;
++    /// Own Backup: which kinds of files are moved.
++    fn movable(&self, kind: Kind) -> bool {
++        kind.movable()
++    }
+     fn can_move(&self) -> bool;
++    /// Own Backup: whether a move may open the file as it needs to.
++    fn move_access(&mut self, _path: &Path) -> io::Result<()> {
++        Ok(())
++    }
+     fn relocate(
+         &mut self,
+         path: &Path,
+@@ -40,6 +48,8 @@ struct SystemOps<'a> {
+     read: &'a ReadOptions,
+     ctl: &'a Control,
+     block: u64,
++    once: bool,
++    volume: Option<&'a ReadHandle>,
+ }
+ 
+ impl FileOps for SystemOps<'_> {
+@@ -77,14 +87,38 @@ impl FileOps for SystemOps<'_> {
+         meta: &Meta,
+         layout: &Layout,
+     ) -> io::Result<(ReadResult, bool)> {
++        // Own Backup: of a compressed file the packed data, from the volume. Windows reads such a
++        // file through its cache, also unbuffered; that would show the data from before the move.
++        let packed;
++        let (file, size, layout) = match self.volume {
++            Some(volume) if meta.compressed => {
++                packed = layout.of_volume();
++                (volume, packed.1, &packed.0)
++            }
++            _ => (file, meta.size, layout),
++        };
+         sys::set_read_priority(self.q, file, self.read.measure_priority);
++        if self.once {
++            let res = read_file(
++                self.q, file, size, layout, true, true, self.read, self.ctl,
++            )?;
++            let slow = res.is_slow();
++            return Ok((res, slow));
++        }
+         read_file_confirmed(
+-            self.q, file, meta.size, layout, true, true, self.read, self.ctl,
++            self.q, file, size, layout, true, true, self.read, self.ctl,
+         )
+     }
++    fn movable(&self, kind: Kind) -> bool {
++        kind.movable() || kind == Kind::Compressed && self.volume.is_some()
++    }
+     fn can_move(&self) -> bool {
+         self.reloc.is_some()
+     }
++    #[cfg(target_os = "linux")]
++    fn move_access(&mut self, path: &Path) -> io::Result<()> {
++        sys::move_access(path)
++    }
+     fn relocate(
+         &mut self,
+         path: &Path,
+@@ -112,6 +146,8 @@ pub(super) fn process(
+         read: &run.o.read,
+         ctl: &run.ctl,
+         block: run.vol_block,
++        once: run.o.once,
++        volume: run.volume.as_ref(),
+     };
+     process_file(&mut ops, run.o, path, row, &run.ctl, log)
+ }
+@@ -228,7 +264,7 @@ fn process_file<O: FileOps>(
+         }
+     };
+     let kind = Kind::classify(&m1, &l1);
+-    if !kind.movable() {
++    if !ops.movable(kind) {
+         skip(row, "SKIP_KIND", kind.name());
+         return Ok(());
+     }
+@@ -236,6 +272,22 @@ fn process_file<O: FileOps>(
+     if !check_writers(ops, path, row) {
+         return Ok(());
+     }
++    // Own Backup: on Linux a move opens the file for writing. A program that runs now, or a file
++    // that nobody may write, is left out here and not after a read of minutes.
++    if ops.can_move() {
++        if let Err(e) = ops.move_access(path) {
++            let status = match e.kind() {
++                io::ErrorKind::ExecutableFileBusy => "SKIP_BUSY",
++                _ => "SKIP_FLUSH",
++            };
++            skip(
++                row,
++                status,
++                format!("Cannot open the file for a move: {e}"),
++            );
++            return Ok(());
++        }
++    }
+ 
+     // Check the flush handle before it can write cached data to a path replacement.
+     {
+@@ -272,7 +324,14 @@ fn process_file<O: FileOps>(
+     if !checked_meta(ops, &data, &m1, row) || !checked_meta(ops, &mf, &m1, row) {
+         return Ok(());
+     }
+-    let (pre, first_slow) = ops.read(&data, &m1, &l1)?;
++    let (pre, first_slow) = match ops.read(&data, &m1, &l1) {
++        // Own Backup: `ReadOptions::interrupt`.
++        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
++            skip(row, "SKIP_STOPPED", "The run stopped before the move.");
++            return Ok(());
++        }
++        read => read?,
++    };
+     if pre.cached {
+         skip(
+             row,
+@@ -284,8 +343,8 @@ fn process_file<O: FileOps>(
+     row.before_mbps = pre.mbps();
+     row.before_slow = pre.is_slow();
+     row.before_first_slow = first_slow;
+-    row.sha_before = pre.sha256.map(|h| hex(&h)).unwrap_or_default();
+-    if pre.short_read || pre.sha256.is_none() || pre.file_bytes != m1.size {
++    row.sha_before = sha_text(&pre, &m1);
++    if pre.sha256.is_none() || pre.complete_read(m1.size).is_err() {
+         skip(
+             row,
+             "SKIP_INCOMPLETE",
+@@ -297,6 +356,30 @@ fn process_file<O: FileOps>(
+         return Ok(());
+     }
+     row.meta_key = m1.key();
++    // Own Backup: the last run stopped in this file before it could compare. No program wrote it
++    // since, so it must have the data of before that move.
++    let mut moved_earlier = false;
++    if let Some(earlier) = row.earlier.take().filter(|e| e.meta_key == row.meta_key) {
++        if earlier.sha != row.sha_before {
++            row.status = "MISMATCH".into();
++            row.detail = format!(
++                "The SHA-256 before the move in an earlier run was {}. Keep the files and log.",
++                earlier.sha
++            );
++            return Ok(());
++        }
++        moved_earlier = !pre.is_slow();
++        if moved_earlier {
++            row.after_mbps = std::mem::replace(&mut row.before_mbps, earlier.mbps);
++            row.before_slow = true;
++            row.sha_after = row.sha_before.clone();
++        }
++    }
++    if moved_earlier {
++        row.status = "OK".into();
++        row.detail = "Moved in an earlier run. The data is the same.".into();
++        return Ok(());
++    }
+     if !o.force && !pre.is_slow() {
+         skip(row, "SKIP_FAST", "The file is not slow now.");
+         return Ok(());
+@@ -328,7 +411,7 @@ fn process_file<O: FileOps>(
+         }
+     }
+     let move_layout = ops.layout(&mf, &m1)?;
+-    if !Kind::classify(&m1, &move_layout).movable() {
++    if !ops.movable(Kind::classify(&m1, &move_layout)) {
+         skip(
+             row,
+             "SKIP_CHANGED",
+@@ -350,12 +433,29 @@ fn process_file<O: FileOps>(
+     let mut complete = true;
+     match ops.relocate(path, &mf, &move_layout, &mut row.st, log) {
+         Ok(done) => complete = done,
++        // Own Backup: the file system does not move files of this kind.
++        Err(e) if e.kind() == io::ErrorKind::Unsupported && row.st.moved_bytes == 0 => {
++            skip(row, "SKIP_KIND", e.to_string());
++            return Ok(());
++        }
++        Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && row.st.moved_bytes == 0 => {
++            skip(row, "SKIP_BUSY", e.to_string());
++            return Ok(());
++        }
+         Err(e) => {
+             row.status = "MOVE_FAILED".into();
+             row.detail = e.to_string();
+         }
+     }
+-    if let Err(error) = finish_move(ops, path, row, &mf, &data, &m1, complete) {
++    let finished = finish_move(ops, path, row, &mf, &data, &m1, complete, &move_layout, ctl);
++    if let Err(error) = finished {
++        // Own Backup: stopped in the read after the move. The next run compares.
++        if error.kind() == io::ErrorKind::Interrupted {
++            row.status = "PARTIAL".into();
++            row.detail += "The run stopped before the check after the move.";
++            row.meta_key = m1.key();
++            return Ok(());
++        }
+         row.status = "VERIFY_FAILED".into();
+         row.meta_key.clear();
+         row.detail +=
+@@ -364,6 +464,17 @@ fn process_file<O: FileOps>(
+     Ok(())
+ }
+ 
++/// Own Backup: the SHA-256 for the log; of a compressed file it is one of its packed data.
++fn sha_text(read: &ReadResult, m: &Meta) -> String {
++    let packed = m.compressed && read.source.as_ref().is_some_and(|s| s.layout.on_volume);
++    let sha = read.sha256.map(|h| hex(&h)).unwrap_or_default();
++    match packed && !sha.is_empty() {
++        true => format!("packed:{sha}"),
++        false => sha,
++    }
++}
++
++#[allow(clippy::too_many_arguments)]
+ fn finish_move<O: FileOps>(
+     ops: &mut O,
+     path: &Path,
+@@ -372,16 +483,23 @@ fn finish_move<O: FileOps>(
+     data: &O::Handle,
+     m1: &Meta,
+     complete: bool,
++    before: &Layout,
++    ctl: &Control,
+ ) -> io::Result<()> {
+     let m2 = ops.meta(mf)?;
+     let l2 = ops.layout(mf, &m2)?;
++    // Own Backup: the disk map shows where the data left and where it went, also after a
++    // partial or failed move that moved some of it.
++    if row.st.moved_bytes > 0 {
++        ctl.disk_event(&DiskEvent::Moved { before, after: &l2 });
++    }
+     row.ext_after = l2.on_disk().count();
+     let (post, first_slow) = ops.read(data, &m2, &l2)?;
+     row.after_mbps = post.mbps();
+     row.after_slow = post.is_slow();
+     row.after_first_slow = first_slow;
+-    row.sha_after = post.sha256.map(|h| hex(&h)).unwrap_or_default();
+-    if post.short_read || post.sha256.is_none() || post.file_bytes != m2.size {
++    row.sha_after = sha_text(&post, &m2);
++    if post.sha256.is_none() || post.complete_read(m2.size).is_err() {
+         row.meta_key.clear();
+         row.status = "VERIFY_FAILED".into();
+         row.detail += "The read after the move is incomplete. Keep the files and log.";
+diff --git a/src/refresh/file_tests.rs b/src/refresh/file_tests.rs
+index 7de621401a2b347f5e283cbe4247f218fe552674..40d31ea39889fb4e8146a5a4cc649bc43fdc59a3 100644
+--- a/src/refresh/file_tests.rs
++++ b/src/refresh/file_tests.rs
+@@ -1,3 +1,4 @@
++use super::super::Earlier;
+ use super::*;
+ use crate::common::{Extent, Layout, Meta};
+ use crate::reader::ExtentTiming;
+@@ -63,6 +64,15 @@ enum Fault {
+     BaselineMetaError,
+     DataOpenError,
+     LayoutError,
++    /// A stop during the read before, or after, the move.
++    StopInRead,
++    StopInPostRead,
++    /// A move may not open the file: a program that runs, a protected file.
++    ProgramRuns,
++    Protected,
++    /// The file system moves nothing of this file.
++    MoveUnsupported,
++    MoveBusy,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -245,6 +255,11 @@ impl FileOps for Mock {
+         if self.fault == Fault::Stop {
+             self.ctl.request_stop();
+         }
++        if self.fault == Fault::StopInRead
++            || self.fault == Fault::StopInPostRead && self.reads > 1
++        {
++            return Err(io::Error::from(io::ErrorKind::Interrupted));
++        }
+         let post = self.reads > 1;
+         let missing_hash =
+             self.fault == Fault::MissingHash || (post && self.fault == Fault::PostMissingHash);
+@@ -264,6 +279,7 @@ impl FileOps for Mock {
+         let result = ReadResult {
+             cached: self.fault == Fault::Cached,
+             source: None,
++            cut: false,
+             file_bytes: if self.fault == Fault::PartialBaseline
+                 || (post && self.fault == Fault::PostPartial)
+             {
+@@ -288,6 +304,13 @@ impl FileOps for Mock {
+     fn can_move(&self) -> bool {
+         self.enabled
+     }
++    fn move_access(&mut self, _: &Path) -> io::Result<()> {
++        match self.fault {
++            Fault::ProgramRuns => Err(io::ErrorKind::ExecutableFileBusy.into()),
++            Fault::Protected => Err(io::ErrorKind::PermissionDenied.into()),
++            _ => Ok(()),
++        }
++    }
+     fn relocate(
+         &mut self,
+         _: &Path,
+@@ -298,6 +321,11 @@ impl FileOps for Mock {
+     ) -> io::Result<bool> {
+         assert_eq!(file.role, Role::Move);
+         self.moves += 1;
++        match self.fault {
++            Fault::MoveUnsupported => return Err(io::ErrorKind::Unsupported.into()),
++            Fault::MoveBusy => return Err(io::ErrorKind::ExecutableFileBusy.into()),
++            _ => {}
++        }
+         stats.moves += 1;
+         stats.moved_bytes += 8193;
+         if self.fault == Fault::MoveError {
+@@ -321,6 +349,8 @@ fn options() -> RefreshOptions {
+         max_chunk_mb: 16,
+         control_fraction: 0.0,
+         read: ReadOptions::default(),
++        once: false,
++        compressed: false,
+     }
+ }
+ 
+@@ -378,6 +408,7 @@ fn unsafe_baselines_never_call_move_even_with_force() {
+             (Fault::PartialBaseline, "SKIP_INCOMPLETE"),
+             (Fault::MissingHash, "SKIP_INCOMPLETE"),
+             (Fault::Stop, "SKIP_STOPPED"),
++            (Fault::StopInRead, "SKIP_STOPPED"),
+             (Fault::ReadError, "ERROR"),
+         ] {
+             let mut mock = Mock::new(fault, Control::new(None));
+@@ -402,6 +433,75 @@ fn unsafe_baselines_never_call_move_even_with_force() {
+     }
+ }
+ 
++#[test]
++fn a_file_that_a_move_may_not_open_is_left_before_the_long_read() {
++    for (fault, expected) in [
++        (Fault::ProgramRuns, "SKIP_BUSY"),
++        (Fault::Protected, "SKIP_FLUSH"),
++    ] {
++        let mut mock = Mock::new(fault, Control::new(None));
++        let row = execute(&mut mock, &options());
++        assert_eq!(row.status, expected, "{fault:?}: {}", row.detail);
++        assert_eq!((mock.reads, mock.moves), (0, 0), "{fault:?}");
++        // Without a move nobody asks.
++        let mut mock = Mock::new(fault, Control::new(None));
++        mock.enabled = false;
++        assert_eq!(execute(&mut mock, &options()).status, "DRYRUN");
++    }
++}
++
++#[test]
++fn a_file_that_the_file_system_does_not_move_is_no_failure() {
++    for (fault, expected) in [
++        (Fault::MoveUnsupported, "SKIP_KIND"),
++        (Fault::MoveBusy, "SKIP_BUSY"),
++    ] {
++        let mut mock = Mock::new(fault, Control::new(None));
++        let row = execute(&mut mock, &options());
++        assert_eq!(row.status, expected, "{fault:?}: {}", row.detail);
++        assert_eq!((row.st.moved_bytes, mock.reads), (0, 1), "{fault:?}");
++    }
++}
++
++#[test]
++fn a_stop_before_the_check_is_made_up_for_by_the_next_run() {
++    let mut mock = Mock::new(Fault::StopInPostRead, Control::new(None));
++    let first = execute(&mut mock, &options());
++    assert_eq!((first.status.as_str(), mock.moves), ("PARTIAL", 1));
++    assert!(!first.sha_before.is_empty() && !first.meta_key.is_empty());
++
++    // What the next run knows from the log, and what it finds.
++    let again = |sha: &str, key: &str, fast: bool| {
++        let mut mock = Mock::new(Fault::None, Control::new(None));
++        mock.fast = fast;
++        let mut row = Row {
++            earlier: Some(Earlier {
++                sha: sha.into(),
++                meta_key: key.into(),
++                mbps: 20.0,
++            }),
++            ..Default::default()
++        };
++        let ctl = mock.ctl.clone();
++        let path = Path::new("synthetic.dat");
++        process_file(&mut mock, &options(), path, &mut row, &ctl, &|_| {}).unwrap();
++        (row, mock.moves)
++    };
++    // The move was complete: the data is the same and fast now.
++    let (row, moves) = again(&first.sha_before, &first.meta_key, true);
++    assert_eq!((row.status.as_str(), moves), ("OK", 0));
++    assert_eq!((row.before_mbps, row.sha_after), (20.0, row.sha_before));
++    // It was not: moved again.
++    let (row, moves) = again(&first.sha_before, &first.meta_key, false);
++    assert_eq!((row.status.as_str(), moves), ("OK", 1));
++    // Other data, and nobody wrote it: found before anything is moved.
++    let (row, moves) = again("00ff", &first.meta_key, false);
++    assert_eq!((row.status.as_str(), moves), ("MISMATCH", 0));
++    // Somebody wrote it since: nothing to compare with.
++    let (row, moves) = again("00ff", "another", false);
++    assert_eq!((row.status.as_str(), moves), ("OK", 1));
++}
++
+ #[test]
+ fn stable_normal_and_sparse_files_use_the_checked_move_handle() {
+     for sparse in [false, true] {
+@@ -558,3 +658,40 @@ fn safety_skips_can_be_retried_with_resume() {
+         assert!(!crate::refresh::FINAL.contains(&status), "{status}");
+     }
+ }
++
++/// Own Backup: the disk map learns where moved data left and where it went, and nothing when
++/// no data moved.
++#[test]
++fn moves_tell_the_disk_observer_the_places_before_and_after() {
++    use crate::control::DiskEvent;
++    use std::sync::Mutex;
++    for (fault, fast, enabled, expected, events) in [
++        (Fault::None, false, true, "OK", 1),
++        (Fault::MoveError, false, true, "MOVE_FAILED", 1),
++        (Fault::PartialMove, false, true, "PARTIAL", 1),
++        (Fault::Busy, false, true, "SKIP_BUSY", 0),
++        (Fault::None, true, true, "SKIP_FAST", 0),
++        (Fault::None, false, false, "DRYRUN", 0),
++    ] {
++        type Places = Vec<Option<u64>>;
++        let ctl = Control::new(None);
++        let seen: Arc<Mutex<Vec<(Places, Places)>>> = Arc::default();
++        let sink = seen.clone();
++        ctl.set_disk_observer(Arc::new(move |e| {
++            if let DiskEvent::Moved { before, after } = e {
++                let places = |l: &Layout| l.extents.iter().map(|x| x.physical).collect();
++                sink.lock().unwrap().push((places(before), places(after)));
++            }
++        }));
++        let mut mock = Mock::new(fault, ctl);
++        mock.fast = fast;
++        mock.enabled = enabled;
++        let row = execute(&mut mock, &options());
++        assert_eq!(row.status, expected, "{fault:?}");
++        let seen = seen.lock().unwrap();
++        assert_eq!(seen.len(), events, "{fault:?} {expected}");
++        if events == 1 {
++            assert_eq!(seen[0], (vec![Some(16384)], vec![Some(16384)]));
++        }
++    }
++}
+diff --git a/src/refresh.rs b/src/refresh.rs
+index e966f3ac09c3350a1bb62e945c7a0d00d44a1a07..b56a69224dc6eb59ba929084ff350181ab48f1c4 100644
+--- a/src/refresh.rs
++++ b/src/refresh.rs
+@@ -7,13 +7,13 @@
+ //! programs on the same file correct.
+ 
+ use crate::common::{agree, count_of, fmt_bytes, fmt_count, path_rank, unix_now, Kind, Priority};
+-use crate::control::Control;
++use crate::control::{Control, DiskEvent};
+ use crate::csv::{self, CsvWriter};
+ use crate::outcome::{RefreshOutcome, RunStatus};
+ use crate::progress::{Phase, Progress};
+ use crate::reader::ReadOptions;
+ use crate::sys::{self, MoveStats, RelocOptions, Relocator};
+-use std::collections::HashSet;
++use std::collections::{HashMap, HashSet};
+ use std::io;
+ use std::path::{Path, PathBuf};
+ use std::sync::Arc;
+@@ -34,6 +34,22 @@ pub struct RefreshOptions {
+     /// Later, `verify` compares writing again with reading only.
+     pub control_fraction: f64,
+     pub read: ReadOptions,
++    /// Own Backup: do not repeat a slow read. The scan has decided, and on a slow disk the
++    /// second whole read of each file takes many hours. False = as upstream.
++    pub once: bool,
++    /// Own Backup: move files compressed by NTFS too (`FSCTL_MOVE_FILE` moves them like others).
++    /// Their data is read from the volume, as `ScanOptions::compressed` does, and the SHA-256 is
++    /// of the packed data (`packed:` in the log). False = as upstream.
++    pub compressed: bool,
++}
++
++/// Own Backup: what the log knows of a file whose move a stop cut short: the data then, to
++/// compare with the data now.
++#[derive(Clone, Debug)]
++struct Earlier {
++    sha: String,
++    meta_key: String,
++    mbps: f64,
+ }
+ 
+ pub use crate::report::REFRESH_HEADER as HEADER;
+@@ -77,7 +93,10 @@ pub fn run(o: &RefreshOptions, ctl: Arc<Control>) -> io::Result<RefreshOutcome>
+     let picked: Vec<(String, u64)> = crate::report::read_scan(&o.from)?
+         .into_iter()
+         .filter(|r| r.status == "OK" && (o.select_all || r.slow))
+-        .filter(|r| Kind::parse(&r.kind).is_some_and(Kind::movable))
++        .filter(|r| {
++            Kind::parse(&r.kind)
++                .is_some_and(|k| k.movable() || o.compressed && k == Kind::Compressed)
++        })
+         .map(|r| (r.path, r.size))
+         .collect();
+     ctl.message(&format!(
+@@ -145,6 +164,7 @@ pub fn run(o: &RefreshOptions, ctl: Arc<Control>) -> io::Result<RefreshOutcome>
+     }
+ 
+     let mut done = HashSet::new();
++    let mut earlier = HashMap::new();
+     // A log of an older version has fewer columns. --resume then writes only those columns,
+     // so that all rows have the same columns.
+     let mut width = HEADER.len();
+@@ -183,6 +203,15 @@ pub fn run(o: &RefreshOptions, ctl: Arc<Control>) -> io::Result<RefreshOutcome>
+         for r in crate::report::read_refresh(&o.out)? {
+             if FINAL.contains(&r["status"].as_str()) {
+                 done.insert(r["path"].clone());
++            } else if r["status"] == "PARTIAL" && !r["sha_before"].is_empty() {
++                earlier.insert(
++                    r["path"].clone(),
++                    Earlier {
++                        sha: r["sha_before"].clone(),
++                        meta_key: r.get("meta_key").cloned().unwrap_or_default(),
++                        mbps: r["before_mbps"].parse().unwrap_or(0.0),
++                    },
++                );
+             }
+         }
+         ctl.message(&format!(
+@@ -311,6 +340,11 @@ pub fn run(o: &RefreshOptions, ctl: Arc<Control>) -> io::Result<RefreshOutcome>
+             ctl: ctl.clone(),
+             reloc,
+             q: sys::IoQueue::new(o.read.qd, o.read.chunk),
++            volume: match o.compressed {
++                true => sys::open_volume_direct(&vol).ok(),
++                false => None,
++            },
++            earlier,
+         };
+         let mut w = CsvWriter::from_locked(locked_out, &HEADER[..width], o.resume)?;
+         let prog = Progress::new(
+@@ -429,7 +463,17 @@ fn process_files(
+             outcome.status = RunStatus::Stopped;
+             break;
+         }
++        // Own Backup: for the window, and the estimate of the time left.
++        ctl.disk_event(&DiskEvent::File {
++            path: Path::new(path),
++            bytes: *size,
++        });
++        ctl.disk_event(&DiskEvent::FileStarted {
++            bytes: Some(*size),
++            large: true,
++        });
+         let mut row = process(Path::new(path), &|m: &str| prog.log(m));
++        ctl.disk_event(&DiskEvent::FileDone { again: false });
+         let volume_lost = !matches!(
+             row.status.as_str(),
+             "OK" | "CHANGED" | "DRYRUN" | "CONTROL" | "MISMATCH" | "VERIFY_FAILED"
+@@ -517,10 +561,15 @@ struct Run<'a> {
+     ctl: Arc<Control>,
+     reloc: Option<Relocator>,
+     q: sys::IoQueue,
++    /// Own Backup: to read compressed files from. `None`: they are not moved.
++    volume: Option<sys::ReadHandle>,
++    earlier: HashMap<String, Earlier>,
+ }
+ 
+ #[derive(Default)]
+ struct Row {
++    /// Own Backup: an earlier run that a stop cut short in this file.
++    earlier: Option<Earlier>,
+     path: String,
+     size: u64,
+     status: String,
+@@ -585,6 +634,7 @@ impl Run<'_> {
+     fn process(&mut self, path: &Path, log: &dyn Fn(&str)) -> Row {
+         let mut row = Row {
+             path: path.to_string_lossy().into_owned(),
++            earlier: self.earlier.get(&*path.to_string_lossy()).cloned(),
+             ..Default::default()
+         };
+         if let Err(e) = self.process_inner(path, &mut row, log) {
+diff --git a/src/scan.rs b/src/scan.rs
+index a4ccfffdbf7e23bf3df0d332bb64e5f08ded047e..cd6d60271359948c54f2cab3d0ea2dff86c8192a 100644
+--- a/src/scan.rs
++++ b/src/scan.rs
+@@ -10,8 +10,10 @@
+ //!    `after_wait` and read the slow files one more time. Some SSDs make data fast again
+ //!    soon after a slow read. Round 3 records this. It does not change `slow`.
+ 
+-use crate::common::{agree, count_of, fmt_bytes, fmt_count, hex, Kind, VolumeInfo};
+-use crate::control::{Control, ProgressUpdate, Stage};
++use crate::common::{
++    agree, count_of, fmt_bytes, fmt_count, hex, Kind, Layout, Meta, Unmeasured, VolumeInfo,
++};
++use crate::control::{Control, DiskEvent, ProgressUpdate, ReadPlan, Stage};
+ use crate::csv::CsvWriter;
+ use crate::outcome::{RunStatus, ScanOutcome};
+ use crate::progress::{Phase, Progress};
+@@ -34,8 +36,29 @@ pub struct ScanOptions {
+     pub read: ReadOptions,
+     /// Step 3, round 3: the wait before the last read of the slow files. Zero = no round 3.
+     pub after_wait: Duration,
++    /// Own Backup: in step 2 the large files start this much earlier than the small ones. The
++    /// speed of the disk without other reads is then known from the start, which the estimate
++    /// of the time left needs. Zero = all start together, as upstream.
++    pub large_lead: Duration,
++    /// Own Backup: step 2 reads the files in a mixed order, not folder after folder. An SSD
++    /// does not mind, and the files read so far are then a fair sample of all of them: the time
++    /// per file can differ a hundred times between folders. False = the order of step 1, as
++    /// upstream.
++    pub mixed_order: bool,
++    /// Own Backup: measure compressed files too, by reading their places on the disk from the
++    /// volume (NTFS; administrator rights are needed). False, or no access to the volume: they
++    /// are skipped, as upstream.
++    pub compressed: bool,
++    /// Own Backup: do not read the slow files again and again. A file of which enough is slow
++    /// (`Sample::enough`) is slow at once; step 3 has one round, without waits, and reads only
++    /// the slow pieces of the other files on the check list. On a slow disk the rounds of
++    /// upstream took longer than step 2. False = as upstream.
++    pub once: bool,
+ }
+ 
++/// Own Backup: a file that step 1 found, its size, and why it will not be measured.
++type Found = (PathBuf, u64, Option<Unmeasured>);
++
+ /// The default wait before round 3 of step 3.
+ pub const DEFAULT_AFTER_WAIT: Duration = Duration::from_secs(60);
+ 
+@@ -54,26 +77,41 @@ pub fn enumerate(root: &Path) -> Vec<(PathBuf, u64)> {
+         &AtomicU64::new(0),
+         &Control::new(None),
+     )
++    .into_iter()
++    .map(|(path, size, _)| (path, size))
++    .collect()
+ }
+ 
+ /// The same as `enumerate`. It also updates `count` and `bytes` for a progress line, and honors pause/stop.
+-pub fn enumerate_counted(
++fn enumerate_counted(
+     root: &Path,
+     count: &AtomicU64,
+     bytes: &AtomicU64,
+     ctl: &Control,
+-) -> Vec<(PathBuf, u64)> {
++) -> Vec<Found> {
+     let mut out = Vec::new();
+     let Ok(md) = std::fs::symlink_metadata(root) else {
+         return out;
+     };
+     if md.is_file() {
+-        out.push((root.to_path_buf(), md.len()));
++        out.push((root.to_path_buf(), md.len(), sys::unmeasured(&md)));
+         return out;
+     }
+-    let dev = sys::dev_of(&md);
+-    let mut stack = vec![root.to_path_buf()];
+-    while let Some(dir) = stack.pop() {
++    // Own Backup: on btrfs each subvolume has a device number. Each is walked once.
++    #[cfg(target_os = "linux")]
++    let mut devs: HashSet<Option<u64>> = HashSet::from([sys::dev_of(&md)]);
++    let mut stack = vec![(root.to_path_buf(), sys::dev_of(&md))];
++    #[cfg(target_os = "linux")]
++    let mut roots = sys::more_roots(root).into_iter();
++    loop {
++        #[cfg(target_os = "linux")]
++        if stack.is_empty() {
++            stack.extend(roots.by_ref().find_map(|p| {
++                let dev = sys::dev_of(&std::fs::symlink_metadata(&p).ok()?);
++                devs.insert(dev).then_some((p, dev))
++            }));
++        }
++        let Some((dir, dev)) = stack.pop() else { break };
+         if ctl.stopped() {
+             break;
+         }
+@@ -92,13 +130,18 @@ pub fn enumerate_counted(
+             let Ok(m) = ent.metadata() else { continue };
+             let p = ent.path();
+             if m.is_dir() {
+-                if !sys::is_reparse_dir(&m) && (dev.is_none() || sys::dev_of(&m) == dev) {
+-                    subdirs.push(p);
++                let of = sys::dev_of(&m);
++                #[cfg(target_os = "linux")]
++                let enter = of != dev && sys::enter(root, &p) && devs.insert(of);
++                #[cfg(not(target_os = "linux"))]
++                let enter = false;
++                if !sys::is_reparse_dir(&m) && (dev.is_none() || of == dev || enter) {
++                    subdirs.push((p, of));
+                 }
+             } else if m.is_file() {
+                 count.fetch_add(1, Ordering::Relaxed);
+                 bytes.fetch_add(m.len(), Ordering::Relaxed);
+-                out.push((p, m.len()));
++                out.push((p, m.len(), sys::unmeasured(&m)));
+             }
+         }
+         subdirs.sort();
+@@ -108,7 +151,7 @@ pub fn enumerate_counted(
+ }
+ 
+ /// Step 1, with a counter of the files that it found.
+-fn enumerate_with_progress(root: &Path, ctl: &Arc<Control>) -> Vec<(PathBuf, u64)> {
++fn enumerate_with_progress(root: &Path, ctl: &Arc<Control>) -> Vec<Found> {
+     let start = Instant::now();
+     let progress = Progress::new(Phase::Find, 0, 0, ctl.clone());
+     let files = enumerate_counted(root, progress.file_counter(), progress.byte_counter(), ctl);
+@@ -213,10 +256,28 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+             ..Default::default()
+         });
+     }
+-    let files: Vec<_> = found
++    let mut files: Vec<_> = found
+         .into_iter()
+-        .filter(|(p, _)| !done.contains(&p.to_string_lossy().into_owned()))
++        .filter(|(p, _, _)| !done.contains(&p.to_string_lossy().into_owned()))
+         .collect();
++    let volume = match o.compressed.then(|| sys::open_volume_direct(&vol)) {
++        Some(Ok(volume)) => {
++            // To be read like the others, from the volume. Their size on the disk is not known
++            // yet: the plan counts that of the file.
++            for f in files.iter_mut().filter(|f| f.2 == Some(Unmeasured::Compressed)) {
++                f.2 = None;
++            }
++            Some(volume)
++        }
++        Some(Err(e)) => {
++            ctl.message(&format!(
++                "  Compressed files are not measured: the volume cannot be read ({e})."
++            ));
++            None
++        }
++        None => None,
++    };
++    let volume = volume.as_ref();
+     let total: u64 = files.iter().map(|f| f.1).sum();
+     ctl.message(&format!(
+         "  Files to read: {}, {}.",
+@@ -281,10 +342,40 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+     // Thus a large file gets the full bandwidth, and other large files do not change its time.
+     // Small files need little bandwidth, so the other lanes read them at the same time. When
+     // there are no more large files, the large-file lane also reads small files.
+-    let (large, small): (Vec<usize>, Vec<usize>) =
++    let (mut large, mut small): (Vec<usize>, Vec<usize>) =
+         (0..files.len()).partition(|&i| files[i].1 >= LARGE_FILE);
++    if o.mixed_order {
++        mix(&mut large);
++        mix(&mut small);
++    }
+     let next_large = AtomicUsize::new(0);
+     let next_small = AtomicUsize::new(0);
++    // Own Backup: the work ahead, for the estimate of the time left.
++    let mut plan = ReadPlan {
++        lanes: parallel,
++        ..Default::default()
++    };
++    for (_, size, unmeasured) in &files {
++        match unmeasured {
++            None => plan.read(to_read(*size, o), *size >= LARGE_FILE),
++            Some(why) => {
++                plan.unmeasured_files += 1;
++                if *why == Unmeasured::Compressed {
++                    plan.compressed_files += 1;
++                    plan.compressed_bytes += size;
++                }
++            }
++        }
++    }
++    ctl.disk_event(&DiskEvent::Planned {
++        stage: Stage::Read,
++        plan,
++    });
++    let lead = if plan.large_files > 0 && parallel > 1 {
++        o.large_lead
++    } else {
++        Duration::ZERO
++    };
+     let (tx, rx) = mpsc::channel::<(Row, Option<ReadResult>)>();
+     std::thread::scope(|s| {
+         for lane in 0..parallel {
+@@ -293,6 +384,14 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+             let (large, small, next_large, next_small) = (&large, &small, &next_large, &next_small);
+             s.spawn(move || {
+                 let mut q = sys::IoQueue::new(o.read.qd, o.read.chunk);
++                // Own Backup: see `ScanOptions::large_lead`. No large files left: no wait.
++                while lane != 0
++                    && step2.elapsed() < lead
++                    && next_large.load(Ordering::Relaxed) <= large.len()
++                    && !ctl.stopped()
++                {
++                    std::thread::sleep(Duration::from_millis(20));
++                }
+                 loop {
+                     if ctl.stopped() {
+                         break;
+@@ -306,7 +405,16 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+                         small.get(next_small.fetch_add(1, Ordering::Relaxed))
+                     };
+                     let Some(&i) = pick else { break };
+-                    let (row, first) = scan_one(&files[i].0, vol, o, first_pass, &mut q, seen, ctl);
++                    let (path, size, unmeasured) = &files[i];
++                    ctl.disk_event(&DiskEvent::File { path, bytes: *size });
++                    ctl.disk_event(&DiskEvent::FileStarted {
++                        bytes: unmeasured.is_none().then(|| to_read(*size, o)),
++                        large: *size >= LARGE_FILE,
++                    });
++                    let (row, first) = scan_one(path, vol, volume, o, first_pass, &mut q, seen, ctl);
++                    ctl.disk_event(&DiskEvent::FileDone {
++                        again: row.status == "DUP_LINK",
++                    });
+                     if ctl.stopped() && row.status == "ERROR" {
+                         break; // stopped during this file: no row, so --resume reads it again
+                     }
+@@ -329,6 +437,9 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+                     if row.status == "ERROR" {
+                         prog.add_error();
+                     }
++                    if row.slow {
++                        prog.add_slow();
++                    }
+                     if let Err(e) = w.scan_row(row.values(width)) {
+                         write_err.get_or_insert(e);
+                         ctl.request_stop();
+@@ -363,7 +474,8 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+             ctl.paragraph(
+                 2,
+                 &format!(
+-                    "The scan reads each file again, one at a time, at {} I/O priority. No other read of this tool uses the disk at that time. The scan does this two times. Round 2 starts {} s or more after the start of round 1. Thus one short pause of the disk cannot change both rounds. If a read is slow, the scan reads the file again at once. The scan keeps one whole read: fewer slow extents, then less total time above the limits. Each extent gets the normal extra time of {} ms. A file is SLOW only if it is slow after this step. If round 1 finds no slow file, there is no round 2.",
++                    "{}The scan reads each file again, one at a time, at {} I/O priority. No other read of this tool uses the disk at that time. The scan does this two times. Round 2 starts {} s or more after the start of round 1. Thus one short pause of the disk cannot change both rounds. If a read is slow, the scan reads the file again at once. The scan keeps one whole read: fewer slow extents, then less total time above the limits. Each extent gets the normal extra time of {} ms. A file is SLOW only if it is slow after this step. If round 1 finds no slow file, there is no round 2.",
++                    if o.once { "One round, and only the slow pieces. In general: " } else { "" },
+                     priority_words(o.read.measure_priority),
+                     RECHECK_GAP.as_secs(),
+                     o.read.allowance_ms
+@@ -371,7 +483,7 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+             );
+         }
+         let mut round_start = Instant::now();
+-        for round in 1..=2u8 {
++        for round in 1..=if o.once { 1 } else { 2u8 } {
+             let todo: Vec<usize> = (0..to_check.len())
+                 .filter(|&i| to_check[i].0.slow)
+                 .collect();
+@@ -411,6 +523,12 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+                 fmt_bytes(bytes)
+             ));
+             round_start = Instant::now();
++            // Own Backup: of what is read again, the bytes.
++            let bytes_again = |(row, res): &(Row, ReadResult)| match o.once {
++                true => res.extents.iter().filter(|e| e.slow).map(|e| e.bytes).sum(),
++                false => to_read(row.size, o),
++            };
++            plan_recheck(todo.iter().map(|&i| bytes_again(&to_check[i])), &ctl);
+             let prog = Progress::new(Phase::Recheck(round), todo.len() as u64, bytes, ctl.clone());
+             let mut q = sys::IoQueue::new(o.read.qd, o.read.chunk);
+             for &i in &todo {
+@@ -419,8 +537,15 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+                     break;
+                 }
+                 ctl.wait_while_paused();
++                let row = &to_check[i].0;
++                file_started(&row.path, row.size, bytes_again(&to_check[i]), &ctl);
+                 let (row, res) = &mut to_check[i];
+-                recheck(row, res, &vol, o, &mut q, &ctl);
++                if o.once {
++                    recheck_pieces(row, res, &vol, volume, o, &mut q, &ctl);
++                } else {
++                    recheck(row, res, &vol, volume, o, &mut q, &ctl);
++                }
++                ctl.disk_event(&DiskEvent::FileDone { again: false });
+                 prog.add_file(row.size);
+                 if row.slow {
+                     prog.add_slow();
+@@ -434,13 +559,21 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+                 fmt_count(still as u64)
+             ));
+         }
+-        if !stopped {
++        if !stopped && !o.once {
+             // A stop during round 3 does not lose rounds 1 and 2: the report gets their result.
+             // The run is still a stop, so the status is Stopped.
+-            round3_stopped = after_wait_round(&mut to_check, &vol, o, width, &ctl);
++            round3_stopped = after_wait_round(&mut to_check, &vol, volume, o, width, &ctl);
+         }
+     }
+     if stopped {
++        // Own Backup: those already read again are decided.
++        if o.once {
++            for (row, _) in to_check.iter().filter(|c| c.0.confirmed) {
++                w.scan_row(row.values(width))?;
++                outcome.record(&row.record());
++            }
++            to_check.retain(|c| !c.0.confirmed);
++        }
+         if !to_check.is_empty() {
+             ctl.message(&format!(
+                 "  The check of {} did not finish. {} not in the report.",
+@@ -481,6 +614,47 @@ pub fn run(o: &ScanOptions, ctl: Arc<Control>) -> io::Result<ScanOutcome> {
+     Ok(outcome)
+ }
+ 
++/// Own Backup: see `ScanOptions::mixed_order`. The same list always gives the same order.
++fn mix(list: &mut [usize]) {
++    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
++    for i in (1..list.len()).rev() {
++        // xorshift64
++        state ^= state << 13;
++        state ^= state >> 7;
++        state ^= state << 17;
++        list.swap(i, (state % (i as u64 + 1)) as usize);
++    }
++}
++
++/// Own Backup: the bytes to read of a file of `size` bytes, if it lies in one part.
++fn to_read(size: u64, o: &ScanOptions) -> u64 {
++    o.read.sample.map_or(size, |s| s.bytes(size))
++}
++
++/// Own Backup: tells the observer the work of one round of step 3: one file at a time.
++fn plan_recheck(bytes: impl Iterator<Item = u64>, ctl: &Control) {
++    let mut plan = ReadPlan {
++        lanes: 1,
++        ..Default::default()
++    };
++    bytes.for_each(|bytes| plan.read(bytes, bytes >= LARGE_FILE));
++    ctl.disk_event(&DiskEvent::Planned {
++        stage: Stage::Recheck,
++        plan,
++    });
++}
++
++fn file_started(path: &str, size: u64, bytes: u64, ctl: &Control) {
++    ctl.disk_event(&DiskEvent::File {
++        path: Path::new(path),
++        bytes: size,
++    });
++    ctl.disk_event(&DiskEvent::FileStarted {
++        bytes: Some(bytes),
++        large: bytes >= LARGE_FILE,
++    });
++}
++
+ fn fmt_duration(d: Duration) -> String {
+     let s = d.as_secs();
+     if s >= 3600 {
+@@ -570,6 +744,7 @@ impl Row {
+ fn after_wait_round(
+     to_check: &mut [(Row, ReadResult)],
+     vol: &VolumeInfo,
++    volume: Option<&sys::ReadHandle>,
+     o: &ScanOptions,
+     width: usize,
+     ctl: &Arc<Control>,
+@@ -613,6 +788,7 @@ fn after_wait_round(
+         fmt_bytes(bytes)
+     ));
+     let start = Instant::now();
++    plan_recheck(todo.iter().map(|&i| to_read(to_check[i].0.size, o)), ctl);
+     let prog = Progress::new(Phase::Recheck(3), todo.len() as u64, bytes, ctl.clone());
+     let mut q = sys::IoQueue::new(o.read.qd, o.read.chunk);
+     let (mut fast, mut still) = (0u64, 0u64);
+@@ -624,7 +800,10 @@ fn after_wait_round(
+         }
+         ctl.wait_while_paused();
+         let row = &mut to_check[i].0;
+-        match read_after_wait(row, vol, o, &mut q, ctl) {
++        file_started(&row.path, row.size, to_read(row.size, o), ctl);
++        let read = read_after_wait(row, vol, volume, o, &mut q, ctl);
++        ctl.disk_event(&DiskEvent::FileDone { again: false });
++        match read {
+             Ok(res) => {
+                 if res.cached {
+                     let _ = fill_result(row, &res);
+@@ -664,6 +843,7 @@ fn after_wait_round(
+ fn read_after_wait(
+     row: &Row,
+     vol: &VolumeInfo,
++    volume: Option<&sys::ReadHandle>,
+     o: &ScanOptions,
+     q: &mut sys::IoQueue,
+     ctl: &Control,
+@@ -672,9 +852,10 @@ fn read_after_wait(
+     let mf = sys::open_meta(&path)?;
+     let m = sys::meta(&mf)?;
+     let l = sys::layout(&mf, &m, vol.block)?;
+-    let data = sys::open_direct(&path)?;
+-    sys::set_read_priority(q, &data, o.read.measure_priority);
+-    let (res, _) = read_file_confirmed(q, &data, m.size, &l, true, false, &o.read, ctl)?;
++    let data = Data::of(&path, &m, l, volume)?;
++    sys::set_read_priority(q, data.handle(), o.read.measure_priority);
++    let (res, _) =
++        read_file_confirmed(q, data.handle(), data.size, &data.layout, true, false, &o.read, ctl)?;
+     res.complete_read(m.size)?;
+     Ok(res)
+ }
+@@ -713,6 +894,7 @@ fn recheck(
+     row: &mut Row,
+     first: &mut ReadResult,
+     vol: &VolumeInfo,
++    volume: Option<&sys::ReadHandle>,
+     o: &ScanOptions,
+     q: &mut sys::IoQueue,
+     ctl: &Control,
+@@ -722,17 +904,78 @@ fn recheck(
+         let mf = sys::open_meta(&path)?;
+         let m = sys::meta(&mf)?;
+         let l = sys::layout(&mf, &m, vol.block)?;
+-        let data = sys::open_direct(&path)?;
+-        sys::set_read_priority(q, &data, o.read.measure_priority);
+-        let (res, _) = read_file_confirmed(q, &data, m.size, &l, true, false, &o.read, ctl)?;
++        let (extents, kind) = (l.on_disk().count(), Kind::classify(&m, &l));
++        let data = Data::of(&path, &m, l, volume)?;
++        sys::set_read_priority(q, data.handle(), o.read.measure_priority);
++        let (res, _) = read_file_confirmed(
++            q,
++            data.handle(),
++            data.size,
++            &data.layout,
++            true,
++            false,
++            &o.read,
++            ctl,
++        )?;
+         row.size = m.size;
+-        row.extents = l.on_disk().count();
+-        row.kind = Kind::classify(&m, &l).name().into();
++        row.extents = extents;
++        row.kind = kind.name().into();
+         Ok(res)
+     })();
+     finish_recheck(row, first, r, &o.read);
+ }
+ 
++/// Own Backup: step 3 of `ScanOptions::once`: the slow pieces of a file one more time, alone on
++/// the disk. Each piece keeps its faster time.
++fn recheck_pieces(
++    row: &mut Row,
++    first: &mut ReadResult,
++    vol: &VolumeInfo,
++    volume: Option<&sys::ReadHandle>,
++    o: &ScanOptions,
++    q: &mut sys::IoQueue,
++    ctl: &Control,
++) {
++    let path = PathBuf::from(&row.path);
++    let r = (|| -> io::Result<()> {
++        let mf = sys::open_meta(&path)?;
++        let m = sys::meta(&mf)?;
++        let l = sys::layout(&mf, &m, vol.block)?;
++        let data = Data::of(&path, &m, l, volume)?;
++        sys::set_read_priority(q, data.handle(), o.read.measure_priority);
++        let same = first.source.as_ref();
++        let same = same.is_some_and(|s| s.size == data.size && s.layout == data.layout);
++        let slow = first.extents.iter().filter(|e| e.slow).map(|e| e.offset);
++        let opt = ReadOptions {
++            only: same.then(|| slow.collect()),
++            interrupt: false, // short, and a file read halfway would count as fast
++            ..o.read.clone()
++        };
++        let res = read_file(q, data.handle(), data.size, &data.layout, true, false, &opt, ctl)?;
++        res.complete_read(m.size)?;
++        row.size = m.size;
++        if same {
++            first.keep_faster_pieces(&res, &o.read);
++            ctl.disk_event(&DiskEvent::Read {
++                stage: ctl.stage(),
++                extents: &first.extents,
++                layout: &data.layout,
++                cut: false,
++            });
++        } else {
++            *first = res; // changed since step 2, and read anew
++        }
++        row.confirmed = true;
++        Ok(())
++    })();
++    let _ = fill_result(row, first);
++    if let Err(e) = r {
++        row.error = format!("the second read failed: {e}");
++        row.slow = false;
++        row.slow_bytes = 0;
++    }
++}
++
+ /// Step 3: put the result of one more read into the row.
+ fn finish_recheck(
+     row: &mut Row,
+@@ -757,10 +1000,51 @@ fn finish_recheck(
+     }
+ }
+ 
++/// Own Backup: where the data of one file is read from.
++struct Data<'a> {
++    /// The file itself; `None`: its data is read from `volume`.
++    file: Option<sys::ReadHandle>,
++    volume: Option<&'a sys::ReadHandle>,
++    layout: Layout,
++    /// Bytes to read: of the file, or of its data on the disk.
++    size: u64,
++}
++
++impl<'a> Data<'a> {
++    /// `volume`: compressed files are read from it. The file is then not opened for reading.
++    fn of(
++        path: &Path,
++        m: &Meta,
++        layout: Layout,
++        volume: Option<&'a sys::ReadHandle>,
++    ) -> io::Result<Self> {
++        let volume = volume.filter(|_| Kind::classify(m, &layout) == Kind::Compressed);
++        let (layout, size) = match volume {
++            Some(_) => layout.of_volume(),
++            None => (layout, m.size),
++        };
++        Ok(Data {
++            file: match volume {
++                Some(_) => None,
++                None => Some(sys::open_direct(path)?),
++            },
++            volume,
++            layout,
++            size,
++        })
++    }
++
++    fn handle(&self) -> &sys::ReadHandle {
++        self.file.as_ref().or(self.volume).expect("one of the two")
++    }
++}
++
+ /// Step 2 for one file. If the file goes on the check list, it also gives the read result.
++#[allow(clippy::too_many_arguments)]
+ fn scan_one(
+     path: &Path,
+     vol: &VolumeInfo,
++    volume: Option<&sys::ReadHandle>,
+     o: &ScanOptions,
+     opts: &ReadOptions,
+     q: &mut sys::IoQueue,
+@@ -777,7 +1061,10 @@ fn scan_one(
+         let mf = sys::open_meta(path)?;
+         let m = sys::meta(&mf)?;
+         row.size = m.size;
+-        if m.links > 1 && !seen.lock().unwrap().insert(m.id) {
++        // Own Backup: on Linux a folder can be mounted a second time inside its own volume, and a
++        // file is then found twice without having two names.
++        let twice = m.links > 1 || cfg!(target_os = "linux");
++        if twice && !seen.lock().unwrap().insert(m.id) {
+             row.status = "DUP_LINK".into();
+             return Ok(());
+         }
+@@ -785,15 +1072,21 @@ fn scan_one(
+         let kind = Kind::classify(&m, &l);
+         row.kind = kind.name().into();
+         row.extents = l.on_disk().count();
+-        if !kind.measurable() {
++        let from_volume = kind == Kind::Compressed && volume.is_some() && row.extents > 0;
++        if !kind.measurable() && !from_volume {
++            ctl.disk_event(&DiskEvent::Skipped { layout: &l });
+             row.status = "SKIP".into();
+             return Ok(());
+         }
+-        let data = sys::open_direct(path)?;
+-        sys::set_read_priority(q, &data, o.read.io_priority);
+-        let res = read_file(q, &data, m.size, &l, true, o.hash, opts, ctl)?;
++        let data = Data::of(path, &m, l, volume)?;
++        sys::set_read_priority(q, data.handle(), o.read.io_priority);
++        // A SHA-256 is of the file, not of its packed data.
++        let hash = o.hash && !from_volume;
++        let res = read_file(q, data.handle(), data.size, &data.layout, true, hash, opts, ctl)?;
+         fill_result(&mut row, &res)?;
+-        if res.is_slow() {
++        if res.cut {
++            row.confirmed = true; // slow enough: decided
++        } else if res.is_slow() {
+             check = Some(res);
+         }
+         Ok(())
+@@ -1072,4 +1365,16 @@ mod tests {
+         assert_eq!(none[14], "");
+         assert_eq!(none[15], "");
+     }
++
++    #[test]
++    fn a_mixed_order_has_every_file_once_and_is_not_the_old_order() {
++        let mut list: Vec<usize> = (0..1000).collect();
++        mix(&mut list);
++        // The first hundred come from all parts of the list.
++        let parts: HashSet<usize> = list[..100].iter().map(|i| i / 100).collect();
++        assert_eq!(parts.len(), 10);
++        list.sort_unstable();
++        assert_eq!(list, (0..1000).collect::<Vec<_>>());
++        mix(&mut []);
++    }
+ }
+diff --git a/src/sys/linux.rs b/src/sys/linux.rs
+index c7283a2b616da8fe790271355c3d6105b3727c1b..dd57956483bf2f24b8358548a4fe431da4fd7145 100644
+--- a/src/sys/linux.rs
++++ b/src/sys/linux.rs
+@@ -4,10 +4,10 @@ use super::{MoveStats, RelocOptions};
+ use crate::common::{Extent, Layout, Meta, Priority, VolumeInfo};
+ use crate::control::Control;
+ use std::ffi::CString;
+-use std::fs::{File, OpenOptions};
++use std::fs::File;
+ use std::io;
+ use std::os::unix::ffi::OsStrExt;
+-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
++use std::os::unix::fs::MetadataExt;
+ use std::os::unix::io::{AsRawFd, FromRawFd};
+ use std::path::{Path, PathBuf};
+ 
+@@ -34,17 +34,57 @@ struct MoveExtent {
+     moved_len: u64,
+ }
+ 
++/// Own Backup: open a regular file, and nothing else that has come to be at its path since the
++/// folder was read. The service runs as root and the paths are in folders of every user: a
++/// symbolic link put in place of a file or of a folder above it could lead to a device that acts
++/// when it is opened (/dev/watchdog restarts the computer), and a FIFO would block forever.
++/// No link is followed (the walk of the folders follows none either), no open waits.
++///
++/// Folder by folder, not with `openat2`: systemd answers ENOSYS to that in a service that has
++/// `RestrictSUIDSGID`, as Own Backup's has.
++pub fn open_plain(p: &Path, flags: libc::c_int) -> io::Result<File> {
++    let at = |folder: libc::c_int, name: &std::ffi::OsStr, flags: libc::c_int| {
++        let name = CString::new(name.as_bytes())?;
++        // SAFETY: the name ends with NUL.
++        let fd = unsafe {
++            libc::openat(
++                folder,
++                name.as_ptr(),
++                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
++            )
++        };
++        if fd < 0 {
++            return Err(io::Error::last_os_error());
++        }
++        // SAFETY: a new descriptor that nothing else owns.
++        Ok(unsafe { File::from_raw_fd(fd) })
++    };
++    let not_a_file = || io::Error::other("this is not a regular file now");
++    let name = p.file_name().ok_or_else(not_a_file)?;
++    let mut folder: Option<File> = None;
++    for part in p.parent().into_iter().flat_map(Path::components) {
++        let above = folder.as_ref().map_or(libc::AT_FDCWD, |f| f.as_raw_fd());
++        folder = Some(at(above, part.as_os_str(), libc::O_PATH | libc::O_DIRECTORY)?);
++    }
++    let above = folder.as_ref().map_or(libc::AT_FDCWD, |f| f.as_raw_fd());
++    let file = at(above, name, flags | libc::O_NONBLOCK | libc::O_NOCTTY)?;
++    if !file.metadata()?.is_file() {
++        return Err(not_a_file());
++    }
++    Ok(file)
++}
++
++/// Own Backup: whether a move may open the file for writing, asked before the read that a slow
++/// file needs minutes for. Not a program that runs now (`ExecutableFileBusy`), not a file that
++/// `chattr` made immutable.
++pub fn move_access(p: &Path) -> io::Result<()> {
++    open_plain(p, libc::O_RDWR).map(drop)
++}
++
+ /// Returns the read handle and its effective cache mode.
+ pub fn open_direct(p: &Path) -> io::Result<super::ReadHandle> {
+-    let direct = OpenOptions::new()
+-        .read(true)
+-        .custom_flags(libc::O_DIRECT | libc::O_NOATIME)
+-        .open(p);
+-    let direct = match direct {
+-        Err(e) if e.raw_os_error() == Some(libc::EPERM) => OpenOptions::new()
+-            .read(true)
+-            .custom_flags(libc::O_DIRECT)
+-            .open(p),
++    let direct = match open_plain(p, libc::O_DIRECT | libc::O_NOATIME) {
++        Err(e) if e.raw_os_error() == Some(libc::EPERM) => open_plain(p, libc::O_DIRECT),
+         result => result,
+     };
+     match direct {
+@@ -53,17 +93,24 @@ pub fn open_direct(p: &Path) -> io::Result<super::ReadHandle> {
+             cached: false,
+         }),
+         Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(super::ReadHandle {
+-            file: File::open(p)?,
++            file: open_plain(p, 0)?,
+             cached: true,
+         }),
+         Err(e) => Err(e),
+     }
+ }
+ 
++/// Own Backup: which signal tells the holder of a lease that another program waits for it.
++pub const F_SETSIG: libc::c_int = 10;
++
+ /// Uses a read lease to detect writers: F_SETLEASE(F_RDLCK) fails with EAGAIN while anyone has the
+ /// file open for writing. The lease is released at once.
+ pub fn has_other_writers(p: &Path) -> Option<bool> {
+-    let f = File::open(p).ok()?;
++    let f = open_plain(p, 0).ok()?;
++    // Own Backup: a program that opens the file for writing in this moment makes the kernel send
++    // SIGIO to the holder of the lease, which ends a process that does not expect it. SIGURG is
++    // ignored by default.
++    unsafe { libc::fcntl(f.as_raw_fd(), F_SETSIG, libc::SIGURG) };
+     let r = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) };
+     if r == 0 {
+         unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK) };
+@@ -75,7 +122,98 @@ pub fn has_other_writers(p: &Path) -> Option<bool> {
+     }
+ }
+ 
++/// Own Backup: a file system whose files FIEMAP does not place on the disk (btrfs, exFAT, FAT), or
++/// that has a device number for each subvolume (btrfs). The program that knows it answers.
++pub struct Subvolumes {
++    /// More folders to walk, when the whole volume at `root` is scanned.
++    pub roots: fn(root: &Path) -> Vec<PathBuf>,
++    /// The walk goes on into this folder, though its device number is another.
++    pub enter: fn(root: &Path, folder: &Path) -> bool,
++    /// The places of a file; `None`: ask FIEMAP.
++    pub layout: fn(&File, &Meta) -> Option<io::Result<Layout>>,
++}
++
++pub static SUBVOLUMES: std::sync::OnceLock<Subvolumes> = std::sync::OnceLock::new();
++
++pub fn more_roots(root: &Path) -> Vec<PathBuf> {
++    SUBVOLUMES.get().map_or_else(Vec::new, |s| (s.roots)(root))
++}
++
++pub fn enter(root: &Path, folder: &Path) -> bool {
++    SUBVOLUMES.get().is_some_and(|s| (s.enter)(root, folder))
++}
++
++/// Own Backup: the device under a btrfs, for the packed data of its compressed files.
++pub fn open_volume_direct(vol: &VolumeInfo) -> io::Result<super::ReadHandle> {
++    if vol.fs != "btrfs" || SUBVOLUMES.get().is_none() {
++        return Err(io::Error::from(io::ErrorKind::Unsupported));
++    }
++    use std::os::unix::fs::OpenOptionsExt;
++    let file = std::fs::OpenOptions::new()
++        .read(true)
++        .custom_flags(libc::O_DIRECT)
++        .open(&vol.device)?;
++    Ok(super::ReadHandle {
++        file,
++        cached: false,
++    })
++}
++
++/// Own Backup: what NTFS says of a file (the driver ntfs3 gives its attributes as four bytes).
++/// Other file systems have no such attribute.
++pub fn ntfs_attributes(f: &File, m: &mut Meta) {
++    let mut bytes = [0u8; 4];
++    // SAFETY: the name ends with NUL, the length is that of the buffer.
++    let got = unsafe {
++        libc::fgetxattr(
++            f.as_raw_fd(),
++            c"system.ntfs_attrib".as_ptr(),
++            bytes.as_mut_ptr().cast(),
++            bytes.len(),
++        )
++    };
++    if got != 4 {
++        return;
++    }
++    let has = |bit: u32| u32::from_le_bytes(bytes) & bit != 0;
++    m.sparse = has(0x200);
++    // A regular file with a reparse point: packed by Windows itself (WOF), or in a cloud.
++    m.reparse = has(0x400);
++    m.compressed = has(0x800);
++    m.encrypted = has(0x4000);
++}
++
+ pub fn layout(f: &File, m: &Meta, _block: u64) -> io::Result<Layout> {
++    layout_with(f, m, FIEMAP_EXTENT_UNWRITTEN)
++}
++
++/// Own Backup: the places set aside for `[offset, offset + len)` of a donor file, nothing being
++/// written there yet. For the disk map alone: none when they cannot be told.
++fn donor_places(donor: &File, offset: u64, len: u64) -> Vec<(u64, u64)> {
++    let layout = super::meta(donor).and_then(|m| layout_with(donor, &m, 0));
++    let places = layout.iter().flat_map(|l| l.on_disk());
++    places
++        .filter_map(|e| {
++            let from = e.logical.max(offset);
++            let left = (e.logical + e.len).min(offset + len).checked_sub(from)?;
++            Some((e.physical? + (from - e.logical), left))
++        })
++        .collect()
++}
++
++/// `placeless`: the flags of an extent, besides the usual, that leave it without a place.
++fn layout_with(f: &File, m: &Meta, placeless: u32) -> io::Result<Layout> {
++    // Own Backup: ntfs3 does not tell the places of these, and writes a warning to the kernel log
++    // for each one that is asked.
++    if m.compressed || m.reparse {
++        return Ok(Layout {
++            compressed: m.compressed,
++            ..Default::default()
++        });
++    }
++    if let Some(l) = SUBVOLUMES.get().and_then(|s| (s.layout)(f, m)) {
++        return l;
++    }
+     let mut l = Layout {
+         known: true,
+         ..Default::default()
+@@ -134,8 +272,12 @@ pub fn layout(f: &File, m: &Meta, _block: u64) -> io::Result<Layout> {
+             if flags & FIEMAP_EXTENT_DATA_ENCRYPTED != 0 {
+                 l.encrypted = true;
+             }
++            // Own Backup: data inside the record of the file has no place of its own; ntfs3 gives 0.
+             let no_phys = flags
+-                & (FIEMAP_EXTENT_UNKNOWN | FIEMAP_EXTENT_DELALLOC | FIEMAP_EXTENT_UNWRITTEN)
++                & (FIEMAP_EXTENT_UNKNOWN
++                    | FIEMAP_EXTENT_DELALLOC
++                    | placeless
++                    | FIEMAP_EXTENT_DATA_INLINE)
+                 != 0;
+             l.extents.push(Extent {
+                 logical,
+@@ -199,6 +341,7 @@ fn fs_name(t: i64) -> String {
+         0x4d44 => "vfat".into(),
+         0x2011_BAB0 => "exfat".into(),
+         0x5346_544e => "ntfs".into(),
++        0x7366_746e => "ntfs3".into(), // Own Backup
+         x => format!("0x{x:x}"),
+     }
+ }
+@@ -314,7 +457,7 @@ impl Relocator {
+     ) -> io::Result<bool> {
+         let bs = self.block;
+         // MOVE_EXT requires the original to be open for reading and writing; nothing is written here
+-        let orig = OpenOptions::new().read(true).write(true).open(path)?;
++        let orig = open_plain(path, libc::O_RDWR)?;
+         let checked = file.metadata()?;
+         let reopened = orig.metadata()?;
+         check_move_identity(
+@@ -343,6 +486,7 @@ impl Relocator {
+                     return Ok(false);
+                 }
+                 let len = (end - start).min(max);
++                read_ahead(&orig, start * bs, len * bs);
+                 if unsafe {
+                     libc::fallocate(
+                         donor.as_raw_fd(),
+@@ -354,6 +498,15 @@ impl Relocator {
+                 {
+                     return Err(io::Error::last_os_error());
+                 }
++                if ctl.wants_disk_events() {
++                    ctl.disk_event(&crate::control::DiskEvent::Moving {
++                        from: (
++                            e.physical.unwrap_or(0) + (start * bs).saturating_sub(e.logical),
++                            len * bs,
++                        ),
++                        to: &donor_places(&donor, start * bs, len * bs),
++                    });
++                }
+                 let mut me = MoveExtent {
+                     reserved: 0,
+                     donor_fd: donor.as_raw_fd() as u32,
+@@ -367,11 +520,23 @@ impl Relocator {
+                 let error = (result != 0).then(io::Error::last_os_error);
+                 if error.is_none() && me.moved_len > 0 {
+                     st.moved_bytes += me.moved_len * bs;
++                    ctl.disk_event(&crate::control::DiskEvent::MovedPart {
++                        bytes: me.moved_len * bs,
++                    });
+                     st.moves += 1;
+                 }
+                 // Free old blocks and unused allocation, also after a partial move or retry.
+                 release_donor_range(&donor, start * bs, len * bs)?;
+                 if let Some(err) = error {
++                    // Own Backup: ext4 does not move such a file (no extents, encrypted, data in
++                    // the journal), so it moved nothing of it.
++                    if err.raw_os_error() == Some(libc::EOPNOTSUPP) {
++                        return Err(io::Error::new(io::ErrorKind::Unsupported, err));
++                    }
++                    // A swap file that was turned on since the check.
++                    if err.raw_os_error() == Some(libc::ETXTBSY) {
++                        return Err(err);
++                    }
+                     failures += 1;
+                     st.failures += 1;
+                     if failures > 10
+@@ -395,6 +560,28 @@ impl Relocator {
+     }
+ }
+ 
++/// Own Backup: have the data read into the page cache in large requests, many at a time. MOVE_EXT
++/// copies through the cache, and what is not there it reads in small pieces (older kernels page by
++/// page), waiting for each: from the slow places this is for, that takes long.
++fn read_ahead(file: &File, offset: u64, len: u64) {
++    // One call reads no more than the read-ahead window, whatever it is asked for.
++    const STEP: u64 = 128 << 10;
++    let mut at = offset;
++    while at < offset + len {
++        let n = STEP.min(offset + len - at);
++        // SAFETY: advice about a descriptor that is open; a refusal changes nothing.
++        unsafe {
++            libc::posix_fadvise(
++                file.as_raw_fd(),
++                at as libc::off_t,
++                n as libc::off_t,
++                libc::POSIX_FADV_WILLNEED,
++            )
++        };
++        at += n;
++    }
++}
++
+ fn release_donor_range(donor: &File, offset: u64, len: u64) -> io::Result<()> {
+     if unsafe {
+         libc::fallocate(
+@@ -432,6 +619,42 @@ mod tests {
+         assert!(handle.cached);
+     }
+ 
++    #[test]
++    fn only_a_regular_file_at_its_own_path_is_opened() {
++        use std::os::unix::fs::symlink;
++        let dir = std::env::temp_dir().canonicalize().unwrap();
++        let dir = dir.join(format!("ssd-open-plain-{}", std::process::id()));
++        std::fs::create_dir_all(dir.join("real")).unwrap();
++        let file = dir.join("real/file");
++        std::fs::write(&file, b"data").unwrap();
++        assert!(super::open_plain(&file, 0).is_ok());
++        assert!(super::move_access(&file).is_ok());
++        // Neither the file nor a folder above it may be a link now.
++        symlink(&file, dir.join("link")).unwrap();
++        symlink(dir.join("real"), dir.join("folder")).unwrap();
++        for path in [dir.join("link"), dir.join("folder/file")] {
++            let error = super::open_plain(&path, 0).unwrap_err();
++            let code = error.raw_os_error().unwrap();
++            assert!([libc::ELOOP, libc::ENOTDIR].contains(&code), "{path:?}: {error}");
++            assert!(super::open_direct(&path).is_err());
++            assert_eq!(super::has_other_writers(&path), None);
++        }
++        // A FIFO without a writer: refused at once, not waited for.
++        let fifo = dir.join("fifo");
++        let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
++        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
++        assert!(super::open_plain(&fifo, 0).is_err());
++        assert!(super::open_plain(&dir, 0).is_err(), "a folder");
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[test]
++    fn a_program_that_runs_is_busy() {
++        let program = std::env::current_exe().unwrap().canonicalize().unwrap();
++        let error = super::move_access(&program).unwrap_err();
++        assert_eq!(error.kind(), std::io::ErrorKind::ExecutableFileBusy);
++    }
++
+     #[test]
+     fn donor_ranges_release_blocks_without_root() {
+         use std::io::{Read, Seek, SeekFrom, Write};
+diff --git a/src/sys/unix.rs b/src/sys/unix.rs
+index c63d76c09b923f93941c3ee0bd7bf637677560f7..6c12252212d1540c422cd2514737da915ddab4a3 100644
+--- a/src/sys/unix.rs
++++ b/src/sys/unix.rs
+@@ -11,12 +11,21 @@ use std::sync::mpsc::{channel, Receiver, Sender};
+ use std::time::Instant;
+ 
+ pub fn open_meta(p: &Path) -> io::Result<File> {
++    open_read(p)
++}
++
++/// Own Backup: see `open_plain` of Linux.
++fn open_read(p: &Path) -> io::Result<File> {
++    #[cfg(target_os = "linux")]
++    return super::open_plain(p, 0);
++    #[cfg(not(target_os = "linux"))]
+     File::open(p)
+ }
+ 
+ pub fn meta(f: &File) -> io::Result<Meta> {
+     let m = f.metadata()?;
+-    Ok(Meta {
++    #[allow(unused_mut)]
++    let mut meta = Meta {
+         size: m.len(),
+         id: (m.dev(), m.ino()),
+         links: m.nlink(),
+@@ -25,7 +34,10 @@ pub fn meta(f: &File) -> io::Result<Meta> {
+         seq: 0,
+         sparse: m.blocks() * 512 < m.len(),
+         ..Default::default()
+-    })
++    };
++    #[cfg(target_os = "linux")]
++    super::ntfs_attributes(f, &mut meta);
++    Ok(meta)
+ }
+ 
+ /// Width of the terminal in columns, if stdout is a terminal.
+@@ -57,7 +69,7 @@ pub fn local_clock_after(secs: u64) -> Option<String> {
+ /// (O_DIRECT) must not see older data. On Linux, fsync also works on a read-only descriptor, so
+ /// the tool does not open the file for writing.
+ pub fn open_flush(p: &Path) -> io::Result<File> {
+-    File::open(p)
++    open_read(p)
+ }
+ 
+ /// Flush the checked file handle. Keep the same file ID as the move and read handles.
+@@ -121,6 +133,17 @@ pub fn is_reparse_dir(m: &std::fs::Metadata) -> bool {
+     m.file_type().is_symlink()
+ }
+ 
++/// Own Backup: a file that the scan will not measure, known without opening it.
++pub fn unmeasured(_m: &std::fs::Metadata) -> Option<crate::common::Unmeasured> {
++    None
++}
++
++/// Own Backup: see the Windows version. Not needed here: compressed files are not measured.
++#[cfg(not(target_os = "linux"))]
++pub fn open_volume_direct(_vol: &VolumeInfo) -> io::Result<super::ReadHandle> {
++    Err(io::Error::from(io::ErrorKind::Unsupported))
++}
++
+ pub fn volume_label(v: &VolumeInfo) -> String {
+     v.root.to_string_lossy().into_owned()
+ }
+diff --git a/src/sys/windows/access.rs b/src/sys/windows/access.rs
+index 60a021578b88530438ab1422e76b6a669a61e8dc..7270e5f0b0b89c7869906f6bfd00c19cce5ded0e 100644
+--- a/src/sys/windows/access.rs
++++ b/src/sys/windows/access.rs
+@@ -13,6 +13,20 @@ pub fn is_reparse_dir(m: &std::fs::Metadata) -> bool {
+     m.file_attributes() & ATTR_REPARSE != 0
+ }
+ 
++/// Own Backup: a file that the scan will not measure, known without opening it.
++pub fn unmeasured(m: &std::fs::Metadata) -> Option<crate::common::Unmeasured> {
++    use crate::common::Unmeasured;
++    use std::os::windows::fs::MetadataExt;
++    let attributes = m.file_attributes();
++    if attributes & ATTR_REPARSE != 0 {
++        Some(Unmeasured::Reparse)
++    } else if attributes & ATTR_COMPRESSED != 0 {
++        Some(Unmeasured::Compressed)
++    } else {
++        None
++    }
++}
++
+ pub fn is_elevated() -> bool {
+     let mut tok: HANDLE = 0;
+     if unsafe { OpenProcessToken(GetCurrentProcess(), 0x8, &mut tok) } == 0 {
+@@ -100,20 +114,9 @@ pub fn refresh_warnings(v: &VolumeInfo) -> Vec<String> {
+             warnings.push(format!("Drive: {model} (SMART status: Healthy)"));
+         }
+     }
+-    // The root path ends with a backslash, for drive letters ("C:\") and folder mount points alike.
+-    let out = std::process::Command::new("vssadmin")
+-        .args(["list", "shadows", &format!("/for={}", v.root.display())])
+-        .output();
+-    match out {
+-        Ok(o) => {
+-            let s = String::from_utf8_lossy(&o.stdout);
+-            let n = s.matches("HarddiskVolumeShadowCopy").count();
+-            if n > 0 {
+-                warnings.push(format!("{} has {n} shadow copies (restore points). When the tool moves clusters, the shadow copies need more space. Windows can delete old restore points to get space.", volume_label(v)));
+-            }
+-        }
+-        Err(_) => warnings.push("could not list shadow copies (vssadmin failed).".into()),
+-    }
++    // Own Backup: no `vssadmin list shadows` here. The program counts the shadow copies of the
++    // volume through VSS itself and shows them before the refresh; it does not read the text
++    // output of system tools.
+     warnings
+ }
+ 
+diff --git a/src/sys/windows/relocation.rs b/src/sys/windows/relocation.rs
+index f9e87b26cf78027a34300ee46624a79e146db88d..a1671457ac863788ca7a3f9bca3fc2123b88a9f6 100644
+--- a/src/sys/windows/relocation.rs
++++ b/src/sys/windows/relocation.rs
+@@ -176,16 +176,16 @@ impl Relocator {
+         let cs = self.vol.block;
+         let max_chunk = (self.opt.max_chunk / cs).max(1);
+         let min_run = (1024 * 1024 / cs).clamp(1, max_chunk); // prefer free runs of at least 1 MB
+-        let to_c = |l: &Layout| -> Vec<(u64, u64, bool)> {
++        let to_c = |l: &Layout| -> Vec<(u64, u64, Option<u64>)> {
+             l.extents
+                 .iter()
+-                .map(|e| (e.logical / cs, e.len / cs, e.physical.is_some()))
++                .map(|e| (e.logical / cs, e.len / cs, e.physical))
+                 .collect()
+         };
+         let mut cur = to_c(layout);
+         let end = cur
+             .iter()
+-            .filter(|e| e.2)
++            .filter(|e| e.2.is_some())
+             .map(|e| e.0 + e.1)
+             .max()
+             .unwrap_or(0);
+@@ -199,7 +199,7 @@ impl Relocator {
+             if ctl.stopped() {
+                 return Ok(false);
+             }
+-            let Some(&(evcn, elen, on_disk)) = cur.iter().find(|e| e.0 <= v && v < e.0 + e.1)
++            let Some(&(evcn, elen, place)) = cur.iter().find(|e| e.0 <= v && v < e.0 + e.1)
+             else {
+                 match cur.iter().map(|e| e.0).filter(|&x| x > v).min() {
+                     Some(n) => {
+@@ -209,10 +209,10 @@ impl Relocator {
+                     None => break, // the file shrank during the move
+                 }
+             };
+-            if !on_disk {
++            let Some(place) = place else {
+                 v = evcn + elen;
+                 continue;
+-            }
++            };
+             let want = (evcn + elen - v).min(max_chunk);
+             let (lcn, len) = find_with_reload(
+                 self,
+@@ -230,6 +230,11 @@ impl Relocator {
+                 starting_lcn: lcn as i64,
+                 cluster_count: cnt,
+             };
++            let bytes = cnt as u64 * cs;
++            ctl.disk_event(&crate::control::DiskEvent::Moving {
++                from: (place + (v - evcn) * cs, bytes),
++                to: &[(lcn * cs, bytes)],
++            });
+             let mut ret = 0u32;
+             let ok = unsafe {
+                 DeviceIoControl(
+@@ -247,6 +252,9 @@ impl Relocator {
+                 self.map.mark(lcn, cnt as u64);
+                 v += cnt as u64;
+                 st.moved_bytes += cnt as u64 * cs;
++                ctl.disk_event(&crate::control::DiskEvent::MovedPart {
++                    bytes: cnt as u64 * cs,
++                });
+                 st.moves += 1;
+                 self.total_moves += 1;
+                 continue;
+@@ -333,6 +341,61 @@ fn volume_bitmap(vol: &File, total: u64) -> io::Result<Vec<u8>> {
+     }
+ }
+ 
++/// Own Backup: which clusters of a volume are in use, for a disk map. Bit `i` (least significant
++/// bit first) of `bits` is cluster `i`, 1 = in use; cluster `i` starts at byte
++/// `i * cluster_bytes` of the volume, the unit of `Extent::physical`.
++#[derive(Clone, Debug, Default)]
++pub struct VolumeBitmap {
++    pub bits: Vec<u8>,
++    pub clusters: u64,
++    pub cluster_bytes: u64,
++}
++
++/// Own Backup: the volume bitmap (`FSCTL_GET_VOLUME_BITMAP`) of an NTFS volume, read through a
++/// read-only volume handle, as `Relocator` reads it. Administrator rights are needed.
++pub fn volume_usage(vol: &VolumeInfo) -> io::Result<VolumeBitmap> {
++    let handle = open_volume(vol, false)?;
++    let mut nd = [0u8; 256];
++    let mut ret = 0u32;
++    if unsafe {
++        DeviceIoControl(
++            raw(&handle),
++            FSCTL_GET_NTFS_VOLUME_DATA,
++            std::ptr::null(),
++            0,
++            nd.as_mut_ptr().cast(),
++            256,
++            &mut ret,
++            std::ptr::null_mut(),
++        )
++    } == 0
++    {
++        return Err(last_err());
++    }
++    let total = i64::from_le_bytes(nd[16..24].try_into().unwrap()) as u64;
++    let bits = volume_bitmap(&handle, total)?;
++    Ok(VolumeBitmap {
++        clusters: total.min(bits.len() as u64 * 8),
++        bits,
++        cluster_bytes: vol.block,
++    })
++}
++
++/// Own Backup: the volume for reads at a place on the disk, past the OS cache. Administrator
++/// rights are needed. Read-only. The reads of several threads may go through it at once.
++pub fn open_volume_direct(vol: &VolumeInfo) -> io::Result<crate::sys::ReadHandle> {
++    let file = open_raw(
++        &wide(std::ffi::OsStr::new(&vol.device)),
++        GENERIC_READ,
++        SHARE_READ | SHARE_WRITE | SHARE_DELETE,
++        FLAG_NO_BUFFERING | FLAG_OVERLAPPED,
++    )?;
++    Ok(crate::sys::ReadHandle {
++        file,
++        cached: false,
++    })
++}
++
+ /// How refresh moves data on this platform (shown before a refresh starts).
+ pub const MOVE_METHOD: &str = "FSCTL_MOVE_FILE, the NTFS defragmentation API";
+ 
+diff --git a/src/sys/windows/smart.rs b/src/sys/windows/smart.rs
+index ff4d3e344e0c4a2f67e64c50e497166eef266a8a..5e08a81244420e71db4831ed21b2c03ada7435e4 100644
+--- a/src/sys/windows/smart.rs
++++ b/src/sys/windows/smart.rs
+@@ -122,49 +122,47 @@ pub fn check_smart(device: &str) -> DiskHealth {
+         }
+     } else {
+         // Fallback: Query NVMe SMART / Health Log Page (Log ID 2) via IOCTL_STORAGE_QUERY_PROPERTY
+-        #[repr(C)]
+-        struct NVME_QUERY {
+-            property_id: u32,
+-            query_type: u32,
+-            protocol_type: u32,
+-            data_type: u32,
+-            request_value: u32,
+-            request_sub_value: u32,
+-            offset: u32,
+-            length: u32,
+-            fixed_return: u32,
+-            reserved: [u32; 3],
+-        }
+-        let nvme_q = NVME_QUERY {
+-            property_id: 50, // StorageDeviceProtocolSpecificProperty
+-            query_type: 0,
+-            protocol_type: 3, // ProtocolTypeNvme
+-            data_type: 2,     // NVMeDataTypeLogPage
+-            request_value: 2, // SMART / Health Information
+-            request_sub_value: 0,
+-            offset: std::mem::size_of::<NVME_QUERY>() as u32,
+-            length: 512,
+-            fixed_return: 0,
+-            reserved: [0; 3],
+-        };
+-        let mut nvme_buf = [0u8; 1024];
++        //
++        // Own Backup: built as in the Windows documentation. One buffer serves as input and
++        // output: STORAGE_PROPERTY_QUERY up to AdditionalParameters (8 bytes), then
++        // STORAGE_PROTOCOL_SPECIFIC_DATA (40 bytes), then room for the 512-byte log. The log
++        // follows the protocol data, so ProtocolDataOffset = 40, and in the answer
++        // (STORAGE_PROTOCOL_DATA_DESCRIPTOR: Version, Size, then the protocol data at byte 8)
++        // the log starts at 8 + ProtocolDataOffset. The upstream query sent 48 bytes with no
++        // room for the log (Windows answers ERROR_INVALID_FUNCTION, so the status stayed
++        // Unknown and a failing NVMe drive was not refused) and read the answer 8 bytes early
++        // (zeros, so it would always say Healthy).
++        const PROTOCOL_DATA: usize = 8;
++        const PROTOCOL_DATA_LEN: usize = 40;
++        const LOG_LEN: usize = 512;
++        let mut nvme_buf = [0u8; PROTOCOL_DATA + PROTOCOL_DATA_LEN + LOG_LEN];
++        let put = |b: &mut [u8], at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
++        put(&mut nvme_buf, 0, 50); // PropertyId: StorageDeviceProtocolSpecificProperty
++        put(&mut nvme_buf, 4, 0); // QueryType: PropertyStandardQuery
++        put(&mut nvme_buf, 8, 3); // ProtocolType: ProtocolTypeNvme
++        put(&mut nvme_buf, 12, 2); // DataType: NVMeDataTypeLogPage
++        put(&mut nvme_buf, 16, 2); // ProtocolDataRequestValue: SMART / Health Information
++        put(&mut nvme_buf, 20, 0); // ProtocolDataRequestSubValue
++        put(&mut nvme_buf, 24, PROTOCOL_DATA_LEN as u32); // ProtocolDataOffset
++        put(&mut nvme_buf, 28, LOG_LEN as u32); // ProtocolDataLength
+         let mut nvme_ret = 0u32;
+         let nvme_ok = unsafe {
+             DeviceIoControl(
+                 h_phys,
+                 IOCTL_STORAGE_QUERY_PROPERTY,
+-                (&nvme_q as *const NVME_QUERY).cast(),
+-                std::mem::size_of::<NVME_QUERY>() as u32,
++                nvme_buf.as_ptr().cast(),
++                nvme_buf.len() as u32,
+                 nvme_buf.as_mut_ptr().cast(),
+                 nvme_buf.len() as u32,
+                 &mut nvme_ret,
+                 std::ptr::null_mut(),
+             )
+         };
+-        if nvme_ok != 0 && nvme_ret >= 48 {
++        if nvme_ok != 0 && nvme_ret as usize >= PROTOCOL_DATA + PROTOCOL_DATA_LEN {
+             let offset = u32::from_le_bytes(nvme_buf[24..28].try_into().unwrap_or([0; 4])) as usize;
+-            if offset > 0 && offset < nvme_buf.len() {
+-                let critical_warning = nvme_buf[offset];
++            let at = PROTOCOL_DATA + offset;
++            if offset > 0 && at < nvme_buf.len() && at < nvme_ret as usize {
++                let critical_warning = nvme_buf[at];
+                 if critical_warning != 0 {
+                     health.status = SmartStatus::Failing(format!(
+                         "NVMe controller reports critical warning flag (0x{:02X})",
+diff --git a/src/verify.rs b/src/verify.rs
+index f0c540ae50a0a34eb49f1fc46ea349881bf65cb5..f22cb8e21d905c71d9b0b9ccbcea57a850e817a2 100644
+--- a/src/verify.rs
++++ b/src/verify.rs
+@@ -1120,6 +1120,7 @@ mod read_contract_tests {
+             let result = super::complete_read(super::ReadResult {
+                 cached: false,
+                 source: None,
++                cut: false,
+                 file_bytes: 0,
+                 disk_bytes: 0,
+                 disk_secs: 0.0,

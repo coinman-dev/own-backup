@@ -365,8 +365,10 @@ impl DiskRef {
 pub(crate) struct DiskIdentity {
     /// The device the disk is read through: the manifest's `device_id`.
     pub(crate) device_id: String,
-    /// The short name the copy is known by: its progress id and the source id
-    /// sealed into an encrypted image.
+    /// The short name the copy is known by while it is made: its progress id.
+    pub(crate) name: String,
+    /// The source id sealed into an encrypted image: the same for this disk
+    /// at every run.
     pub(crate) source_id: String,
 }
 

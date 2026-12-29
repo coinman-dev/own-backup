@@ -217,6 +217,13 @@ service BackupService {
   // catalog | analyze | run | cancel (service/src/cleanup.rs); progress goes
   // out as `cleanup` events, a run is recorded in the activity.
   rpc Cleanup(JsonRequest) returns (JsonReply);
+
+  // SSD refresh, the window's «Обновление SSD» (Windows for now; PLAN §6в).
+  // JSON `op`: volumes | last | scan | cancel | state
+  // (service/src/ssd_refresh.rs). Administrators only. A check returns when
+  // it ends; its progress and the volume map go out as `ssd_refresh` events,
+  // and it is recorded in the activity.
+  rpc SsdRefresh(JsonRequest) returns (JsonReply);
 }
 
 message Empty {}

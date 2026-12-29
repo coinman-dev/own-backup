@@ -420,6 +420,7 @@ impl DiskPlatform for TestPlatform {
             .unwrap_or_else(|| format!("disk{}", disk.number));
         DiskIdentity {
             device_id: name.clone(),
+            name: name.clone(),
             source_id: name,
         }
     }
@@ -745,6 +746,7 @@ mod tests {
             p.disk_identity(&DiskRef::number(2)),
             DiskIdentity {
                 device_id: "disk2".into(),
+                name: "disk2".into(),
                 source_id: "disk2".into()
             }
         );
