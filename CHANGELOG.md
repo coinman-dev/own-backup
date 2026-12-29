@@ -2,7 +2,7 @@
 
 # Changelog
 
-## Unreleased
+## 0.2.6-beta — 2026-12-29
 
 ### Added
 
@@ -33,7 +33,8 @@
 - **A mounted backup gets a drive letter even if its volume is marked "no drive letter".** The
   mark came from the original volume, which had a letter of its own.
 - **Linux: after an upgrade of the package the tray icon switches to the new program by itself.**
-- The `tao` library is updated to a version without the vulnerability RUSTSEC-2026-0717.
+- The `tao` and `zbus` libraries are updated to versions without the vulnerabilities RUSTSEC-2026-0717
+  and RUSTSEC-2026-0724.
 
 ## 0.2.5-beta — 2026-12-22
 
